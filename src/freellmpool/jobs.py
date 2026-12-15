@@ -19,7 +19,7 @@ import re
 import threading
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -1026,20 +1026,10 @@ def _materialize_event(event: JobEvent, prior: Job | None) -> Job:
     # first terminal event's status, attempt metadata, error, run_id, output,
     # provider_id, and model across trailing events.
     if prior is not None and prior.is_terminal:
-        return Job(
-            job_id=prior.job_id,
-            kind=prior.kind,
-            created_at=prior.created_at,
-            spec=prior.spec,
-            status=prior.status,
-            attempt=prior.attempt,
+        return replace(
+            prior,
             events=(*prior.events, event),
             attempt_metadata=dict(prior.attempt_metadata),
-            last_error=prior.last_error,
-            run_id=prior.run_id,
-            output=prior.output,
-            provider_id=prior.provider_id,
-            model=prior.model,
         )
     spec = dict(event.spec) if prior is None else dict(prior.spec)
     if event.spec:
