@@ -119,7 +119,7 @@ freellmpool keys add Hyperbolic \
 
 ## Provider health
 
-`providers health` sends one tiny request (8 output tokens, reasoning models included) to each configured provider and reports latency or failure. Without `-m` it probes the provider's first enabled catalog model that its `/models` list still shows; a provider without one is reported as not probeable rather than probed on a disabled or unknown model. Each answered probe counts toward the local daily quota.
+`providers health` sends one tiny request (8 output tokens, reasoning models included) to each configured provider and reports latency or failure. Without `-m` it probes the provider's first enabled catalog model that its `/models` list still shows; a provider without one is listed as skipped (not probeable) rather than probed on a disabled or unknown model. Each answered probe counts toward the local daily quota.
 
 ```bash
 freellmpool providers health
