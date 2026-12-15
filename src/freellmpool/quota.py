@@ -324,4 +324,5 @@ class QuotaStore:
             for key, amount in self._pending_counts.get(current_day, {}).items():
                 bucket[key] = _count(bucket.get(key)) + amount
             self._data = {current_day: bucket}
-            return bucket
+            # A copy: later recordings update ``bucket`` while callers iterate this.
+            return dict(bucket)

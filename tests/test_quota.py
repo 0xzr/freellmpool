@@ -396,3 +396,20 @@ def test_positive_infinite_counter_reads_as_exhausted(tmp_path):
     store = QuotaStore(path=path)
     assert store.over_budget("p", "m", rpd=1000)
     assert store.used("p", "m") > 10**15
+
+
+def test_snapshot_is_not_changed_by_later_recordings(tmp_path):
+    store = QuotaStore(
+        path=tmp_path / "q.json",
+        clock=lambda: datetime(2026, 6, 2, 12, 0, tzinfo=UTC),
+        flush_every=10,
+        flush_interval=3600,
+    )
+    store.record("groq", "m")
+    snapshot = store.snapshot()
+
+    store.record("cerebras", "n")
+    store.record("groq", "m")
+
+    assert snapshot == {"groq::m": 1}
+    assert store.snapshot() == {"groq::m": 2, "cerebras::n": 1}
