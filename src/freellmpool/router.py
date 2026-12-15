@@ -39,7 +39,12 @@ from .config import (
     load_transcribers,
     settings,
 )
-from .conformance import ConformanceStore, default_conformance_path, required_features
+from .conformance import (
+    ConformanceStore,
+    default_conformance_path,
+    required_features,
+    target_fingerprint,
+)
 from .context import context_limit_from_error, estimate_input_tokens
 from .errors import (
     AllProvidersExhausted,
@@ -177,9 +182,11 @@ def _tool_call_problem(
     return None
 
 
-def _cache_entry(reply: Reply) -> dict[str, Any]:
-    """What the response cache stores for a reply."""
+def _cache_entry(reply: Reply, target: Target) -> dict[str, Any]:
+    """What the response cache stores for a reply, including which endpoint
+    answered (a changed base URL or adapter must not replay old answers)."""
     return {
+        "target": target_fingerprint(target.provider, target.model),
         "text": reply.text,
         "provider_id": reply.provider_id,
         "model": reply.model,
@@ -192,7 +199,8 @@ def _cache_entry(reply: Reply) -> dict[str, Any]:
 def _cached_reply(hit: dict[str, Any] | None, candidates: Iterable[Target]) -> Reply | None:
     """A cache hit as a Reply, or None when it cannot serve this request: the
     entry must be well formed and its target must still be a candidate (it may
-    have been disabled, removed, or excluded by a feature requirement since)."""
+    have been disabled, removed, or excluded by a feature requirement since),
+    with the same provider endpoint and adapter that produced the answer."""
     if not isinstance(hit, dict):
         return None
     text, provider_id, model = hit.get("text"), hit.get("provider_id"), hit.get("model")
@@ -204,7 +212,13 @@ def _cached_reply(hit: dict[str, Any] | None, candidates: Iterable[Target]) -> R
         and (message is None or isinstance(message, dict))
     ):
         return None
-    if not any(t.provider.id == provider_id and t.model == model for t in candidates):
+    fingerprint = hit.get("target")
+    if not any(
+        t.provider.id == provider_id
+        and t.model == model
+        and fingerprint == target_fingerprint(t.provider, t.model)
+        for t in candidates
+    ):
         return None
     return Reply(
         text=text,
@@ -1565,7 +1579,7 @@ class Pool:
             )
             # A cut-off answer is never cached: a hit would replay it as complete.
             if self._cache is not None and cache_key is not None and not reply.finish_reason:
-                self._cache.put(cache_key, _cache_entry(reply))
+                self._cache.put(cache_key, _cache_entry(reply, target))
                 emit(self._on_event, "cache_store", key=cache_key, target=target.name)
             return reply
 

@@ -343,8 +343,8 @@ def test_cached_string_usage_counters_are_normalized(providers, env, quota, tmp_
     pool = Pool(providers[:1], quota=quota, env=env, post=make_post({}), cache=cache)
     pool.ask("hello")
     key = next(iter(_keys(cache)))
-    cache.put(key, {"text": "ok", "provider_id": "alpha", "model": "alpha-small",
-                    "prompt_tokens": "7", "completion_tokens": "x"})
+    stored = cache.get(key)
+    cache.put(key, {**stored, "prompt_tokens": "7", "completion_tokens": "x"})
     reply = pool.ask("hello")
     assert reply.cached and reply.prompt_tokens == 7 and reply.completion_tokens is None
 
@@ -352,3 +352,29 @@ def test_cached_string_usage_counters_are_normalized(providers, env, quota, tmp_
 def _keys(cache):
     with sqlite3.connect(cache.path) as conn:
         return [row[0] for row in conn.execute("SELECT key FROM cache")]
+
+
+def test_cache_entry_is_not_replayed_after_the_endpoint_changes(providers, env, quota, tmp_path):
+    """Same provider id and model, different base URL: the old answer came from
+    another endpoint and must not be served."""
+    import dataclasses
+
+    cache = Cache(ttl=999.0, path=tmp_path / "c.db")
+    first = Pool(providers[:1], quota=quota, env=env, post=make_post({}), cache=cache)
+    first.ask("hello")
+    assert first.ask("hello").cached
+
+    moved = dataclasses.replace(providers[0], base_url="https://alpha-new.test/v1")
+    second = Pool([moved], quota=quota, env=env, post=make_post({}), cache=cache)
+    assert not second.ask("hello").cached
+
+
+def test_cache_entry_without_an_endpoint_fingerprint_is_ignored(providers, env, quota, tmp_path):
+    cache = Cache(ttl=999.0, path=tmp_path / "c.db")
+    pool = Pool(providers[:1], quota=quota, env=env, post=make_post({}), cache=cache)
+    pool.ask("hello")
+    [key] = _keys(cache)
+    stored = cache.get(key)
+    stored.pop("target")
+    cache.put(key, stored)
+    assert not pool.ask("hello").cached

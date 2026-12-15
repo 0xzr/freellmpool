@@ -651,7 +651,7 @@ class AsyncPool:
             )
             # A cut-off answer is never cached: a hit would replay it as complete.
             if p._cache is not None and cache_key is not None and not reply.finish_reason:
-                await asyncio.to_thread(p._cache.put, cache_key, _cache_entry(reply))
+                await asyncio.to_thread(p._cache.put, cache_key, _cache_entry(reply, target))
                 emit(p._on_event, "cache_store", key=cache_key, target=target.name)
             return reply
 
