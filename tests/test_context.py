@@ -198,7 +198,7 @@ def test_async_parity_raises_context_window_exceeded():
     asyncio.run(run())
 
 
-def test_proxy_returns_413_and_skips_buffered_fallback():
+def test_proxy_returns_413_without_calling_a_route_known_to_be_too_small():
     import json as _json
     import threading
     import urllib.error
@@ -229,19 +229,21 @@ def test_proxy_returns_413_and_skips_buffered_fallback():
         except urllib.error.HTTPError as e:
             return e.code, _json.load(e)
 
+    long_prompt = "word " * 5000  # ~6000 tokens, over the 4096 the provider reports
     try:
-        status, body = call({"model": "auto", "messages": [{"role": "user", "content": "hi"}]})
+        status, body = call({"model": "auto", "messages": [{"role": "user", "content": long_prompt}]})
         assert status == 413
         assert body["error"]["type"] == "context_length_exceeded"
 
-        # Streaming path: still 413, and it must NOT fall back to a buffered completion.
+        # Streaming path: still 413. The buffered fallback skips the route whose
+        # limit it just learned, so it makes no further provider call.
         post.calls.clear()
         status, body = call(
-            {"model": "auto", "stream": True, "messages": [{"role": "user", "content": "hi"}]}
+            {"model": "auto", "stream": True, "messages": [{"role": "user", "content": long_prompt}]}
         )
         assert status == 413
         assert body["error"]["type"] == "context_length_exceeded"
-        assert post.calls == []  # no buffered retry
+        assert post.calls == []
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -339,3 +341,64 @@ def test_stream_error_drain_is_bounded():
     # ~500 bytes / 50 per chunk -> ~10 chunks: a positive, bounded read (not 0, not infinite).
     assert 0 < consumed["n"] <= 20
     assert "x" in str(ei.value)  # the drained prefix reached the error message
+
+
+_LONG = "word " * 5000
+
+
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        ("/v1/chat/completions", {"model": "auto", "stream": True, "messages": [{"role": "user", "content": _LONG}]}),
+        ("/v1/responses", {"model": "auto", "stream": True, "input": _LONG}),
+        (
+            "/v1/messages",
+            {"model": "claude-x", "stream": True, "max_tokens": 64, "messages": [{"role": "user", "content": _LONG}]},
+        ),
+    ],
+)
+def test_streamed_request_uses_a_larger_route_that_cannot_stream(path, payload):
+    """Only the small route can stream; the Gemini route is big enough but
+    buffered-only. A streamed request must reach it instead of returning 413."""
+    import json as _json
+    import threading
+    import urllib.request
+
+    from helpers import gemini_body
+
+    from freellmpool.proxy import serve
+
+    small = _provider("small", "small.test", Model("m", context=1000))
+    big = Provider(
+        id="big",
+        label="big",
+        adapter="gemini",
+        base_url="https://big.test/v1beta",
+        auth="none",
+        models=(Model("g", context=1_000_000),),
+    )
+    post = make_post({"big.test": (200, gemini_body("from the big route"))})
+    stream_calls = []
+
+    def stream_post(url, headers, body, timeout):
+        stream_calls.append(url)
+        return 400, iter(['{"error":{"message":"unexpected"}}'])
+
+    pool = Pool([small, big], post=post, stream_post=stream_post)
+    httpd = serve(pool, host="127.0.0.1", port=0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        req = urllib.request.Request(
+            base + path,
+            data=_json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req) as resp:  # noqa: S310 (localhost test)
+            status, body = resp.status, resp.read().decode()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert status == 200
+    assert "from the big route" in body
+    assert stream_calls == []  # the small route was skipped on its declared size

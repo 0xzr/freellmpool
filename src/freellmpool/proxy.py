@@ -1012,15 +1012,13 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                     timeout=max(0.0, deadline - pool._clock()),
                     protocol="anthropic_messages",
                 )
-            except ContextWindowExceeded as exc:
-                self._anthropic_error(413, str(exc), "context_length_exceeded")
-                return True
             except ValueError as exc:
                 self._anthropic_error(400, str(exc))
                 return True
-            except (NoProvidersConfigured, AllProvidersExhausted, StopIteration):
-                return False
             except Exception:  # noqa: BLE001 - pre-commit buffered fallback is safe
+                # Nothing is sent yet. The buffered path also tries routes that
+                # cannot stream (larger contexts among them) and reports its own
+                # 413 or client error when none can serve the request.
                 return False
 
             provider_id = str(meta.get("provider", "auto")) if isinstance(meta, dict) else "auto"
@@ -1506,24 +1504,11 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                     task=task,
                 )
                 meta = next(gen)  # provider/model chosen, or raises before any bytes
-            except ContextWindowExceeded as exc:
-                # input is too long for every model — fail loudly, don't retry buffered.
-                self._error(413, str(exc), "context_length_exceeded")
-                return
-            except (NoProvidersConfigured, AllProvidersExhausted, StopIteration) as exc:
-                # No streamable target (for example only Gemini-adapter providers)
-                # is not "no providers": the buffered path below still answers, and
-                # it reports 503 itself when nothing at all can serve the request.
-                if isinstance(exc, AllProvidersExhausted):
-                    client_status = getattr(exc, "client_status", None)
-                    if isinstance(client_status, int) and 400 <= client_status < 500:
-                        self._error(
-                            client_status,
-                            getattr(exc, "client_message", None) or str(exc),
-                            "invalid_request_error",
-                        )
-                        return
-                # nothing streamable succeeded — fall back to a buffered completion
+            except (NoProvidersConfigured, AllProvidersExhausted, StopIteration):
+                # Nothing is sent yet, so fall back to a buffered completion, as
+                # Messages and Responses do. It also tries routes that cannot
+                # stream (Gemini, plugins, larger contexts) and reports its own
+                # 503, 413 or client error when none can serve the request.
                 reply = self._resolve(
                     req,
                     norm,
@@ -1675,15 +1660,11 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                     timeout=max(0.0, deadline - pool._clock()),
                     protocol="responses",
                 )
-            except ContextWindowExceeded as exc:
-                self._error(413, str(exc), "context_length_exceeded")
-                return True
             except ValueError as exc:
                 self._error(400, str(exc), "invalid_request_error")
                 return True
-            except (NoProvidersConfigured, AllProvidersExhausted, StopIteration):
-                return False
             except Exception:  # noqa: BLE001 - pre-commit buffered fallback is safe
+                # Same rule as Messages: the buffered path reports its own errors.
                 return False
 
             provider_id = str(meta.get("provider", "auto")) if isinstance(meta, dict) else "auto"
