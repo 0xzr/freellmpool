@@ -64,9 +64,10 @@ spending provider quota. A request explicitly pinned to exactly one provider
 and one model ignores the evidence. Running the canaries therefore makes agent
 traffic faster and more reliable, but it is never a prerequisite.
 
-Evidence is bound to the provider id, adapter, base URL, and model id. Changing
-an adapter, endpoint, or model id invalidates the old evidence automatically;
-run the canaries again. Unsupported feature results remain separate from
+Evidence is bound to the provider id, adapter, the base URL requests really go
+to (Cloudflare's with the account id filled in), and model id. Changing an
+adapter, endpoint, Cloudflare account, or model id invalidates the old evidence
+automatically; run the canaries again. Unsupported feature results remain separate from
 provider availability health and do not open availability circuits.
 
 `freellmpool models --json`, the proxy `/v1/models` responses, and `/status`

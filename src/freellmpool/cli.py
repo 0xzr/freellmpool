@@ -429,7 +429,7 @@ def cmd_models(args: argparse.Namespace) -> int:
 
     catalog = _runtime_catalog()
     configured = {p.id for p in configured_providers(catalog)}
-    conformance = ConformanceStore()
+    conformance = ConformanceStore(env=effective_env())
     conformance_snapshot = conformance.snapshot()
     only = set(args.providers.split(",")) if args.providers else None
     if args.json:
@@ -1206,7 +1206,7 @@ def cmd_conformance_run(args: argparse.Namespace) -> int:
         print("freellmpool: no configured provider/model matched the conformance filters", file=sys.stderr)
         return 3
 
-    store = ConformanceStore()
+    store = ConformanceStore(env=env)
     rows: list[dict[str, Any]] = []
     for target_provider, target_model in targets:
         results = run_target_canaries(

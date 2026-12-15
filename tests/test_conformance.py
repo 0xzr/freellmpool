@@ -1029,3 +1029,43 @@ def test_canary_answers_count_against_model_and_shared_provider_quota(tmp_path):
     assert quota.used("shared", "model-1") == 3
     other = Target(provider, "model-2", 0)
     assert target_remaining(other, QuotaStore(tmp_path / "quota.json").snapshot()) == 47
+
+
+def _cloudflare_provider() -> Provider:
+    return Provider(
+        id="cloudflare",
+        label="Cloudflare",
+        adapter="cloudflare",
+        base_url="https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
+        key_env="CLOUDFLARE_API_TOKEN",
+        extra_env=("CLOUDFLARE_ACCOUNT_ID",),
+        models=(Model("m"),),
+    )
+
+
+def test_evidence_is_bound_to_the_effective_endpoint(tmp_path):
+    """One Cloudflare account's `unsupported` result must not exclude another
+    account, and evidence saved under the old, account-less identity is not reused."""
+    from freellmpool.conformance import target_fingerprint
+    from freellmpool.router import Target
+
+    provider = _cloudflare_provider()
+    target = Target(provider, "m", 0)
+    path = tmp_path / "conformance.json"
+    first = ConformanceStore(path, env={"CLOUDFLARE_ACCOUNT_ID": "acct-1"})
+    first.record(provider, "m", FEATURE_TOOLS, status=STATUS_UNSUPPORTED, classification="unsupported")
+    assert first.eligible_targets([target], {FEATURE_TOOLS}) == []
+
+    second = ConformanceStore(path, env={"CLOUDFLARE_ACCOUNT_ID": "acct-2"})
+    assert second.evidence(provider, "m") == {}
+    assert second.eligible_targets([target], {FEATURE_TOOLS}) == [target]
+
+    legacy = tmp_path / "legacy.json"
+    ConformanceStore(legacy).record(
+        provider, "m", FEATURE_TOOLS, status=STATUS_UNSUPPORTED, classification="unsupported"
+    )
+    assert ConformanceStore(legacy, env={"CLOUDFLARE_ACCOUNT_ID": "acct-1"}).evidence(provider, "m") == {}
+
+    # An endpoint without an account template keeps one identity either way.
+    plain = _provider("alpha")
+    assert target_fingerprint(plain, "model-1", env={}) == target_fingerprint(plain, "model-1")

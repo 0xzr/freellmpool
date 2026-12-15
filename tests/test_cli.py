@@ -50,7 +50,7 @@ def test_cli_models_json_is_machine_readable(monkeypatch, capsys, tmp_path):
         status=STATUS_PASS,
         classification="verified",
     )
-    monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda: store)
+    monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda **_kwargs: store)
 
     assert main(["models", "--json", "--all"]) == 0
 
@@ -125,7 +125,7 @@ def test_cli_models_and_conformance_include_plugin_providers(
         "freellmpool.cli.configured_providers",
         lambda providers, env=None: providers,
     )
-    monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda: store)
+    monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda **_kwargs: store)
     monkeypatch.setattr("freellmpool.cli.run_target_canaries", fake_run)
 
     assert main(["models", "--providers", "plugin", "--json"]) == 0
@@ -214,7 +214,7 @@ def test_cli_conformance_run_is_bounded_machine_readable(monkeypatch, capsys, tm
 
     monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [provider])
     monkeypatch.setattr("freellmpool.cli.configured_providers", lambda catalog, env=None: catalog)
-    monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda: store)
+    monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda **_kwargs: store)
     monkeypatch.setattr("freellmpool.cli.run_target_canaries", fake_run)
 
     assert (
@@ -276,7 +276,7 @@ def test_cli_conformance_disabled_canary_requires_one_exact_target(
 
     monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [provider])
     monkeypatch.setattr("freellmpool.cli.configured_providers", lambda catalog, env=None: catalog)
-    monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda: store)
+    monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda **_kwargs: store)
     monkeypatch.setattr("freellmpool.cli.run_target_canaries", fake_run)
 
     assert (
@@ -388,7 +388,7 @@ def test_cli_conformance_run_uses_only_catalog_allowlisted_secret_keys(
         json.dumps({"READY_KEY": secret, "NOT_IN_CATALOG": "must-not-be-imported"}),
     )
     monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [provider])
-    monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda: store)
+    monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda **_kwargs: store)
     monkeypatch.setattr("freellmpool.cli.run_target_canaries", fake_run)
 
     assert main(["conformance", "run", "--features", "chat", "--json"]) == 0
@@ -1837,7 +1837,7 @@ def test_cli_conformance_run_reports_an_unsaveable_store_without_a_traceback(
 
     monkeypatch.setattr(store, "record", unreadable)
     monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [provider])
-    monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda: store)
+    monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda **_kwargs: store)
     monkeypatch.setattr(
         "freellmpool.cli.run_target_canaries",
         lambda provider, model, **kwargs: {"chat": {"status": "pass", "classification": "verified"}},
@@ -2024,3 +2024,38 @@ def test_cli_conformance_records_quota_and_skips_exhausted_targets(
 
     assert main(["conformance", "run", "--features", "chat", "--model", "b"]) == 0
     assert probed[-1] == ("spent", "b")
+
+
+def test_cli_conformance_evidence_follows_the_cloudflare_account(monkeypatch, capsys, tmp_path):
+    """`conformance run` and `models --json` bind evidence to the account id in use."""
+    from freellmpool.cli import main
+
+    provider = Provider(
+        id="cloudflare",
+        label="Cloudflare",
+        adapter="cloudflare",
+        base_url="https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
+        auth="none",
+        extra_env=("CLOUDFLARE_ACCOUNT_ID",),
+        models=(Model("m"),),
+    )
+    path = tmp_path / "conformance.json"
+    monkeypatch.setenv("FREELLMPOOL_CONFORMANCE_FILE", str(path))
+    monkeypatch.setenv("FREELLMPOOL_QUOTA_PATH", str(tmp_path / "quota.json"))
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct-1")
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [provider])
+    monkeypatch.setattr("freellmpool.cli.configured_providers", lambda catalog, env=None: catalog)
+    monkeypatch.setattr(
+        "freellmpool.cli.run_target_canaries",
+        lambda *_a, **_k: {"tools": {"status": "unsupported", "classification": "unsupported"}},
+    )
+
+    assert main(["conformance", "run", "--features", "tools"]) == 0
+    capsys.readouterr()
+
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct-2")
+    assert main(["models", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["capabilities"] == {}
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct-1")
+    assert main(["models", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["capabilities"]["tools"]["status"] == "unsupported"

@@ -105,10 +105,21 @@ def default_conformance_path(env: Mapping[str, str] | None = None) -> Path:
     return Path.home() / ".config" / "freellmpool" / "conformance.json"
 
 
-def target_fingerprint(provider: Provider, model: str) -> str:
-    """Stable identity used to invalidate evidence after adapter/model endpoint changes."""
+def target_fingerprint(
+    provider: Provider, model: str, *, env: dict[str, str] | None = None
+) -> str:
+    """Stable identity used to invalidate evidence after adapter/model endpoint changes.
 
-    value = "\0".join((provider.id, provider.adapter, provider.base_url, model))
+    With ``env`` it hashes the URL requests really go to (Cloudflare's account id
+    filled in), so one account's evidence is not reused for another.
+    """
+
+    base_url = provider.base_url
+    if env is not None:
+        from .client import effective_base_url
+
+        base_url = effective_base_url(provider, env)
+    value = "\0".join((provider.id, provider.adapter, base_url, model))
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
@@ -188,10 +199,15 @@ def _target_recency(value: object) -> str:
 
 
 class ConformanceStore:
-    """Small JSON-backed feature evidence store shared by CLI, router, and proxy."""
+    """Small JSON-backed feature evidence store shared by CLI, router, and proxy.
 
-    def __init__(self, path: Path | str | None = None):
-        self.path = Path(path) if path is not None else default_conformance_path()
+    ``env`` is the environment requests are sent with; evidence is recorded and
+    read under the endpoint it resolves to (see :func:`target_fingerprint`).
+    """
+
+    def __init__(self, path: Path | str | None = None, *, env: dict[str, str] | None = None):
+        self.path = Path(path) if path is not None else default_conformance_path(env)
+        self.env = env
         self._lock = threading.Lock()
 
     def _load(self, *, for_write: bool = False) -> dict[str, Any]:
@@ -287,7 +303,7 @@ class ConformanceStore:
             state = self._load(for_write=True)
             targets = state["targets"]
             raw = targets.get(key)
-            fingerprint = target_fingerprint(provider, model)
+            fingerprint = target_fingerprint(provider, model, env=self.env)
             if not isinstance(raw, dict) or raw.get("fingerprint") != fingerprint:
                 if key not in targets and len(targets) >= _MAX_TARGETS:
                     oldest = min(
@@ -328,7 +344,8 @@ class ConformanceStore:
         if not isinstance(raw_targets, Mapping):
             return {}
         raw = raw_targets.get(f"{provider.id}/{model}")
-        if not isinstance(raw, dict) or raw.get("fingerprint") != target_fingerprint(provider, model):
+        fingerprint = target_fingerprint(provider, model, env=self.env)
+        if not isinstance(raw, dict) or raw.get("fingerprint") != fingerprint:
             return {}
         return {name: dict(row) for name, row in raw.get("features", {}).items()}
 
