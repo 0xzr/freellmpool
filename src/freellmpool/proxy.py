@@ -2806,6 +2806,8 @@ def _tool_choice_problem(tools: list[dict[str, Any]] | None, tool_choice: object
     if isinstance(tool_choice, dict):
         function = tool_choice.get("function")
         name = function.get("name") if isinstance(function, dict) else None
+        if tool_choice.get("type") == "function" and (not isinstance(name, str) or not name):
+            return "'tool_choice' must name the function to call in function.name"
         if isinstance(name, str) and name not in names:
             return f"'tool_choice' names {name!r}, which is not one of the offered tools"
     return None

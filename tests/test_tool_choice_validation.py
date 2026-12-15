@@ -81,6 +81,14 @@ def test_unusable_anthropic_tools_are_refused(tools, message):
             },
         ),
         (
+            "/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "f"}}],
+                "tool_choice": {"type": "function", "function": {}},
+            },
+        ),
+        (
             "/v1/messages",
             {
                 "max_tokens": 64,
