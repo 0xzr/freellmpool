@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 
 # TOML basic strings must escape backslash, double-quote, and control characters
 # (newline, CR, etc.). Tab is allowed literally. Anything generated from
@@ -31,6 +34,12 @@ def toml_escape(value: str) -> str:
     return "".join(out)
 
 
+def toml_key(key: str) -> str:
+    """A key as written: bare when TOML allows it, otherwise quoted (so a dotted
+    alias such as ``gpt-4.1`` stays one key instead of becoming a nested table)."""
+    return key if _BARE_KEY.fullmatch(key) else f'"{toml_escape(key)}"'
+
+
 def toml_value(value: Any) -> str:
     if isinstance(value, bool):
         return str(value).lower()
@@ -42,8 +51,8 @@ def toml_value(value: Any) -> str:
 def dump_simple_toml(data: dict[str, dict[str, Any]]) -> str:
     chunks = []
     for table, values in data.items():
-        lines = [f"[{table}]"]
+        lines = [f"[{toml_key(table)}]"]
         for key, value in values.items():
-            lines.append(f"{key} = {toml_value(value)}")
+            lines.append(f"{toml_key(key)} = {toml_value(value)}")
         chunks.append("\n".join(lines))
     return "\n\n".join(chunks) + ("\n" if chunks else "")

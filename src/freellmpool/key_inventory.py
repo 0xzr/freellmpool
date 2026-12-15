@@ -7,8 +7,10 @@ stay in env vars, config.toml, a shell profile, or a real secret manager.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import tempfile
 import tomllib
 from dataclasses import dataclass
 from datetime import date
@@ -134,15 +136,26 @@ def default_config_path() -> Path:
     return Path.home() / ".config" / "freellmpool" / "config.toml"
 
 
-def _restrict_owner_read_write(fd: int) -> None:
-    """Best-effort 0600 permission narrowing for an open secret file descriptor."""
-    fchmod = getattr(os, "fchmod", None)
-    if not callable(fchmod):
-        return
+def _write_private(path: Path, text: str) -> None:
+    """Replace ``path`` (or the file it links to) with ``text`` atomically.
+
+    The new contents go to a private (0600) temporary file in the same
+    directory first, so a failure never leaves the original truncated and the
+    secret bytes never exist at a wider mode.
+    """
+    target = Path(os.path.realpath(path))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     try:
-        fchmod(fd, 0o600)
-    except OSError:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_name)
+        raise
 
 
 def read_existing_toml(path: Path) -> dict[str, Any]:
@@ -162,31 +175,28 @@ def read_existing_toml(path: Path) -> dict[str, Any]:
 def upsert_config_key(env_var: str, value: str, path: Path | None = None) -> Path:
     """Write one [keys] value to config.toml and return the path.
 
-    This small writer preserves existing top-level tables that we understand,
-    but does not preserve comments. It is used by the interactive CLI helper.
+    This small writer keeps every table of string, number and boolean values,
+    but not comments, and refuses a file it could not rewrite unchanged. It is
+    used by the interactive CLI helper.
     """
     path = path or default_config_path()
-    raw = read_existing_toml(path)
-    data: dict[str, dict[str, Any]] = {
-        str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)
-    }
-    keys = dict(data.get("keys", {}))
-    keys[env_var] = value
-    data["keys"] = keys
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Open at 0o600 *before* writing, so the secret bytes never exist at a
-    # world-readable mode (closes the create-then-chmod TOCTOU window). fchmod
-    # also narrows an already-existing file, which O_CREAT's mode would not touch.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        text_fh = os.fdopen(fd, "w", encoding="utf-8")  # takes ownership of fd
-    except BaseException:
-        os.close(fd)  # fdopen failed — close the raw fd ourselves
-        raise
-    with text_fh:  # closes fd on exit
-        _restrict_owner_read_write(fd)  # narrow an already-existing file too
-        text_fh.write(dump_simple_toml(data))
+    _write_private(path, _config_with_keys(path, {env_var: value}))
     return path
+
+
+def _config_with_keys(path: Path, values: dict[str, str]) -> str:
+    data = read_existing_toml(path)
+    keys = data.get("keys", {})
+    if isinstance(keys, dict) and all(isinstance(table, dict) for table in data.values()):
+        data["keys"] = {**keys, **values}
+        text = dump_simple_toml(data)
+        with contextlib.suppress(tomllib.TOMLDecodeError):
+            if tomllib.loads(text) == data:
+                return text
+    raise ValueError(
+        f"{path} uses TOML that keys add cannot rewrite unchanged (for example "
+        "nested tables, arrays or dates); add the key to its [keys] table by hand"
+    )
 
 
 def append_inventory_record(record: KeyRecord, path: Path | None = None) -> Path:

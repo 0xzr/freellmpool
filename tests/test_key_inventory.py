@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 from freellmpool.key_inventory import (
     KeyRecord,
     append_inventory_record,
@@ -102,3 +104,77 @@ def test_key_record_safe_notes_redacts_secrets():
 
     assert record.safe_notes() == redact_secrets(notes)
     assert "sk-abcdefghijk" not in record.safe_notes()
+
+
+def test_upsert_config_key_keeps_dotted_and_colon_alias_keys(tmp_path):
+    import tomllib
+
+    path = tmp_path / "config.toml"
+    original = (
+        "[aliases]\n"
+        '"gpt-4.1" = "p/a"\n'
+        '"gpt-oss:20b" = "p/b"\n'
+        "\n"
+        '["odd table"]\n'
+        '"key with space" = 1.5\n'
+    )
+    path.write_text(original, encoding="utf-8")
+
+    upsert_config_key("GROQ_API_KEY", "secret", path)
+
+    assert tomllib.loads(path.read_text(encoding="utf-8")) == {
+        **tomllib.loads(original),
+        "keys": {"GROQ_API_KEY": "secret"},
+    }
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        'mode = "wise"\n[keys]\nA = "1"\n',
+        "[settings]\nports = [1, 2]\n",
+        "[settings.proxy]\nhost = 'x'\n",
+        "[settings]\nsince = 2026-01-01\n",
+        'keys = "not a table"\n',
+    ],
+)
+def test_upsert_config_key_refuses_structures_it_cannot_rewrite(tmp_path, original):
+    path = tmp_path / "config.toml"
+    path.write_text(original, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="by hand"):
+        upsert_config_key("GROQ_API_KEY", "secret", path)
+
+    assert path.read_text(encoding="utf-8") == original
+
+
+def test_upsert_config_key_failure_never_truncates_the_config(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    original = '[keys]\nGROQ_API_KEY = "keep-me"\n'
+    path.write_text(original, encoding="utf-8")
+
+    def broken_dump(data):
+        raise RuntimeError("serializer failed")
+
+    monkeypatch.setattr("freellmpool.key_inventory.dump_simple_toml", broken_dump)
+    with pytest.raises(RuntimeError):
+        upsert_config_key("CEREBRAS_API_KEY", "new", path)
+
+    assert path.read_text(encoding="utf-8") == original
+    assert [p.name for p in tmp_path.iterdir()] == ["config.toml"]
+
+
+def test_upsert_config_key_replaces_through_a_symlink_at_0600(tmp_path):
+    target = tmp_path / "dotfiles" / "config.toml"
+    target.parent.mkdir()
+    target.write_text('[keys]\nGROQ_API_KEY = "old"\n', encoding="utf-8")
+    target.chmod(0o644)
+    link = tmp_path / "config.toml"
+    link.symlink_to(target)
+
+    upsert_config_key("GROQ_API_KEY", "new", link)
+
+    assert link.is_symlink()
+    assert 'GROQ_API_KEY = "new"' in target.read_text(encoding="utf-8")
+    if hasattr(os, "fchmod"):
+        assert oct(target.stat().st_mode & 0o777) == "0o600"
