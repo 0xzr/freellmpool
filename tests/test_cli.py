@@ -1941,3 +1941,35 @@ def test_cli_doctor_fails_on_an_unreadable_user_provider_catalog(tmp_path, monke
     out = capsys.readouterr().out
     assert "catalog: FAIL" in out
     assert "could not be read" in out
+
+
+def test_cli_conformance_implicit_run_skips_pin_only_models(monkeypatch, capsys, tmp_path):
+    """A default run never spends a pin-only (trial-credit) model; --model still can."""
+    from freellmpool.cli import main
+    from freellmpool.conformance import ConformanceStore
+
+    provider = Provider(
+        id="trial",
+        label="Trial",
+        adapter="openai",
+        base_url="https://trial.test/v1",
+        auth="none",
+        models=(Model("credits", auto=False), Model("free")),
+    )
+    store = ConformanceStore(tmp_path / "conformance.json")
+    probed = []
+
+    def fake_run(provider, model, **kwargs):
+        probed.append(model)
+        return {"chat": {"status": "pass", "classification": "verified"}}
+
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [provider])
+    monkeypatch.setattr("freellmpool.cli.configured_providers", lambda catalog, env=None: catalog)
+    monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda *_a, **_k: store)
+    monkeypatch.setattr("freellmpool.cli.run_target_canaries", fake_run)
+
+    assert main(["conformance", "run", "--features", "chat"]) == 0
+    assert main(["conformance", "run", "--features", "chat", "--all-models"]) == 0
+    assert probed == ["free", "free"]
+    assert main(["conformance", "run", "--features", "chat", "--model", "credits"]) == 0
+    assert probed[-1] == "credits"

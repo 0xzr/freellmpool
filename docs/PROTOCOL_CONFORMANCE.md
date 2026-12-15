@@ -7,8 +7,10 @@ for each exact provider/model target.
 
 ## Run and inspect canaries
 
-Run the default deterministic matrix against at most the first enabled model
-of eight configured providers:
+Run the default deterministic matrix against at most the first automatic
+model (enabled and not pin-only) of eight configured providers. A pin-only
+model, such as one that spends trial credits, is probed only when named with
+`--model`:
 
 ```bash
 freellmpool conformance run

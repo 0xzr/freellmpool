@@ -1172,10 +1172,13 @@ def cmd_conformance_run(args: argparse.Namespace) -> int:
         for provider in configured:
             if only is not None and provider.id not in only:
                 continue
+            # Without --model, probe only models automatic routing may use: a
+            # pin-only model (for example one spending trial credits) needs --model.
             models = [
                 model
                 for model in provider.models
-                if model.enabled and (args.model is None or model.name == args.model)
+                if model.enabled
+                and (model.auto if args.model is None else model.name == args.model)
             ]
             if not args.all_models:
                 models = models[:1]
