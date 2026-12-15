@@ -236,6 +236,21 @@ const keyless = await toolRequests({ provider: { id: "freellmpool", settings: { 
 if (keyless !== expected("http://100.64.0.42:9090", "Bearer env-key")) {
   fail("tools did not fall back to FREELLMPOOL_PROXY_KEY: " + keyless)
 }
+const emptyKey = { id: "freellmpool", settings: { baseURL: "http://100.64.0.42:9090/v1", apiKey: "" } }
+const withEmptyKey = await toolRequests({ provider: structuredClone(emptyKey) }, keyed)
+if (withEmptyKey !== expected("http://100.64.0.42:9090", "Bearer env-key")) {
+  fail("an empty provider apiKey did not fall back to FREELLMPOOL_PROXY_KEY: " + withEmptyKey)
+}
+if ((await setup({ seed: { provider: structuredClone(emptyKey) }, plugin: keyed })).provider.settings.apiKey !== "env-key") {
+  fail("an empty provider apiKey was not filled with FREELLMPOOL_PROXY_KEY")
+}
+const literalDummy = await toolRequests(
+  { provider: { id: "freellmpool", settings: { baseURL: "http://100.64.0.42:9090/v1", apiKey: "dummy-key" } } },
+  keyed,
+)
+if (literalDummy !== expected("http://100.64.0.42:9090", "Bearer dummy-key")) {
+  fail("tools dropped a configured apiKey that equals the placeholder: " + literalDummy)
+}
 const localWithEnv = await toolRequests(undefined, keyed)
 if (localWithEnv !== expected("http://127.0.0.1:7777", "Bearer env-key")) {
   fail("tools did not send FREELLMPOOL_PROXY_KEY to the env proxy: " + localWithEnv)

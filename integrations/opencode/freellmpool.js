@@ -222,19 +222,18 @@ export default Plugin.define({
           if (!draft.name) draft.name = "freellmpool (free pool)";
           if (!draft.package) draft.package = PROVIDER_PACKAGE;
           const user = draft.settings && typeof draft.settings === "object" ? draft.settings : {};
-          const settings = { ...defaults, ...user };
+          // One key for chats and tools: an explicit Authorization header (any case), then
+          // the provider's apiKey, then FREELLMPOOL_PROXY_KEY. No header is added here,
+          // so nothing overrides a configured key; an empty apiKey counts as unset.
+          const key = user.apiKey || PROXY_KEY;
+          const settings = { ...defaults, ...user, apiKey: key || DUMMY_KEY };
           if (MODELS_DISCOVERY) {
             settings.modelsDiscovery = { enabled: true, ...(user.modelsDiscovery ?? {}) };
           }
           draft.settings = settings;
-          // One key for chats and tools: an explicit Authorization header (any case), then
-          // the provider's apiKey, then FREELLMPOOL_PROXY_KEY (already the apiKey default),
-          // so no header is added here that could override a configured key.
           proxy = {
             url: String(settings.baseURL || BASE_URL).replace(/\/+$/, "").replace(/\/v1$/, ""),
-            authorization:
-              explicitAuthorization(draft.headers) ||
-              (settings.apiKey && settings.apiKey !== DUMMY_KEY ? `Bearer ${settings.apiKey}` : ""),
+            authorization: explicitAuthorization(draft.headers) || (key ? `Bearer ${key}` : ""),
           };
           if (integrationOk && !draft.integrationID) draft.integrationID = INTEGRATION_ID;
         });
