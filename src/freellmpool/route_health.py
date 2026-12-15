@@ -657,10 +657,14 @@ class RouteHealthStore:
     ) -> dict[str, dict[str, Any]]:
         if self.stale_after <= 0:
             return routes
+        # An open circuit or half-open probe whose deadline is still ahead is live
+        # state, not a stale sample: a provider's Retry-After can outlast the
+        # retention window, and dropping the row would reopen the route early.
         return {
             key: row
             for key, row in routes.items()
             if now - (_number(row.get("updated_at")) or 0.0) <= self.stale_after
+            or _circuit_deadline(row) > now
         }
 
     def _bound(self, routes: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -751,6 +755,16 @@ def _integer(value: Any) -> int:
 
 def _state(value: object) -> str:
     return value if isinstance(value, str) and value in _VALID_STATES else "closed"
+
+
+def _circuit_deadline(row: dict[str, Any]) -> float:
+    """When an open circuit or half-open probe lease ends; 0.0 for a closed one."""
+    state = _state(row.get("state"))
+    if state == "open":
+        return _number(row.get("open_until")) or 0.0
+    if state == "half_open":
+        return _number(row.get("half_open_until")) or 0.0
+    return 0.0
 
 
 def _record(row: dict[str, Any]) -> HealthRecord:
