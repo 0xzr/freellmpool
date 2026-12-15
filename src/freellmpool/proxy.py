@@ -457,10 +457,13 @@ def _routing_and_model(headers: Any, requested: str) -> tuple[str | None, str]:
     model selection. Returns ``(routing_override, requested_model)``."""
     override = routing_override(headers.get("X-Freellmpool-Routing"))
     if isinstance(requested, str):
-        # accept bare or provider-qualified aliases: 'spread', 'freellmpool/spread',
-        # and 'freellmpool/auto' (opencode sends its provider name as the prefix). No real
-        # pool model is named after a routing keyword or 'auto', so the suffix check is safe.
-        alias = requested.rsplit("/", 1)[-1].lower()
+        # Accept bare aliases ('spread', 'auto') and the 'freellmpool/' prefix that
+        # OpenCode sends. Any other prefix is an explicit provider pin: llm7 really
+        # has a model named 'fast', so 'llm7/fast' must not become the fast mode.
+        prefix, _, alias = requested.rpartition("/")
+        if prefix and prefix.lower() != "freellmpool":
+            return override, requested
+        alias = alias.lower()
         alias_override = routing_override(alias)
         if alias_override is not None:
             override = override or alias_override
