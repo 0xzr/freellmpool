@@ -76,15 +76,37 @@ def test_profile_install_prints_quickstart_and_snippets(capsys):
 def test_opencode_profile_defaults_to_long_running_agent_route_and_timeouts():
     profile = PROFILES["opencode"]
     config = json.loads(profile.config_snippets["opencode.json"])
-    provider = config["provider"]["freellmpool"]
+    provider = config["providers"]["freellmpool"]
 
     assert profile.model_family == "agent"
     assert config["model"] == "freellmpool/agent"
     assert "agent" in provider["models"]
-    assert provider["options"]["headerTimeout"] >= 600_000
-    assert provider["options"]["timeout"] >= 600_000
-    assert provider["options"]["chunkTimeout"] >= 60_000
-    assert provider["options"]["apiKey"] == "{env:FREELLMPOOL_PROXY_KEY}"
+    assert provider["settings"]["headerTimeout"] >= 600_000
+    assert provider["settings"]["timeout"] >= 600_000
+    assert provider["settings"]["chunkTimeout"] >= 60_000
+    assert provider["settings"]["apiKey"] == "{env:FREELLMPOOL_PROXY_KEY}"
+
+
+def test_opencode_profile_generates_the_v2_setup_the_plugin_documents():
+    """The generated config has the provider shape the OpenCode v2 plugin documents,
+    and the env exports name the proxy address its tools and toast read."""
+    from pathlib import Path
+
+    readme = (
+        Path(__file__).resolve().parents[1] / "integrations" / "opencode" / "README.md"
+    ).read_text(encoding="utf-8")
+    block = readme.split("copy the provider block", 1)[1].split("```jsonc", 1)[1]
+    documented = json.loads(block.split("```", 1)[0])["providers"]["freellmpool"]
+
+    profile = profile_with_base_url(PROFILES["opencode"], "http://100.64.0.42:9090")
+    provider = json.loads(profile.config_snippets["opencode.json"])["providers"]["freellmpool"]
+
+    assert provider["package"] == documented["package"]
+    assert set(documented["settings"]) <= set(provider["settings"])
+    assert provider["settings"]["baseURL"] == "http://100.64.0.42:9090/v1"
+    assert set(provider["models"]) == set(documented["models"])
+    exports = profile.config_snippets["env exports"].splitlines()
+    assert "export FREELLMPOOL_PROXY_URL=http://100.64.0.42:9090" in exports
 
 
 def test_hermes_profile_uses_supported_custom_endpoint(capsys):

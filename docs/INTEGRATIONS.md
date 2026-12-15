@@ -126,11 +126,11 @@ catalog returned by the proxy's `/v1/models` endpoint.
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "provider": {
+  "providers": {
     "freellmpool": {
       "name": "freellmpool (free pool)",
-      "npm": "@ai-sdk/openai-compatible",
-      "options": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
         "baseURL": "http://localhost:8080/v1",
         "apiKey": "{env:FREELLMPOOL_PROXY_KEY}",
         "headerTimeout": 600000,

@@ -63,10 +63,10 @@ freellmpool provider and set it as your model. The routing aliases let you pick 
 routed:</p>
 <pre><code>{
   "model": "freellmpool/agent",
-  "provider": {
+  "providers": {
     "freellmpool": {
-      "npm": "@ai-sdk/openai-compatible",
-      "options": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
         "baseURL": "http://localhost:8080/v1",
         "apiKey": "{env:FREELLMPOOL_PROXY_KEY}",
         "headerTimeout": 600000,

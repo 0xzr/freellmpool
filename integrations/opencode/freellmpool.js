@@ -16,6 +16,7 @@
 // reference it from opencode.json `plugins`. Config:
 //   FREELLMPOOL_PROXY_URL         base URL (default http://localhost:8080)
 //   FREELLMPOOL_PROXY_KEY         sent as `Authorization: Bearer <key>` if the proxy needs one
+//   (a configured `freellmpool` provider's baseURL and key win over both, for the tools too)
 //   FREELLMPOOL_TOAST             set to 0/false/off to silence the served-model toast
 //   FREELLMPOOL_MODELS_DISCOVERY  set to 1/true/on to enable modelsDiscovery in provider settings
 
@@ -41,22 +42,25 @@ const PROVIDER_MODELS = {
   fair:    { name: "Fair — provider quota spread" },
 };
 
-function authHeaders() {
-  return PROXY_KEY ? { Authorization: `Bearer ${PROXY_KEY}` } : {};
+// The proxy the tools and the toast talk to: { url, authorization }.
+const ENV_PROXY = { url: BASE_URL, authorization: PROXY_KEY ? `Bearer ${PROXY_KEY}` : "" };
+
+function authHeaders(proxy) {
+  return proxy.authorization ? { Authorization: proxy.authorization } : {};
 }
 
-// GET or POST <path> as JSON. Never throws — returns {ok, data?, error?} so a down
-// proxy surfaces as a friendly message instead of crashing the tool/hook.
-async function requestJSON(path, { body, timeoutMs = TIMEOUT_MS } = {}) {
+// GET or POST <path> on `proxy` as JSON. Never throws — returns {ok, data?, error?} so a
+// down proxy surfaces as a friendly message instead of crashing the tool/hook.
+async function requestJSON(proxy, path, { body, timeoutMs = TIMEOUT_MS } = {}) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
-    const res = await fetch(`${BASE_URL}${path}`, {
+    const res = await fetch(`${proxy.url}${path}`, {
       method: body === undefined ? "GET" : "POST",
       headers: {
         Accept: "application/json",
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-        ...authHeaders(),
+        ...authHeaders(proxy),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: ac.signal,
@@ -74,7 +78,7 @@ async function requestJSON(path, { body, timeoutMs = TIMEOUT_MS } = {}) {
     const why = err?.name === "AbortError"
       ? `timed out after ${timeoutMs}ms`
       : err?.message || String(err);
-    return { ok: false, error: `cannot reach freellmpool proxy at ${BASE_URL} (${why})` };
+    return { ok: false, error: `cannot reach freellmpool proxy at ${proxy.url} (${why})` };
   } finally {
     clearTimeout(timer);
   }
@@ -175,7 +179,12 @@ export default Plugin.define({
       console.error("[freellmpool] integration.transform failed:", err?.message || err);
     }
 
+    // Companion requests (tools, toast) must reach the proxy the provider uses, with the
+    // same credentials, so a configured provider entry overrides the env defaults.
+    let proxy = ENV_PROXY;
+
     await ctx.provider.transform((editor) => {
+      proxy = ENV_PROXY;
       const headers = PROXY_KEY ? { authorization: `Bearer ${PROXY_KEY}` } : undefined;
       const current = editor.get(PROVIDER_ID);
       // Defaults the proxy needs; anything the user configured always wins.
@@ -212,6 +221,11 @@ export default Plugin.define({
           if (headers && !draft.headers?.authorization) {
             draft.headers = { ...draft.headers, ...headers };
           }
+          proxy = {
+            url: String(settings.baseURL || BASE_URL).replace(/\/+$/, "").replace(/\/v1$/, ""),
+            authorization:
+              draft.headers?.authorization || (user.apiKey ? `Bearer ${user.apiKey}` : ""),
+          };
           if (integrationOk && !draft.integrationID) draft.integrationID = INTEGRATION_ID;
         });
       }
@@ -249,7 +263,7 @@ export default Plugin.define({
           additionalProperties: false,
         },
         execute: async (input) => {
-          const { ok, data, error } = await requestJSON("/status");
+          const { ok, data, error } = await requestJSON(proxy, "/status");
           if (!ok) return { content: `freellmpool status unavailable: ${error}` };
           return { content: renderStatus(data, { verbose: !!input.verbose }) };
         },
@@ -266,7 +280,7 @@ export default Plugin.define({
           additionalProperties: false,
         },
         execute: async () => {
-          const { ok, data, error } = await requestJSON("/v1/models");
+          const { ok, data, error } = await requestJSON(proxy, "/v1/models");
           if (!ok) return { content: `freellmpool models unavailable: ${error}` };
           const ids = (data?.data || []).map((m) => m.id).filter(Boolean);
           if (!ids.length) return { content: "freellmpool: no models reported." };
@@ -306,7 +320,7 @@ export default Plugin.define({
             return { content: "freellmpool_tokenmax: 'prompt' is required" };
           const body = { prompt: String(input.prompt) };
           if (typeof input.max_models === "number") body.max_models = input.max_models;
-          const { ok, data, error } = await requestJSON("/tokenmax", { body, timeoutMs: 180000 });
+          const { ok, data, error } = await requestJSON(proxy, "/tokenmax", { body, timeoutMs: 180000 });
           if (!ok) return { content: `freellmpool tokenmax unavailable: ${error}` };
           const answers = Array.isArray(data.answers) ? data.answers : [];
           const lines = [
@@ -353,7 +367,7 @@ export default Plugin.define({
       const created = toMs(info.time?.created);
       const completed = toMs(info.time?.completed);
       for (let attempt = 0; attempt < 4 && !abort.signal.aborted; attempt++) {
-        const { ok, data } = await requestJSON("/status");
+        const { ok, data } = await requestJSON(proxy, "/status");
         if (ok) {
           const recent = Array.isArray(data.recent) ? data.recent : [];
           if (recent.some((r) => typeof r?.ts === "number")) {

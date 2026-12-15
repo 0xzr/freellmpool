@@ -288,6 +288,8 @@ def test_init_plan_carries_a_custom_port_into_profile_commands(monkeypatch, tmp_
     assert _commands(setup) == ["freellmpool profile install opencode --base-url http://127.0.0.1:9090"]
     assert _commands(foreground) == ["freellmpool proxy --port 9090"]
     assert "freellmpool profile doctor opencode --dry-run --base-url http://127.0.0.1:9090" in client
+    # The OpenCode plugins' tools and toast find the proxy through this variable.
+    assert "export FREELLMPOOL_PROXY_URL=http://127.0.0.1:9090" in _commands(client)
     assert "8080" not in out
 
 

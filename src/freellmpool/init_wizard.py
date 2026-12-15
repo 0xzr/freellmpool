@@ -282,6 +282,9 @@ def render_setup_plan(
                 f"export FREELLMPOOL_BASE_URL={base}/v1",
             ]
         )
+    if agent == "opencode":
+        # The freellmpool OpenCode plugins read the proxy address from this variable.
+        client_lines.append(f"export FREELLMPOOL_PROXY_URL={base}")
     if not client_lines:
         client_lines.append("# Connect your client after the foreground server is ready.")
     lines.extend(client_lines)

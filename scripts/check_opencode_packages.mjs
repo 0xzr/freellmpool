@@ -96,6 +96,8 @@ function smokeServer(installDir) {
   const script = `
 process.env.FREELLMPOOL_TOAST = "0"
 process.env.FREELLMPOOL_MODELS_DISCOVERY = "1"
+process.env.FREELLMPOOL_PROXY_URL = "http://127.0.0.1:7777"
+delete process.env.FREELLMPOOL_PROXY_KEY
 const mod = await import("opencode-freellmpool")
 if (mod.default?.id !== "freellmpool" || typeof mod.default?.setup !== "function") throw new Error("server plugin did not load")
 
@@ -186,6 +188,31 @@ for (const alias of ALIASES) {
 const broken = await setup({ integrationFails: true })
 if (broken.provider?.integrationID !== undefined) fail("provider was linked to an integration that failed to register")
 if (!broken.modelIDs.includes("agent")) fail("provider models were lost when the integration failed")
+
+// 4. the tools reach the proxy the provider uses: its configured baseURL and key, else the env
+const requests = []
+globalThis.fetch = async (url, init) => {
+  requests.push(String(url) + " " + (init?.headers?.Authorization ?? "no-auth"))
+  return { ok: true, status: 200, text: async () => "{}" }
+}
+async function toolRequests(seed) {
+  requests.length = 0
+  const { tools } = await setup({ seed })
+  await tools.get("freellmpool_status").execute({})
+  await tools.get("freellmpool_models").execute({})
+  await tools.get("freellmpool_tokenmax").execute({ prompt: "hi" })
+  return requests.join(" | ")
+}
+const expected = (origin, auth) =>
+  ["/status", "/v1/models", "/tokenmax"].map((path) => origin + path + " " + auth).join(" | ")
+const remote = await toolRequests({
+  provider: { id: "freellmpool", settings: { baseURL: "http://100.64.0.42:9090/v1/", apiKey: "remote-key" } },
+})
+if (remote !== expected("http://100.64.0.42:9090", "Bearer remote-key")) {
+  fail("tools ignored the configured provider proxy: " + remote)
+}
+const local = await toolRequests(undefined)
+if (local !== expected("http://127.0.0.1:7777", "no-auth")) fail("tools ignored FREELLMPOOL_PROXY_URL: " + local)
 `
   run(process.execPath, ["--input-type=module", "-e", script], { cwd: installDir })
 }

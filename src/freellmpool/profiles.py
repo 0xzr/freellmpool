@@ -115,11 +115,12 @@ _PROFILES: tuple[Profile, ...] = (
                 {
                     "$schema": "https://opencode.ai/config.json",
                     "model": "freellmpool/agent",
-                    "provider": {
+                    # OpenCode v2 provider shape, as integrations/opencode documents it.
+                    "providers": {
                         "freellmpool": {
                             "name": "freellmpool (free pool)",
-                            "npm": "@ai-sdk/openai-compatible",
-                            "options": {
+                            "package": "@opencode/ai/providers/openai-compatible",
+                            "settings": {
                                 "baseURL": f"{_DEFAULT_PROXY}/v1",
                                 "apiKey": "{env:FREELLMPOOL_PROXY_KEY}",
                                 "headerTimeout": 600_000,
@@ -141,7 +142,9 @@ _PROFILES: tuple[Profile, ...] = (
             ),
             "env exports": (
                 f"export OPENAI_BASE_URL={_DEFAULT_PROXY}/v1\n"
-                f"export OPENAI_API_KEY={_SHELL_PROXY_KEY}"
+                f"export OPENAI_API_KEY={_SHELL_PROXY_KEY}\n"
+                "# the freellmpool OpenCode plugins read the proxy address from here\n"
+                f"export FREELLMPOOL_PROXY_URL={_DEFAULT_PROXY}"
             ),
         },
         doctor_checks=[

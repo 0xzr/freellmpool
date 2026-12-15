@@ -123,7 +123,9 @@ below into its configuration. The plugin never rewrites that file.
 | `FREELLMPOOL_MODELS_DISCOVERY` | off | set to `1`/`true`/`on` to merge `modelsDiscovery: { enabled: true }` into the provider settings, new or already configured; your own `modelsDiscovery` values win (for `opencode-models-discovery`) |
 
 If a `freellmpool` provider is already configured, the plugin only fills in what is missing
-(package, `baseURL`, `apiKey`, integration) and never overwrites your values. The served-model
+(package, `baseURL`, `apiKey`, integration) and never overwrites your values. The tools and the
+toast then use that provider's `baseURL` (minus `/v1`) and key, so they reach the same proxy as
+your chats; the variables above apply only where the provider does not set them. The served-model
 toast matches the proxy's `recent[].ts` timestamps against the message's creation and
 completion times, so it needs the proxy and OpenCode clocks to be roughly in sync. It only
 appears for messages OpenCode attributes to the `freellmpool` provider, and stays quiet when
