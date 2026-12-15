@@ -980,6 +980,9 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 else:
                     self._anthropic_error(502, str(exc), "all_providers_exhausted")
                 return
+            choice = req.get("tool_choice")
+            if isinstance(choice, dict) and choice.get("disable_parallel_tool_use") is True:
+                _keep_first_tool_call(reply)
             served = {"provider": reply.provider_id, "model": reply.model, "attempts": reply.attempts}
             if req.get("stream"):
                 if self._send_sse(reply_to_sse(reply, display_model)):
@@ -1450,6 +1453,10 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                     "invalid_request_error",
                 )
                 return
+            parallel = req.get("parallel_tool_calls", True)
+            if not isinstance(parallel, bool):
+                self._error(400, "'parallel_tool_calls' must be a boolean", "invalid_request_error")
+                return
             # True token streaming for plain chat; tools/stream falls back to buffered.
             if req.get("stream") and not tools and response_format is None:
                 self._stream_chat(req, norm)
@@ -1463,6 +1470,8 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             )
             if reply is None:
                 return
+            if not parallel:
+                _keep_first_tool_call(reply)
             served = {"provider": reply.provider_id, "model": reply.model, "attempts": reply.attempts}
             if req.get("stream"):
                 if self._send_sse(_sse_chunks(reply)):
@@ -1621,6 +1630,10 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             except ValueError as exc:
                 self._error(400, str(exc), "invalid_request_error")
                 return
+            parallel = req.get("parallel_tool_calls", True)
+            if not isinstance(parallel, bool):
+                self._error(400, "'parallel_tool_calls' must be a boolean", "invalid_request_error")
+                return
             # Tool calls, image/rich input, structured output, and reasoning
             # retain buffered replay so their complete structured items remain
             # intact. Plain text uses genuine upstream-to-downstream streaming.
@@ -1648,13 +1661,15 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             )
             if reply is None:
                 return
+            if not parallel:
+                _keep_first_tool_call(reply)
             served = {"provider": reply.provider_id, "model": reply.model, "attempts": reply.attempts}
             if req.get("stream"):
-                if self._send_sse(_responses_sse_events(reply)):
+                if self._send_sse(_responses_sse_events(reply, parallel_tool_calls=parallel)):
                     record_recent(served)
             else:
                 record_recent(served)
-                self._send(200, _to_responses_object(reply))
+                self._send(200, _to_responses_object(reply, parallel_tool_calls=parallel))
 
         def _stream_responses_text(
             self,
@@ -3006,7 +3021,16 @@ def _responses_incomplete(finish_reason: object) -> dict[str, Any] | None:
     return None
 
 
-def _to_responses_object(reply: Any) -> dict[str, Any]:
+def _keep_first_tool_call(reply: Any) -> None:
+    """``parallel_tool_calls: false`` (Anthropic ``disable_parallel_tool_use``):
+    a provider that still returned several calls gets only its first one
+    passed on; the client runs it and the model plans the next step after."""
+    calls = (reply.message or {}).get("tool_calls")
+    if isinstance(calls, list) and len(calls) > 1:
+        reply.message = {**reply.message, "tool_calls": calls[:1]}
+
+
+def _to_responses_object(reply: Any, *, parallel_tool_calls: bool = True) -> dict[str, Any]:
     rid = f"resp-freellmpool-{reply.provider_id}"
     incomplete = _responses_incomplete(getattr(reply, "finish_reason", None))
     status = "incomplete" if incomplete else "completed"
@@ -3030,7 +3054,7 @@ def _to_responses_object(reply: Any) -> dict[str, Any]:
         "model": f"{reply.provider_id}/{reply.model}",
         "output": output,
         "output_text": reply.text or "",  # string per the Responses schema (never null)
-        "parallel_tool_calls": True,
+        "parallel_tool_calls": parallel_tool_calls,
         "previous_response_id": None,
         "reasoning": {"effort": None, "summary": None},
         "store": False,
@@ -3051,9 +3075,9 @@ def _to_responses_object(reply: Any) -> dict[str, Any]:
     }
 
 
-def _responses_sse_events(reply: Any) -> Iterator[Any]:
+def _responses_sse_events(reply: Any, *, parallel_tool_calls: bool = True) -> Iterator[Any]:
     """Yield Responses-API SSE blocks (typed events) for a finished reply."""
-    obj = _to_responses_object(reply)
+    obj = _to_responses_object(reply, parallel_tool_calls=parallel_tool_calls)
     sequence_number = 0
 
     def event(name: Any, payload: Any) -> Any:
