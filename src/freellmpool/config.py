@@ -14,6 +14,7 @@ environment are returned by :func:`configured_providers`.
 from __future__ import annotations
 
 import copy
+import hashlib
 import ipaddress
 import logging
 import os
@@ -260,24 +261,24 @@ def _config_file_path(env: dict[str, str]) -> Path | None:
 
 
 def _path_signature(path: Path | None) -> tuple[Any, ...]:
-    """Full cache identity, including create/delete and atomic replacement."""
+    """Cache identity for a config file: its path, existence, mode and content hash.
+
+    Hashing the content (these files are a few KB) catches every edit, including a
+    same-size rewrite inside one filesystem timestamp tick or one that restores the
+    old mtime, which a stat-only key misses.
+    """
     if path is None:
-        return ("", False, 0, 0, 0, 0, 0, 0)
+        return ("", False, 0, "")
     normalized = path.expanduser().resolve(strict=False)
     try:
         stat = normalized.stat()
     except OSError:
-        return (str(normalized), False, 0, 0, 0, 0, 0, 0)
-    return (
-        str(normalized),
-        True,
-        int(getattr(stat, "st_dev", 0)),
-        int(getattr(stat, "st_ino", 0)),
-        int(getattr(stat, "st_mode", 0)),
-        int(stat.st_size),
-        int(stat.st_mtime_ns),
-        int(getattr(stat, "st_ctime_ns", 0)),
-    )
+        return (str(normalized), False, 0, "")
+    try:
+        digest = hashlib.sha256(normalized.read_bytes()).hexdigest()
+    except OSError as exc:  # present but unreadable: _read_toml_cached reports it
+        digest = f"unreadable:{exc.errno}"
+    return (str(normalized), True, int(stat.st_mode), digest)
 
 
 @lru_cache(maxsize=128)
