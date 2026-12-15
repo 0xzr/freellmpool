@@ -1688,6 +1688,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             attempts = meta.get("attempts", 1) if isinstance(meta, dict) else 1
             attempts = attempts if isinstance(attempts, int) else 1
             created_at = int(time.time())
+            parallel = req.get("parallel_tool_calls", True) is not False
             item_id = f"msg-{provider_id}"
             sequence_number = 0
             text_parts: list[str] = []
@@ -1712,6 +1713,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                                 model_name,
                                 "",
                                 created_at=created_at,
+                                parallel_tool_calls=parallel,
                                 status="in_progress",
                             ),
                         },
@@ -1725,6 +1727,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                                 model_name,
                                 "",
                                 created_at=created_at,
+                                parallel_tool_calls=parallel,
                                 status="in_progress",
                             ),
                         },
@@ -1772,6 +1775,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                                         model_name,
                                         partial,
                                         created_at=created_at,
+                                        parallel_tool_calls=parallel,
                                         status="failed",
                                         error={
                                             "code": "server_error",
@@ -1850,6 +1854,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                                     model_name,
                                     text,
                                     created_at=created_at,
+                                    parallel_tool_calls=parallel,
                                     status=status,
                                     incomplete_details=incomplete,
                                 ),
@@ -3037,6 +3042,7 @@ def _responses_live_text_object(
     status: str,
     error: dict[str, Any] | None = None,
     incomplete_details: dict[str, Any] | None = None,
+    parallel_tool_calls: bool = True,
 ) -> dict[str, Any]:
     """Build the response snapshot carried by live Responses SSE terminals."""
     finished = status == "completed"
@@ -3065,7 +3071,7 @@ def _responses_live_text_object(
         "model": f"{provider_id}/{model_name}",
         "output": output,
         "output_text": text,
-        "parallel_tool_calls": True,
+        "parallel_tool_calls": parallel_tool_calls,
         "previous_response_id": None,
         "reasoning": {"effort": None, "summary": None},
         "store": False,

@@ -113,3 +113,22 @@ def test_a_tool_choice_no_offered_tool_can_meet_is_a_400(server, path, payload, 
     assert status == 400, body
     assert "tool" in json.loads(body)["error"]["message"]
     assert post.calls == [] and stream_post.calls == []
+
+
+@pytest.mark.parametrize("parallel", [True, False])
+def test_live_responses_stream_reports_parallel_tool_calls(server, parallel):
+    base, _post_calls, stream_post = server
+    status, body = _post(
+        base,
+        "/v1/responses",
+        {"model": "auto", "input": "hi", "stream": True, "parallel_tool_calls": parallel},
+    )
+    assert status == 200
+    assert stream_post.calls, "expected the live text stream"
+    snapshots = [
+        json.loads(line[len("data: ") :])["response"]
+        for line in body.splitlines()
+        if line.startswith("data: ") and '"response"' in line
+    ]
+    assert snapshots
+    assert {snapshot["parallel_tool_calls"] for snapshot in snapshots} == {parallel}
