@@ -369,7 +369,8 @@ Release 0.12.0 proxy surfaces:
 - `/v1/messages` — experimental Anthropic-compatible Messages path with the
   same incremental-text / buffered-tool split.
 - `/v1/embeddings` and `/v1/audio/transcriptions` — OpenAI-compatible embedding
-  and Whisper-style multipart transcription.
+  (`float` or `base64` vectors at each model's native size; `dimensions` is not
+  supported) and Whisper-style multipart transcription.
 - `/v1/models` — routing aliases plus concrete `provider/model` ids.
 - `/v1/models?ready=true` — the same shape, limited to locally ready targets.
 - `/v1/providers` — authenticated, secret-free provider/model readiness details.
