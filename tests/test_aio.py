@@ -628,3 +628,20 @@ def test_async_chat_accepts_multipart_text_like_sync(providers, env, quota):
     reply = asyncio.run(pool.aask("hi"))
     assert reply.text == "hello"
     assert reply.prompt_tokens == 3
+
+
+def test_async_required_tool_choice_rejects_prose(providers, env, quota):
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    call = {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    apost = _async_post(
+        {
+            "alpha.test": (200, {"choices": [{"message": {"content": "prose"}}]}),
+            "beta.test": (200, {"choices": [{"message": {"tool_calls": [call]}}]}),
+        }
+    )
+    pool = AsyncPool(Pool(providers[:2], quota=quota, env=env), apost=apost)
+    reply = asyncio.run(
+        pool.achat([{"role": "user", "content": "hi"}], tools=tools, tool_choice="required")
+    )
+    assert any("alpha.test" in c["url"] for c in apost.calls)
+    assert reply.provider_id == "beta"

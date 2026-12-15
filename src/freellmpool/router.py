@@ -125,6 +125,19 @@ def _is_health_failure(exc: Exception) -> bool:
     return True  # connection error, timeout, etc.
 
 
+def _reply_problem(reply: Reply, tool_choice: Any) -> str | None:
+    """Why a decoded reply must not count as a success, or None if it can."""
+    has_tool_calls = bool(reply.message and reply.message.get("tool_calls"))
+    if not reply.text and not has_tool_calls:
+        return "empty completion"
+    required = tool_choice == "required" or (
+        isinstance(tool_choice, dict) and tool_choice.get("type") == "function"
+    )
+    if required and not has_tool_calls:
+        return "no tool call for a required tool_choice"
+    return None
+
+
 def _is_account_quota_exhaustion(
     exc: ProviderHTTPError,
     provider_id: str | None = None,
@@ -1374,13 +1387,13 @@ class Pool:
                 attempts.append((target.name, f"{type(exc).__name__}: {exc}"))
                 continue
 
-            has_tool_calls = bool(reply.message and reply.message.get("tool_calls"))
-            if not reply.text and not has_tool_calls:
+            problem = _reply_problem(reply, tool_choice)
+            if problem is not None:
                 non_ctx_failure = True
-                self.metrics.record_failure(target.name, "empty completion")
+                self.metrics.record_failure(target.name, problem)
                 self._record_route_empty(target, lease)
-                emit(self._on_event, "error", target=target.name, reason="empty completion")
-                attempts.append((target.name, "empty completion"))
+                emit(self._on_event, "error", target=target.name, reason=problem)
+                attempts.append((target.name, problem))
                 continue
 
             latency_ms = max(0.0, (self._clock() - started) * 1000.0)

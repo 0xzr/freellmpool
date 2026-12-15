@@ -76,6 +76,35 @@ def _usage_of(body: dict[str, Any], key: str = "usage") -> dict[str, Any]:
     return usage if isinstance(usage, dict) else {}
 
 
+def _valid_tool_calls(raw: object) -> list[dict[str, Any]]:
+    """Keep only tool calls a client can execute: a named function with JSON-text
+    arguments. Malformed entries (e.g. ``[null]``) would otherwise count as a
+    successful reply and break the Anthropic and Responses converters later."""
+    calls: list[dict[str, Any]] = []
+    for index, call in enumerate(raw if isinstance(raw, list) else []):
+        if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+            continue
+        function: dict[str, Any] = call["function"]
+        name = function.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        arguments = function.get("arguments")
+        if isinstance(arguments, dict):
+            arguments = json.dumps(arguments)
+        elif not isinstance(arguments, str):
+            arguments = "{}"
+        call_id = call.get("id")
+        calls.append(
+            {
+                **call,
+                "id": call_id if isinstance(call_id, str) and call_id else f"call_{index}",
+                "type": "function",
+                "function": {**function, "name": name, "arguments": arguments},
+            }
+        )
+    return calls
+
+
 def _openai_reply(provider: Any, model: str, body: dict[str, Any]) -> Reply:
     """Decode an OpenAI-style chat completion body (shared by sync and async)."""
     choices = body.get("choices")
@@ -86,6 +115,11 @@ def _openai_reply(provider: Any, model: str, body: dict[str, Any]) -> Reply:
     message = choices[0].get("message") or {}
     if not isinstance(message, dict):
         raise ProviderHTTPError(502, "malformed message in response", retryable=True)
+    if "tool_calls" in message:
+        message = dict(message)
+        tool_calls = _valid_tool_calls(message.pop("tool_calls"))
+        if tool_calls:
+            message["tool_calls"] = tool_calls
     usage = _usage_of(body)
     return Reply(
         text=_strip_think(_content_text(message.get("content"))),

@@ -46,6 +46,7 @@ from .router import (
     _is_account_quota_exhaustion,
     _is_health_failure,
     _provider_first_wave,
+    _reply_problem,
 )
 from .routing_modes import normalize_routing_mode
 from .task_quality import TASK_GENERAL, resolve_task, validate_task
@@ -663,13 +664,13 @@ class AsyncPool:
                 attempts.append((target.name, f"{type(exc).__name__}: {exc}"))
                 continue
 
-            has_tool_calls = bool(reply.message and reply.message.get("tool_calls"))
-            if not reply.text and not has_tool_calls:
+            problem = _reply_problem(reply, tool_choice)
+            if problem is not None:
                 non_ctx_failure = True
-                p.metrics.record_failure(target.name, "empty completion")
+                p.metrics.record_failure(target.name, problem)
                 await asyncio.to_thread(p._record_route_empty, target, lease)
-                emit(p._on_event, "error", target=target.name, reason="empty completion")
-                attempts.append((target.name, "empty completion"))
+                emit(p._on_event, "error", target=target.name, reason=problem)
+                attempts.append((target.name, problem))
                 continue
 
             latency_ms = max(0.0, (p._clock() - started) * 1000.0)

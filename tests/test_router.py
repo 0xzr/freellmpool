@@ -750,3 +750,51 @@ def test_authorized_retry_can_recover_newly_opened_route(quota, tmp_path, monkey
     assert calls == ["alpha", "beta", "alpha"]
     assert row.state == "closed"
     assert row.failures == 1 and row.successes == 1
+
+
+_TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+_CALL = {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+
+
+def _tool_body(message):
+    return {"choices": [{"message": {"role": "assistant", **message}}]}
+
+
+def test_valid_tool_calls_drops_malformed_entries_and_fills_ids():
+    from freellmpool.client import _valid_tool_calls
+
+    assert _valid_tool_calls([None, {"function": {"name": ""}}, "x"]) == []
+    (call,) = _valid_tool_calls([{"function": {"name": "f", "arguments": {"a": 1}}}])
+    assert call["id"] == "call_0"
+    assert call["function"] == {"name": "f", "arguments": '{"a": 1}'}
+
+
+def test_malformed_tool_calls_fail_over_instead_of_succeeding(providers, env, quota):
+    post = make_post(
+        {
+            "alpha.test": (200, _tool_body({"content": "", "tool_calls": [None]})),
+            "beta.test": (200, _tool_body({"content": None, "tool_calls": [_CALL]})),
+        }
+    )
+    pool = Pool(providers[:2], quota=quota, env=env, post=post)
+    reply = pool.chat([{"role": "user", "content": "hi"}], tools=_TOOLS, providers=["alpha", "beta"])
+    assert [c["url"].split("/")[2] for c in post.calls][0] == "alpha.test"
+    assert reply.provider_id == "beta"
+    assert reply.message["tool_calls"][0]["function"]["name"] == "lookup"
+
+
+def test_required_tool_choice_rejects_a_prose_answer(providers, env, quota):
+    post = make_post(
+        {
+            "alpha.test": (200, _tool_body({"content": "I would call lookup."})),
+            "beta.test": (200, _tool_body({"content": None, "tool_calls": [_CALL]})),
+        }
+    )
+    pool = Pool(providers[:2], quota=quota, env=env, post=post)
+    reply = pool.chat(
+        [{"role": "user", "content": "hi"}], tools=_TOOLS, tool_choice="required"
+    )
+    assert any("alpha.test" in c["url"] for c in post.calls)
+    assert reply.provider_id == "beta"
+    # Without a required choice, prose is a valid answer.
+    assert pool.chat([{"role": "user", "content": "hi"}], tools=_TOOLS).text
