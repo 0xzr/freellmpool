@@ -295,6 +295,10 @@ def _classify(status: int | None, err: str, model: str = "") -> str:
     )
     # The model's own name may contain a word such as "plan"; judge the rest.
     reason = low.replace(model.lower(), " ") if model else low
+    # "does not exist or you do not have access to it" is the standard
+    # OpenAI-style unknown-model answer (Groq, Cerebras); its access clause is
+    # boilerplate, and a model the free key cannot reach is no use either.
+    reason = reason.replace("or you do not have access to it", " ")
     if (
         status in (400, 404, 410, 422)
         and not _NOT_RETIREMENT.search(reason)

@@ -49,7 +49,9 @@ The local refresh procedure:
    is an endpoint, account or parameter error such as a 404 "No endpoints
    found that match your data policy": the script only calls a model dead when
    the error says the model is unknown or removed, or a 404/410 names it, and
-   the message does not blame a data policy, plan, access or parameter.
+   the message does not blame a data policy, plan, access or parameter (the
+   standard "does not exist or you do not have access to it" answer still
+   counts as removal).
 4. Edit `src/freellmpool/providers.toml`, then run
    `python3 scripts/validate_catalog.py`, `scripts/check-counts` (update every
    count claim it reports), `python3 scripts/render_assets.py` on the pinned
