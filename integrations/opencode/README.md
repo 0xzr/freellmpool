@@ -124,8 +124,10 @@ below into its configuration. The plugin never rewrites that file.
 
 If a `freellmpool` provider is already configured, the plugin only fills in what is missing
 (package, `baseURL`, `apiKey`, integration) and never overwrites your values. The served-model
-toast matches the proxy's `recent[].ts` timestamps against the message creation time, so it
-needs the proxy and OpenCode clocks to be roughly in sync.
+toast matches the proxy's `recent[].ts` timestamps against the message's creation and
+completion times, so it needs the proxy and OpenCode clocks to be roughly in sync. It only
+appears for messages OpenCode attributes to the `freellmpool` provider, and stays quiet when
+no single proxy entry fits the message.
 
 The plugin never throws on a down proxy — the tools return a short message and the
 toast hook stays quiet.

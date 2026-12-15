@@ -340,23 +340,34 @@ export default Plugin.define({
       });
 
     // The proxy stamps every `recent` entry with `ts` (epoch seconds, when the reply was
-    // served). Only an entry served after the message was created can be this message's;
-    // if more than one qualifies (parallel sessions, a title request) the answer is
-    // ambiguous and no toast is shown. Streaming requests are recorded when the stream
-    // ends, so retry briefly before giving up.
+    // served). Only an entry served between the message's creation and its completion can
+    // be this message's; if more than one qualifies (parallel sessions, a title request) the
+    // answer is ambiguous and no toast is shown. Without a usable creation time there is
+    // nothing to match against, so no toast either. Streaming requests are recorded just
+    // after the stream ends (possibly a moment after the client marked the message
+    // complete), so the completion bound gets a little slack and lookups retry briefly.
+    // Only a proxy that sends no `ts` at all falls back to the newest entry.
+    const COMPLETION_SLACK_MS = 1000;
     const toMs = (v) => (typeof v === "number" ? v : Date.parse(v));
     async function servedFor(info) {
       const created = toMs(info.time?.created);
+      const completed = toMs(info.time?.completed);
       for (let attempt = 0; attempt < 4 && !abort.signal.aborted; attempt++) {
         const { ok, data } = await requestJSON("/status");
         if (ok) {
           const recent = Array.isArray(data.recent) ? data.recent : [];
-          if (recent.some((r) => typeof r?.ts === "number") && Number.isFinite(created)) {
-            const hits = recent.filter((r) => typeof r?.ts === "number" && r.ts * 1000 >= created);
+          if (recent.some((r) => typeof r?.ts === "number")) {
+            if (!Number.isFinite(created)) return undefined;
+            const hits = recent.filter(
+              (r) =>
+                typeof r?.ts === "number" &&
+                r.ts * 1000 >= created &&
+                (!Number.isFinite(completed) || r.ts * 1000 <= completed + COMPLETION_SLACK_MS),
+            );
             if (hits.length === 1) return hits[0];
             if (hits.length > 1) return undefined;
           } else if (recent.length) {
-            return recent[0]; // proxy without `ts`, or message without a creation time
+            return recent[0]; // legacy proxy without `ts`: best effort
           }
         }
         await sleep(250 * (attempt + 1));
@@ -368,9 +379,10 @@ export default Plugin.define({
       if (event?.type !== "message.updated") return;
       const info = event.properties?.info ?? event.data?.info;
       if (!info || info.role !== "assistant" || !info.finish) return;
-      // Only replies that came through freellmpool; skip other providers' messages.
+      // Only replies that came through freellmpool. OpenCode names the provider on every
+      // assistant message, so a message without one cannot be attributed: stay quiet.
       const provider = info.providerID ?? info.model?.providerID;
-      if (typeof provider === "string" && provider !== String(PROVIDER_ID)) return;
+      if (provider == null || String(provider) !== String(PROVIDER_ID)) return;
       if (seen.has(info.id)) return;
       seen.add(info.id);
       if (seen.size > 200) seen.delete(seen.values().next().value);
