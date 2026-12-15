@@ -29,6 +29,19 @@ _DEFAULT_PROXY = "http://localhost:8080"
 # Shell value for a client key: the proxy key when FREELLMPOOL_PROXY_KEY holds it
 # (proxy authentication on), otherwise any placeholder the proxy ignores.
 _SHELL_PROXY_KEY = '"${FREELLMPOOL_PROXY_KEY:-anything}"'
+_TAILNET_AGENT = "Tailnet remote agent"
+
+
+def _tailnet_agent_snippet(origin: str) -> str:
+    """Shell setup that points a remote agent at the Tailnet proxy at ``origin``."""
+    parts = urlsplit(origin)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return (
+        "# On the agent machine, point at the Tailnet proxy\n"
+        f"# (`freellmpool tailnet connect {parts.hostname} --port {port}` prints the full setup):\n"
+        f"export OPENAI_BASE_URL={origin}/v1\n"
+        f"export OPENAI_API_KEY={_SHELL_PROXY_KEY}"
+    )
 
 
 @dataclass(frozen=True)
@@ -393,12 +406,7 @@ _PROFILES: tuple[Profile, ...] = (
                 "    command: claude\n"
                 "    # user-owned paid tool; configure your own Anthropic key"
             ),
-            "Tailnet remote agent": (
-                "# On the agent machine, point at the Tailnet proxy:\n"
-                "# (run `freellmpool tailnet connect <host> --port 8080` on the client)\n"
-                "export OPENAI_BASE_URL=http://<tailnet-host>:8080/v1\n"
-                "export OPENAI_API_KEY=<proxy-key-from-server>"
-            ),
+            _TAILNET_AGENT: _tailnet_agent_snippet("http://<tailnet-host>:8080"),
         },
         doctor_checks=[
             DoctorCheck("binary", "freellmpool CLI", "freellmpool"),
@@ -585,7 +593,11 @@ def profile_with_base_url(profile: Profile, base_url: str) -> Profile:
     else:
         profile_base = root
     snippets = {
-        label: snippet.replace(_DEFAULT_PROXY, root)
+        label: (
+            _tailnet_agent_snippet(root)
+            if label == _TAILNET_AGENT
+            else snippet.replace(_DEFAULT_PROXY, root)
+        )
         for label, snippet in profile.config_snippets.items()
     }
     checks = tuple(

@@ -507,3 +507,14 @@ def test_profile_doctor_codex_against_the_real_proxy(
     else:
         assert "authentication unverified (HTTP 401)" in responses_line
     assert "codex-doctor-proxy-secret" not in out
+
+
+def test_metaswarm_tailnet_snippet_follows_the_requested_base_url(capsys):
+    assert main(["profile", "install", "metaswarm", "--base-url", "http://100.64.0.42:9090"]) == 0
+    out = capsys.readouterr().out
+    snippet = out.split("--- Tailnet remote agent ---", 1)[1].split("---", 1)[0]
+    assert "freellmpool tailnet connect 100.64.0.42 --port 9090" in snippet
+    assert "export OPENAI_BASE_URL=http://100.64.0.42:9090/v1" in snippet
+    assert 'export OPENAI_API_KEY="${FREELLMPOOL_PROXY_KEY:-anything}"' in snippet
+    assert ":8080" not in out
+    assert "<" not in snippet and ">" not in snippet  # placeholders are not valid shell
