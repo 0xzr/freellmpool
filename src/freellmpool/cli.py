@@ -1285,7 +1285,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     from .cache import default_cache_path, default_max_entries
     from .catalog import default_external_catalog_path, load_external_catalog
     from .catalog_validation import validate_catalog
-    from .config import config_diagnostics, effective_env, settings
+    from .config import config_diagnostics, effective_env, settings, user_catalog_error
     from .key_inventory import default_config_path
 
     env = effective_env()
@@ -1307,6 +1307,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if age_hours > 24 * 7:
             external_note += ", stale"
     errors = validate_catalog()
+    # The runtime loader drops an unreadable or malformed user catalog silently.
+    catalog_error = user_catalog_error()
+    if catalog_error:
+        errors.insert(0, catalog_error)
 
     print(f"freellmpool {__version__}")
     print(f"python: {sys.version.split()[0]}")

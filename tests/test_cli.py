@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from freellmpool.cli import _strip_fences
 from freellmpool.models import Model, Provider, Reply
 
@@ -1893,3 +1895,49 @@ def test_cli_keys_add_reports_an_external_import_it_cannot_write(
 
     assert user_catalog.read_text(encoding="utf-8") == "provider = []\n"
     assert "Could not import provider" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (b'[[provider]]\nid = "sentinel-catalog-value\n', "invalid TOML syntax (line "),
+        (b"\xff\xfe not utf-8", "is not valid UTF-8"),
+    ],
+)
+def test_cli_doctor_fails_on_a_malformed_user_provider_catalog(
+    content, expected, tmp_path, monkeypatch, capsys
+):
+    from freellmpool.cli import main
+
+    catalog = tmp_path / "providers.toml"
+    catalog.write_bytes(content)
+    monkeypatch.setenv("FREELLMPOOL_CONFIG", str(catalog))
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("FREELLMPOOL_QUOTA_PATH", str(tmp_path / "quota.json"))
+    monkeypatch.setenv("FREELLMPOOL_CACHE_PATH", str(tmp_path / "cache.db"))
+    monkeypatch.setenv("FREELLMPOOL_EXTERNAL_CATALOG_PATH", str(tmp_path / "external.json"))
+
+    assert main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "catalog: FAIL" in out
+    assert "catalog: ok" not in out
+    assert f"user provider catalog {catalog.resolve()}" in out
+    assert expected in out
+    assert "sentinel-catalog-value" not in out
+
+
+def test_cli_doctor_fails_on_an_unreadable_user_provider_catalog(tmp_path, monkeypatch, capsys):
+    from freellmpool.cli import main
+
+    catalog = tmp_path / "providers.toml"
+    catalog.mkdir()  # exists, but cannot be read as a file
+    monkeypatch.setenv("FREELLMPOOL_CONFIG", str(catalog))
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("FREELLMPOOL_QUOTA_PATH", str(tmp_path / "quota.json"))
+    monkeypatch.setenv("FREELLMPOOL_CACHE_PATH", str(tmp_path / "cache.db"))
+    monkeypatch.setenv("FREELLMPOOL_EXTERNAL_CATALOG_PATH", str(tmp_path / "external.json"))
+
+    assert main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "catalog: FAIL" in out
+    assert "could not be read" in out

@@ -364,6 +364,25 @@ def load_config_file(env: dict[str, str] | None = None) -> dict[str, Any]:
     return {} if error is not None else copy.deepcopy(data)
 
 
+_TOML_ERROR_TEXT = {
+    "toml_syntax": "contains invalid TOML syntax",
+    "config_encoding": "is not valid UTF-8",
+}
+
+
+def user_catalog_error() -> str | None:
+    """Secret-safe reason the user provider catalog (``FREELLMPOOL_CONFIG``) cannot be
+    read or parsed, or None. The tolerant loader skips such a file without a word."""
+    signature = _path_signature(_user_catalog_path())
+    _data, error = _read_toml_cached(signature)
+    if error is None:
+        return None
+    code, line, column = error
+    location = f" (line {line}, column {column})" if line is not None else ""
+    text = _TOML_ERROR_TEXT.get(code, "could not be read")
+    return f"user provider catalog {signature[0]} {text}{location}"
+
+
 def config_diagnostics(env: dict[str, str] | None = None) -> list[dict[str, object]]:
     """Strict, secret-safe diagnostics for the otherwise tolerant config loader."""
     env = env if env is not None else dict(os.environ)
@@ -374,10 +393,7 @@ def config_diagnostics(env: dict[str, str] | None = None) -> list[dict[str, obje
     data, error = _read_toml_cached(signature)
     if error is not None:
         code, line, column = error
-        message = {
-            "toml_syntax": "config.toml contains invalid TOML syntax",
-            "config_encoding": "config.toml is not valid UTF-8",
-        }.get(code, "config.toml could not be read")
+        message = f"config.toml {_TOML_ERROR_TEXT.get(code, 'could not be read')}"
         return [
             {
                 "code": code,
