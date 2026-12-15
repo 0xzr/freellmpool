@@ -167,3 +167,22 @@ def test_uncapped_model_can_spend_the_rest_of_a_shared_allowance(quota):
     quota.record("mixed", "a", 2)
     entry = _status_payload(pool, [])["providers"][0]
     assert {m["name"]: m["remaining"] for m in entry["models"]} == {"a": 0, "b": 8}
+
+
+def test_an_uncapped_model_without_a_shared_cap_keeps_the_provider_unmetered():
+    """Spent per-model caps do not make the provider exhausted while another
+    enabled model has no declared limit at all."""
+    from freellmpool.mode import provider_headroom_rows
+
+    provider = Provider(
+        id="mixed",
+        label="Mixed",
+        adapter="openai",
+        base_url="https://mixed.test/v1",
+        auth="none",
+        models=(Model("capped", rpd=2), Model("open")),
+    )
+    [row] = provider_headroom_rows([provider], {"mixed::capped": 2})
+    assert row.status == "unknown"
+    assert row.remaining is None
+    assert row.used == 2

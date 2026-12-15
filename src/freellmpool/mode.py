@@ -184,7 +184,10 @@ def provider_headroom_rows(providers: Sequence[Any], snapshot: Mapping[str, int]
             capped_only = declared_models and not uncapped
             outstanding = min(outstanding, shared_left) if capped_only else shared_left
             limit = shared
-        if limit <= 0:
+        if limit <= 0 or (uncapped and shared <= 0 and outstanding == 0):
+            # No declared limit, or the capped models are spent but a model with
+            # no cap of its own (and no shared cap) can still answer: what is
+            # left today is unknown, not exhausted.
             remaining = None
             status = "unknown"
         else:
