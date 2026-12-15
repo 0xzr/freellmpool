@@ -97,20 +97,6 @@ def cmd_ask(args: argparse.Namespace) -> int:
         print(format_roles(), file=sys.stderr)
         return 2
 
-    # Support `--model provider/model` as a shorthand for picking an exact
-    # model on an exact provider (in addition to `--providers` + bare `--model`).
-    # Common OpenAI/Anthropic names (gpt-4o-mini, ...) resolve to a free target.
-    model_filter = resolve_alias(args.model) if args.model else None
-    if model_filter == "auto":
-        model_filter = None
-    provider_filter = args.providers.split(",") if args.providers else None
-    if model_filter and "/" in model_filter:
-        # Only treat the prefix as a provider when it's a real provider id; otherwise keep the
-        # full slash-containing model name (e.g. huggingface/Qwen ids, openrouter :free ids).
-        prov, mdl = split_provider_model(model_filter, {p.id for p in configured_providers()})
-        if prov is not None:
-            provider_filter, model_filter = prov, mdl
-
     system = args.system
     if system is None and role is not None and role.system_prefix is not None:
         system = role.system_prefix
@@ -119,6 +105,27 @@ def cmd_ask(args: argparse.Namespace) -> int:
         system = f"{system}\n{json_rule}" if system else json_rule
 
     pool = Pool.from_default_config()
+
+    # Support `--model provider/model` as a shorthand for picking an exact
+    # model on an exact provider (in addition to `--providers` + bare `--model`).
+    # Only a provider id in this pool (packaged, user catalog or plugin) counts as a
+    # prefix; otherwise the full slash-containing model name is kept (e.g.
+    # huggingface/Qwen ids, openrouter :free ids). A model given on its own may be a
+    # common OpenAI/Anthropic name (gpt-4o-mini, ...) that resolves to a free target;
+    # a model pinned to a provider is used literally.
+    provider_filter = args.providers.split(",") if args.providers else None
+    model_filter = args.model or None
+    if model_filter:
+        provider_ids = {p.id for p in pool.providers}
+        if provider_filter is None and split_provider_model(model_filter, provider_ids)[0] is None:
+            model_filter = resolve_alias(model_filter)
+        if model_filter == "auto":
+            model_filter = None
+        elif "/" in model_filter:
+            prov, mdl = split_provider_model(model_filter, provider_ids)
+            if prov is not None:
+                provider_filter, model_filter = prov, mdl
+
     pool_env = cast("dict[str, str]", getattr(pool, "env", os.environ))
     mode_settings = settings(pool_env)
     has_routing_config = bool(pool_env.get("FREELLMPOOL_ROUTING") or mode_settings.get("routing"))
@@ -1020,10 +1027,8 @@ def cmd_local_import(args: argparse.Namespace) -> int:
             [
                 "freellmpool",
                 "ask",
-                "--providers",
-                runtime.provider_id,
                 "--model",
-                runtime.models[0],
+                f"{runtime.provider_id}/{runtime.models[0]}",
                 "hello",
             ]
         )

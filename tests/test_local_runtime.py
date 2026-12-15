@@ -959,7 +959,7 @@ def test_cli_discover_is_preview_only_and_import_requires_affirmation(
     assert main(["local", "import", "--name", "lm_studio", "--yes"]) == 0
     out = capsys.readouterr().out
     assert "pin-only" in out
-    assert "freellmpool ask --providers local_lm_studio --model qwen-local hello" in out
+    assert "freellmpool ask --model local_lm_studio/qwen-local hello" in out
     assert "freellmpool local remove local_lm_studio --yes" in out
     assert path.exists()
 
@@ -986,10 +986,8 @@ def test_cli_import_shell_quotes_the_example_command(
         [
             "freellmpool",
             "ask",
-            "--providers",
-            runtime.provider_id,
             "--model",
-            model,
+            f"{runtime.provider_id}/{model}",
             "hello",
         ]
     )

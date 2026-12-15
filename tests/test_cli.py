@@ -711,16 +711,14 @@ def test_cli_ask_role_with_explicit_model_keeps_verbose_provenance(monkeypatch, 
     captured = {}
 
     class FakePool:
+        providers = [SimpleNamespace(id="alpha")]
+
         def ask(self, prompt, **kwargs):
             captured.update(kwargs)
             return Reply(text="ok", provider_id="alpha", model="alpha-small", raw={})
 
     monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: FakePool()))
     monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
-    monkeypatch.setattr(
-        "freellmpool.cli.configured_providers",
-        lambda: [SimpleNamespace(id="alpha")],
-    )
 
     assert main(["ask", "hello", "--role", "coder", "--model", "alpha/alpha-small", "-v"]) == 0
 
@@ -728,6 +726,56 @@ def test_cli_ask_role_with_explicit_model_keeps_verbose_provenance(monkeypatch, 
     assert captured["model"] == "alpha-small"
     err = capsys.readouterr().err
     assert "served by alpha/alpha-small" in err
+
+
+def _pin_only_pool(quota, post):
+    from freellmpool.router import Pool
+
+    providers = [
+        Provider(
+            id="plugin",  # registered by a plugin, so absent from the packaged catalog
+            label="Plugin",
+            adapter="openai",
+            base_url="https://plugin.test/v1",
+            auth="none",
+            models=(Model("custom", auto=False),),
+        ),
+        Provider(
+            id="local_test",
+            label="Local",
+            adapter="openai",
+            base_url="http://127.0.0.1:9/v1",
+            auth="none",
+            models=(Model("gpt-oss:20b", auto=False),),  # looks like an OpenAI alias
+        ),
+    ]
+    return Pool(providers, quota=quota, env={}, post=post)
+
+
+def test_cli_ask_pins_resolve_against_the_constructed_pool(quota, monkeypatch, capsys):
+    """Pins advertised by `models` and `local import` must run as printed."""
+    from helpers import make_post
+
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    post = make_post({})
+    pool = _pin_only_pool(quota, post)
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    for argv in (
+        ["ask", "hi", "--model", "plugin/custom"],
+        ["ask", "hi", "--providers", "local_test", "--model", "gpt-oss:20b"],
+        ["ask", "hi", "--model", "local_test/gpt-oss:20b"],
+    ):
+        assert main(argv) == 0, capsys.readouterr().err
+    served = [(call["url"].split("/")[2], call["body"]["model"]) for call in post.calls]
+    assert served == [
+        ("plugin.test", "custom"),
+        ("127.0.0.1:9", "gpt-oss:20b"),
+        ("127.0.0.1:9", "gpt-oss:20b"),
+    ]
 
 
 def test_cli_tokenmax_passes_timeout(monkeypatch):
