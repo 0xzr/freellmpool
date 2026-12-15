@@ -1069,16 +1069,24 @@ def _multipart_once(
         status = resp.status_code
         response_headers = dict(getattr(resp, "headers", {}) or {})
         ctype = _header(response_headers, "content-type") or ""
+    # Only a parsed JSON object, or plain text when a text format was asked for,
+    # can carry a transcript. Anything else (truncated JSON, an HTML page) has no
+    # "text", so transcribe() treats it as a failed provider and fails over.
+    body: Any = {}
     if "application/json" in ctype:
         try:
             body = json.loads(raw) if raw else {}
         except (json.JSONDecodeError, ValueError):
-            body = {"text": text}  # non-JSON despite the header → treat text as the result
+            body = {}
         if not isinstance(body, dict):  # provider returned a JSON list/scalar
-            body = {}  # keep _err_message safe; transcribe() falls back to result.text
-    else:
-        body = {"text": text}  # response_format=text returns the transcription as plain text
+            body = {}
+    elif data.get("response_format") in _PLAIN_TRANSCRIPT_FORMATS and "html" not in ctype.lower():
+        body = {"text": text}
     return HTTPResult(status=status, body=body, text=text, headers=response_headers)
+
+
+# Transcription formats a provider answers with a plain-text body, not JSON.
+_PLAIN_TRANSCRIPT_FORMATS = frozenset({"text", "srt", "vtt"})
 
 
 def transcribe(

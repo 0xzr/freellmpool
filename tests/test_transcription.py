@@ -237,3 +237,60 @@ def test_pool_transcribe_exact_pin_may_use_a_disabled_row():
     assert reply.model == "paid-only"
     with pytest.raises(NoProvidersConfigured):
         pool.transcribe(b"AUDIO", "a.wav", model="paid-only")
+
+
+def _mock_multipart(monkeypatch, status, content_type, raw):
+    import httpx
+
+    def handler(request):
+        return httpx.Response(status, headers={"content-type": content_type}, content=raw)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(C, "_client", lambda: client)
+
+
+@pytest.mark.parametrize(
+    ("content_type", "raw", "response_format"),
+    [
+        ("application/json", b'{"text":"he', "json"),  # truncated JSON
+        ("application/json", b'["hello"]', "json"),  # JSON, but not an object
+        ("text/html; charset=utf-8", b"<html>sign in</html>", "json"),  # an HTML page
+        ("text/plain", b"hello", "json"),  # plain text when JSON was asked for
+        ("text/html", b"<html>sign in</html>", "text"),  # HTML is never a transcript
+    ],
+)
+def test_malformed_transcription_success_is_a_failed_provider(
+    monkeypatch, content_type, raw, response_format
+):
+    from freellmpool.errors import ProviderHTTPError
+
+    _mock_multipart(monkeypatch, 200, content_type, raw)
+    t = _transcriber("groq", "GROQ_API_KEY")
+    with pytest.raises(ProviderHTTPError) as exc_info:
+        C.transcribe(
+            t, "whisper-large-v3", b"A", "a.wav", api_key="k", env={},
+            response_format=response_format,
+        )
+    assert exc_info.value.retryable
+
+
+@pytest.mark.parametrize(
+    ("content_type", "raw", "response_format", "expected"),
+    [
+        ("application/json", b'{"text":"hello"}', "json", "hello"),
+        ("application/json", b'{"text":""}', "json", ""),  # silent clip
+        ("text/plain; charset=utf-8", b"hello there\n", "text", "hello there"),
+        ("text/vtt", b"WEBVTT\n\n00:00.000 --> 00:01.000\nhi", "vtt", "WEBVTT"),
+        ("application/json", b'{"text":"json anyway"}', "text", "json anyway"),
+    ],
+)
+def test_real_transcription_responses_are_accepted(
+    monkeypatch, content_type, raw, response_format, expected
+):
+    _mock_multipart(monkeypatch, 200, content_type, raw)
+    t = _transcriber("groq", "GROQ_API_KEY")
+    reply = C.transcribe(
+        t, "whisper-large-v3", b"A", "a.wav", api_key="k", env={},
+        response_format=response_format,
+    )
+    assert reply.text.startswith(expected) if expected else reply.text == ""
