@@ -1110,13 +1110,14 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                         disconnected = True
             finally:
                 self._close_upstream_stream(gen)
-                record_recent(
-                    {
-                        "provider": provider_id,
-                        "model": model_name,
-                        "attempts": attempts,
-                    }
-                )
+                if succeeded and not disconnected:
+                    record_recent(
+                        {
+                            "provider": provider_id,
+                            "model": model_name,
+                            "attempts": attempts,
+                        }
+                    )
             return True
 
         def _handle_embeddings(self, req: dict[str, Any]) -> None:
@@ -1534,6 +1535,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
             self.end_headers()
+            served = False
             try:
                 self.wfile.write(
                     _chunk_block(cid, model_id, role="assistant", created=created).encode()
@@ -1553,6 +1555,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 )
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
+                served = True
             except (BrokenPipeError, ConnectionResetError):  # pragma: no cover
                 pass  # client disconnected
             except Exception:  # noqa: BLE001
@@ -1579,10 +1582,10 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                     pass
             finally:
                 gen.close()  # release the upstream stream even on early disconnect
-            # Record recent served (stream)
-            record_recent(
-                {"provider": provider_id, "model": model_name, "attempts": int(attempts)}
-            )
+            if served:  # only a stream served to the end counts as a served reply
+                record_recent(
+                    {"provider": provider_id, "model": model_name, "attempts": int(attempts)}
+                )
 
         def _handle_responses(self, req: dict[str, Any]) -> None:
             """Minimal OpenAI Responses API (/v1/responses) shim for Codex CLI
@@ -1840,13 +1843,14 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                         disconnected = True
             finally:
                 self._close_upstream_stream(gen)
-                record_recent(
-                    {
-                        "provider": provider_id,
-                        "model": model_name,
-                        "attempts": attempts,
-                    }
-                )
+                if succeeded and not disconnected:
+                    record_recent(
+                        {
+                            "provider": provider_id,
+                            "model": model_name,
+                            "attempts": attempts,
+                        }
+                    )
             return True
 
         def _send_sse(self, sse_blocks: Any) -> None:

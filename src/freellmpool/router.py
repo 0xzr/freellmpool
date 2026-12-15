@@ -1728,16 +1728,10 @@ class Pool:
                 attempts.append((target.name, f"{type(exc).__name__}: {exc}"))
                 continue
 
-            # First byte arrived. Quota is spent now; the health outcome (with this
-            # time-to-first-token latency) is recorded once, when the stream ends.
+            # First byte arrived. Quota is spent now; the health outcome and the
+            # success event (with this time-to-first-token latency) are recorded
+            # once, when the stream has been read to the end.
             latency_ms = max(0.0, (self._clock() - started) * 1000.0)
-            emit(
-                self._on_event,
-                "success",
-                target=target.name,
-                latency_ms=round(latency_ms, 1),
-                stream=True,
-            )
             self.quota.record(target.provider.id, target.model)
             self._bump_stats(requests=1)
             meta: dict[str, Any] = {
@@ -1778,6 +1772,13 @@ class Pool:
                     meta["finish_reason"] = outcome["finish_reason"]
                 self.metrics.record_success(target.name, latency_ms)
                 self._record_route_success(target, latency_ms, lease)
+                emit(
+                    self._on_event,
+                    "success",
+                    target=target.name,
+                    latency_ms=round(latency_ms, 1),
+                    stream=True,
+                )
             finally:
                 # The manual loop (vs `yield from`) doesn't auto-delegate close(), so on an
                 # early consumer disconnect we must close the upstream stream ourselves to
