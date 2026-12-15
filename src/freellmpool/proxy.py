@@ -163,15 +163,19 @@ def _max_tokens_value(req: dict[str, Any], default: int) -> Any:
 def _model_ids(pool: Pool, ready_model_ids: frozenset[str] | None = None) -> list[str]:
     # "auto" + per-request routing aliases (mapped to a routing mode by the proxy),
     # then every enabled provider/model id.
-    # Unfiltered discovery always includes routing aliases. A readiness-filtered
-    # empty pool returns an empty list (the Anthropic payload handles null bounds).
-    ids = list(PUBLIC_ROUTING_ALIASES) if ready_model_ids is None or ready_model_ids else []
+    # Unfiltered discovery always includes routing aliases. Readiness-filtered
+    # discovery lists them only while automatic routing has a ready target: a
+    # ready pin-only model cannot serve "auto". It may be empty (the Anthropic
+    # payload handles null bounds).
+    ids: list[str] = []
+    auto_ready = ready_model_ids is None
     for provider in pool.providers:
         for m in provider.models:
             model_id = f"{provider.id}/{m.name}"
             if m.enabled and (ready_model_ids is None or model_id in ready_model_ids):
                 ids.append(model_id)
-    return ids
+                auto_ready = auto_ready or m.auto
+    return [*PUBLIC_ROUTING_ALIASES, *ids] if auto_ready else ids
 
 
 def _model_evidence(
@@ -2464,7 +2468,7 @@ function renderMetrics(status) {
     rows.appendChild(row);
   }
 }
-function renderDashboard(status, inventory, models) {
+function renderDashboard(status, inventory) {
   const usage = status.pool || {};
   text('requests', formatNumber(usage.requests));
   text('tokens', formatNumber(Number(usage.prompt_tokens || 0) + Number(usage.completion_tokens || 0)));
@@ -2472,7 +2476,8 @@ function renderDashboard(status, inventory, models) {
   text('saved', '$' + Number(usage.usd_saved || 0).toFixed(2));
   const providers = Array.isArray(inventory.data) ? inventory.data : [];
   text('healthy', providers.filter(item => item.ready).length + '/' + providers.length);
-  text('models', Array.isArray(models.data) ? models.data.length : 0);
+  // Ready models come from the inventory: routing aliases are not models.
+  text('models', providers.reduce((total, item) => total + Number(item.ready_models || 0), 0));
   const rows = byId('provider-rows');
   rows.replaceChildren();
   for (const provider of providers) {
@@ -2502,12 +2507,11 @@ function refreshDashboard() {
   const active = (async () => {
     const responses = await Promise.all([
       protectedFetch('/v1/status', {}, epoch),
-      protectedFetch('/v1/providers', {}, epoch),
-      protectedFetch('/v1/models?ready=true', {}, epoch)
+      protectedFetch('/v1/providers', {}, epoch)
     ]);
     const data = await Promise.all(responses.map(readJson));
     if (epoch !== authEpoch) return;
-    renderDashboard(data[0], data[1], data[2]);
+    renderDashboard(data[0], data[1]);
     authPanel.hidden = true;
     app.hidden = false;
     authMessage.textContent = '';

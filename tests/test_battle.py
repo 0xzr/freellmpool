@@ -131,7 +131,7 @@ def test_playground_html_is_unified_data_free_shell_with_protected_fetches():
     assert 'id="playground-panel"' in html
     assert "protectedFetch('/v1/status'" in html
     assert "protectedFetch('/v1/providers'" in html
-    assert "protectedFetch('/v1/models?ready=true'" in html
+    assert "/v1/models" not in html  # the ready-model count comes from /v1/providers
     assert "protectedFetch('/freellmpool/battle'" in html
     assert "headers.set('Authorization', 'Bearer ' + token);" in html
     assert 'id="provider-rows"></tbody>' in html

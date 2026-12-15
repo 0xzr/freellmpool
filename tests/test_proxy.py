@@ -478,7 +478,6 @@ def test_authenticated_proxy_serves_public_secret_free_unified_shell_with_securi
         assert "Authorization" in shell
         assert "/v1/status" in shell
         assert "/v1/providers" in shell
-        assert "/v1/models?ready=true" in shell
         assert "/freellmpool/battle" in shell
         assert "usage / daily quota" in shell
         assert "readiness reason" in shell
@@ -554,10 +553,9 @@ const inventory = {{data: [{{id: 'alpha', status: 'ready', ready: true,
   used_today: 45, daily_limit: 50, remaining: 5,
   models: [{{used_today: 30, daily_limit: 50, remaining: 5}},
     {{used_today: 15, daily_limit: 50, remaining: 5}}]}}]}};
-const models = {{data: [{{id: 'alpha/small'}}]}};
 const response = payload => ({{status: 200, ok: true, json: async () => payload}});
 const payloadFor = path => path.startsWith('/v1/status') ? status
-  : path.startsWith('/v1/providers') ? inventory : models;
+  : path.startsWith('/v1/providers') ? inventory : {{}};
 let mode = 'unauthorized';
 let blockedRefreshes = [];
 let battleResolve;
@@ -589,18 +587,21 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
   await elements['auth-form'].listeners.submit({{preventDefault() {{}}}});
   check(elements['proxy-token'].value === '', 'accepted input must be cleared');
   check(elements['auth-panel'].hidden && !elements.app.hidden, 'successful auth must show app');
-  const authenticated = calls.slice(-3);
+  const authenticated = calls.slice(-2);
   check(authenticated.every(call => call.authorization === 'Bearer secret'),
     'all dashboard requests must use bearer auth');
   check(elements['provider-rows'].children[0].children.map(cell => cell.textContent).join('|')
     === 'alpha|ready|2/2|45 / 50|2/2 enabled models ready', 'capacity row missing');
+  // Ready models are the inventory's ready_models; routing aliases are not counted.
+  check(elements.models.textContent === '2', 'ready model count must come from the inventory');
+  check(!calls.some(call => call.path.startsWith('/v1/models')), 'model list was fetched');
   check(elements['metrics-rows'].children[0].children.map(cell => cell.textContent).join('|')
     === 'alpha/small|125 ms|75%|closed', 'measured-health row missing');
 
   mode = 'blocked-refresh';
   const beforeRefresh = calls.length;
   intervalCallback(); intervalCallback();
-  check(calls.length - beforeRefresh === 3, 'overlapping refresh triples were started');
+  check(calls.length - beforeRefresh === 2, 'overlapping refreshes were started');
   for (const pending of blockedRefreshes) pending.resolve(response(payloadFor(pending.path)));
   await settle(); await settle();
 
@@ -608,18 +609,18 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
   elements['proxy-token'].value = 'stale';
   const staleSubmit = elements['auth-form'].listeners.submit({{preventDefault() {{}}}});
   await settle();
-  check(blockedRefreshes.length === 3, 'first auth epoch did not start one refresh triple');
+  check(blockedRefreshes.length === 2, 'first auth epoch did not start one refresh');
   elements['proxy-token'].value = 'fresh';
   const freshSubmit = elements['auth-form'].listeners.submit({{preventDefault() {{}}}});
   await settle();
-  check(blockedRefreshes.length === 6, 'new auth epoch reused the stale refresh');
-  const staleRequests = blockedRefreshes.slice(0, 3);
-  const freshRequests = blockedRefreshes.slice(3);
+  check(blockedRefreshes.length === 4, 'new auth epoch reused the stale refresh');
+  const staleRequests = blockedRefreshes.slice(0, 2);
+  const freshRequests = blockedRefreshes.slice(2);
   for (const pending of staleRequests) pending.resolve({{status: 401, ok: false, json: async () => ({{}})}});
   await staleSubmit;
   check(elements['auth-message'].textContent === 'Checking token...',
     'stale auth rejection displaced the pending replacement token');
-  check(calls.slice(-3).every(call => call.authorization === 'Bearer fresh'),
+  check(calls.slice(-2).every(call => call.authorization === 'Bearer fresh'),
     'pending replacement auth epoch did not retain the fresh bearer token');
   for (const pending of freshRequests) pending.resolve(response(payloadFor(pending.path)));
   await freshSubmit;
@@ -627,7 +628,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
     'stale auth result displaced the accepted replacement token');
   check(elements['auth-message'].textContent !== 'Checking token...',
     'replacement token remained stuck in checking state');
-  check(calls.slice(-3).every(call => call.authorization === 'Bearer fresh'),
+  check(calls.slice(-2).every(call => call.authorization === 'Bearer fresh'),
     'replacement auth epoch did not use the fresh bearer token');
 
   mode = 'battle';
@@ -779,6 +780,54 @@ def test_models_ready_filter_preserves_content_negotiation(providers, env, quota
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+@pytest.mark.parametrize("auto_ready", [False, True])
+def test_ready_models_list_routing_aliases_only_with_a_ready_automatic_target(
+    quota, auto_ready
+):
+    """A ready pin-only model cannot serve "auto", so readiness-filtered discovery
+    must not advertise the routing aliases on its strength alone."""
+    from freellmpool.models import Model, Provider
+    from freellmpool.routing_modes import PUBLIC_ROUTING_ALIASES
+
+    providers = [
+        Provider(
+            id="trial",
+            label="Trial",
+            adapter="openai",
+            base_url="https://trial.test/v1",
+            auth="none",
+            models=(Model("pinned", auto=False),),
+        ),
+        Provider(
+            id="alpha",
+            label="Alpha",
+            adapter="openai",
+            base_url="https://alpha.test/v1",
+            key_env="ALPHA_KEY",
+            models=(Model("alpha-small"),),
+        ),
+    ]
+    env = {"ALPHA_KEY": "a"} if auto_ready else {}
+    pool = Pool(providers, quota=quota, env=env, post=make_post({}))
+    httpd, base = _serve(pool)
+    try:
+        with urllib.request.urlopen(base + "/v1/models?ready=true") as resp:  # noqa: S310
+            ids = [item["id"] for item in json.load(resp)["data"]]
+        req = urllib.request.Request(
+            base + "/v1/models?ready=true", headers={"anthropic-version": "2023-06-01"}
+        )
+        with urllib.request.urlopen(req) as resp:  # noqa: S310
+            anthropic_ids = [item["id"] for item in json.load(resp)["data"]]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    if auto_ready:
+        assert ids == [*PUBLIC_ROUTING_ALIASES, "trial/pinned", "alpha/alpha-small"]
+    else:
+        assert ids == ["trial/pinned"]
+    assert anthropic_ids == ids
 
 
 def test_readyz_503_is_public_and_does_not_call_or_mutate(providers, quota):
