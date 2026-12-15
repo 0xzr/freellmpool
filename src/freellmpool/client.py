@@ -15,6 +15,7 @@ router and adapters can be unit-tested without touching the network.
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
 import sys
@@ -23,7 +24,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 from ._version import __version__
 from .errors import ProviderHTTPError
@@ -934,6 +935,24 @@ _BUILTIN_ADAPTERS = {
 }
 
 
+_FLOAT32_MAX = 3.4028234663852886e38
+
+
+def _is_embedding_vector(value: object) -> TypeGuard[list[float]]:
+    """A non-empty list of finite numbers that fit a float32 (the base64 wire form)."""
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(
+            isinstance(x, int | float)
+            and not isinstance(x, bool)
+            and math.isfinite(x)
+            and abs(x) <= _FLOAT32_MAX
+            for x in value
+        )
+    )
+
+
 def embed(
     provider: Provider,
     model: str,
@@ -975,9 +994,14 @@ def embed(
         ):
             raise ProviderHTTPError(502, "embedding indices do not match the inputs", retryable=True)
         rows.sort(key=lambda row: row["index"])
-    vectors = [row.get("embedding") or [] for row in rows]
-    if not all(isinstance(vector, list) and vector for vector in vectors):
-        raise ProviderHTTPError(502, "empty embedding vector", retryable=True)
+    vectors: list[list[float]] = []
+    for row in rows:
+        vector = row.get("embedding")
+        if not _is_embedding_vector(vector):
+            raise ProviderHTTPError(502, "empty or non-numeric embedding vector", retryable=True)
+        vectors.append([float(x) for x in vector])
+    if len({len(vector) for vector in vectors}) != 1:
+        raise ProviderHTTPError(502, "embedding vectors differ in length", retryable=True)
     return EmbedReply(
         vectors=vectors,
         provider_id=provider.id,

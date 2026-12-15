@@ -36,6 +36,7 @@ import json
 import logging
 import os
 import re
+import struct
 import threading
 import time
 from collections.abc import Iterable, Iterator, Sequence
@@ -1153,6 +1154,22 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             if not inputs:
                 self._error(400, "'input' is required", "invalid_request_error")
                 return
+            encoding_format = req.get("encoding_format")
+            if encoding_format is None:
+                encoding_format = "float"
+            if encoding_format not in ("float", "base64"):
+                self._error(
+                    400, "'encoding_format' must be 'float' or 'base64'", "invalid_request_error"
+                )
+                return
+            if req.get("dimensions") is not None:
+                self._error(
+                    400,
+                    "'dimensions' is not supported: pooled embedding models return their "
+                    "native size",
+                    "invalid_request_error",
+                )
+                return
             requested = req.get("model")
             # Resolve "auto" / "provider" / "provider/model" / bare model against
             # the embedder providers, so a pinned embedder id is honored.
@@ -1176,7 +1193,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 else:
                     self._error(502, str(exc), "all_providers_exhausted")
                 return
-            self._send(200, _to_embeddings_response(reply))
+            self._send(200, _to_embeddings_response(reply, encoding_format=encoding_format))
 
         def _handle_transcription(self, raw: bytes, content_type: str) -> None:
             """OpenAI /audio/transcriptions (multipart): file + model → {text}."""
@@ -2096,11 +2113,19 @@ def _obs_headers(reply: Any) -> dict[str, Any]:
     }
 
 
-def _to_embeddings_response(reply: Any) -> dict[str, Any]:
+def _to_embeddings_response(reply: Any, *, encoding_format: str = "float") -> dict[str, Any]:
+    """OpenAI embeddings list. ``base64`` packs each vector as little-endian
+    float32, as OpenAI does (and as its SDK asks for by default)."""
+
+    def encode(vec: list[float]) -> Any:
+        if encoding_format == "base64":
+            return base64.b64encode(struct.pack(f"<{len(vec)}f", *vec)).decode("ascii")
+        return vec
+
     return {
         "object": "list",
         "data": [
-            {"object": "embedding", "index": i, "embedding": vec}
+            {"object": "embedding", "index": i, "embedding": encode(vec)}
             for i, vec in enumerate(reply.vectors)
         ],
         "model": f"{reply.provider_id}/{reply.model}",
