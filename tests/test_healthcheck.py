@@ -62,7 +62,7 @@ def test_run_healthcheck_never_probes_an_uncatalogued_live_model(quota, monkeypa
 
     rows = run_healthcheck(Pool([provider], quota=quota, post=post), timeout=1)
 
-    assert not rows[0].ok
+    assert rows[0].status == "skipped"
     assert rows[0].target == "hugging_face"
     assert rows[0].note == "not probeable: no enabled catalog model is listed by /models"
     assert post.calls == []
@@ -89,10 +89,11 @@ def test_run_healthcheck_never_probes_a_disabled_model(quota, monkeypatch):
 
     rows = run_healthcheck(Pool([provider], quota=quota, post=post), timeout=1)
 
-    assert [(row.target, row.ok, row.note) for row in rows] == [
-        ("demo", False, "not probeable: no enabled catalog model")
+    assert [(row.target, row.status, row.note) for row in rows] == [
+        ("demo", "skipped", "not probeable: no enabled catalog model")
     ]
     assert post.calls == []
+    assert "0/0 providers ok" in render_health_table(rows)
 
 
 def test_run_healthcheck_keeps_its_tiny_budget_for_reasoning_models(quota, monkeypatch):

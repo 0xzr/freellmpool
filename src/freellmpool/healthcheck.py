@@ -38,7 +38,10 @@ def run_healthcheck(
             out.append(HealthRow(row.target, "ok", row.latency_ms, note))
         else:
             note = _short_note(row.error or "failed")
-            status = "rate_limited" if "429" in note else "fail"
+            if note.startswith("not probeable"):
+                status = "skipped"  # nothing was sent; the provider has no usable model
+            else:
+                status = "rate_limited" if "429" in note else "fail"
             out.append(HealthRow(row.target, status, None, note))
     return out
 
@@ -54,7 +57,8 @@ def render_health_table(rows: list[HealthRow]) -> str:
             f"  {row.target:<{width}}  {row.status:<12}  {latency:>9}  {_short_note(row.note)}"
         )
     ok = sum(1 for row in rows if row.ok)
-    lines.append(f"\n  {ok}/{len(rows)} providers ok")
+    probed = sum(1 for row in rows if row.status != "skipped")
+    lines.append(f"\n  {ok}/{probed} providers ok")
     return "\n".join(lines)
 
 
