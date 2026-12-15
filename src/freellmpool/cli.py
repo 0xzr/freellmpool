@@ -1248,6 +1248,12 @@ def cmd_conformance_run(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
+        if len(results) < len(features):
+            print(
+                f"freellmpool: {target_provider.id}/{target_model}: stopped after "
+                f"{len(results)} of {len(features)} canaries; its daily quota is used up",
+                file=sys.stderr,
+            )
         rows.append({"provider": target_provider.id, "model": target_model, "features": results})
     if args.json:
         print(json.dumps(rows, separators=(",", ":"), sort_keys=True))

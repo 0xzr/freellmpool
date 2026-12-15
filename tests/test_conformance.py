@@ -1069,3 +1069,76 @@ def test_evidence_is_bound_to_the_effective_endpoint(tmp_path):
     # An endpoint without an account template keeps one identity either way.
     plain = _provider("alpha")
     assert target_fingerprint(plain, "model-1", env={}) == target_fingerprint(plain, "model-1")
+
+
+def test_streaming_canary_sends_its_exact_budget_to_a_reasoning_model():
+    """The streamed canary keeps max_tokens at 16 like the buffered ones; the
+    reasoning floor is for routed requests, not for evidence probes."""
+    import functools
+
+    from freellmpool import client
+
+    sent: list[dict] = []
+
+    def stream_post(url, headers, json_body, timeout):
+        sent.append(json_body)
+        return 200, iter(['data: {"choices":[{"delta":{"content":"OK"}}]}', "data: [DONE]"])
+
+    provider = Provider(
+        id="groq",
+        label="groq",
+        adapter="openai",
+        base_url="https://groq.test/v1",
+        auth="none",
+        models=(Model("openai/gpt-oss-120b"),),
+    )
+    results = run_target_canaries(
+        provider,
+        "openai/gpt-oss-120b",
+        env={},
+        features=(FEATURE_STREAMING,),
+        stream_fn=functools.partial(client.stream_call, stream_post=stream_post),
+    )
+
+    assert results[FEATURE_STREAMING]["status"] == STATUS_PASS
+    assert [body["max_tokens"] for body in sent] == [16]
+
+
+def test_a_run_stops_once_the_shared_daily_allowance_is_used_up(tmp_path):
+    """With 49 of OpenRouter's shared 50 used, a matrix spends the last one and
+    stops; the skipped features keep whatever evidence they had."""
+    provider = Provider(
+        id="openrouter",
+        label="openrouter",
+        adapter="openai",
+        base_url="https://openrouter.test/v1",
+        auth="none",
+        models=(Model("model-1:free"), Model("model-2:free")),
+        rpd=50,
+    )
+    quota = QuotaStore(tmp_path / "quota.json")
+    for _ in range(49):
+        quota.record("openrouter", "model-2:free")
+    calls: list[str] = []
+
+    def call_fn(provider, model, messages, **kwargs):
+        calls.append(model)
+        return Reply(text="OK", provider_id=provider.id, model=model, raw={})
+
+    def stream_fn(provider, model, messages, **kwargs):
+        calls.append(model)
+        yield "OK"
+
+    results = run_target_canaries(
+        provider,
+        "model-1:free",
+        env={},
+        features=(FEATURE_CHAT, FEATURE_STREAMING, FEATURE_TOOLS, FEATURE_JSON),
+        call_fn=call_fn,
+        stream_fn=stream_fn,
+        quota=quota,
+    )
+
+    assert calls == ["model-1:free"]
+    assert list(results) == [FEATURE_CHAT]
+    assert quota.used("openrouter", "model-1:free") == 1

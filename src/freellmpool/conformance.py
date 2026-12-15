@@ -545,7 +545,9 @@ def run_target_canaries(
     Each selected feature performs at most one provider call with at most 16 output
     tokens. Inputs are module constants only. Returned rows contain no response,
     exception, credential, prompt, repository, or user content. Each answer is
-    counted in ``quota`` as a routed request is, even one that fails validation.
+    counted in ``quota`` as a routed request is, even one that fails validation,
+    and the matrix stops (leaving the remaining features out of the result) once
+    the target's declared daily allowance is used up.
     """
 
     selected = tuple(features)
@@ -565,8 +567,21 @@ def run_target_canaries(
         call_fn = call_fn or functools.partial(client.call, post=_single_attempt_post)
         stream_fn = stream_fn or client.stream_call
     api_key = provider.api_key(env)
+    target = None
+    if quota is not None:
+        from .mode import target_remaining
+        from .router import Target
+
+        rpd = next((m.rpd for m in provider.models if m.name == model), 0)
+        target = Target(provider, model, rpd)
     results: dict[str, dict[str, str]] = {}
     for feature in selected:
+        if target is not None and quota is not None:
+            # A run must not overspend a declared daily allowance either: stop
+            # once it is used up. Skipped features get no result, so earlier
+            # evidence for them is kept.
+            if target_remaining(target, quota.snapshot()) == 0:
+                break
         answered = False
         try:
             if feature == FEATURE_STREAMING:
@@ -580,6 +595,7 @@ def run_target_canaries(
                         max_tokens=_CANARY_MAX_TOKENS,
                         temperature=0.0,
                         timeout=bounded_timeout,
+                        enforce_thinking_floor=False,
                     )
                 )
                 answered = True

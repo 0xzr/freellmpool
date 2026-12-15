@@ -577,6 +577,7 @@ def stream_call(
     timeout: float = 90.0,
     stream_post: StreamPostFn = default_stream_post,
     outcome: dict[str, Any] | None = None,
+    enforce_thinking_floor: bool = True,
 ) -> Iterator[str]:
     """Stream content deltas from an OpenAI-shape provider.
 
@@ -592,7 +593,7 @@ def stream_call(
         messages,
         api_key=api_key,
         env=env,
-        max_tokens=effective_max_tokens(model, max_tokens),
+        max_tokens=effective_max_tokens(model, max_tokens, thinking_floor=enforce_thinking_floor),
         temperature=temperature,
         stream=True,
     )
