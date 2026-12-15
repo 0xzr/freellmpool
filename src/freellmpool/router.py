@@ -186,15 +186,14 @@ def _tool_call_problem(
 
 
 def _cache_identity(target: Target, env: dict[str, str]) -> str | None:
-    """The endpoint a cached answer came from: catalog identity plus the URL
-    requests really go to (Cloudflare's account id filled in). None for a
-    plugin adapter, whose implementation has no stable identity to cache by."""
+    """The endpoint a cached answer came from, as conformance evidence names it
+    (the URL requests really go to, Cloudflare's account id filled in). None
+    for a plugin adapter, whose implementation has no stable identity."""
     from .plugins import registered_adapters  # lazy: avoids import cycle
 
     if target.provider.adapter in registered_adapters():
         return None
-    url = _client.effective_base_url(target.provider, env)
-    return f"{target_fingerprint(target.provider, target.model)}:{url}"
+    return target_fingerprint(target.provider, target.model, env=env)
 
 
 def _cache_entry(reply: Reply, target: Target, env: dict[str, str]) -> dict[str, Any] | None:
@@ -802,7 +801,7 @@ class Pool:
                     _SUCCESS_FLUSH_INTERVAL,
                 ),
             ),
-            conformance=ConformanceStore(default_conformance_path(env)),
+            conformance=ConformanceStore(default_conformance_path(env), env=env),
         )
 
     def embed(

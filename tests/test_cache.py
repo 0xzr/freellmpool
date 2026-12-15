@@ -436,3 +436,32 @@ def test_registered_adapter_answers_are_not_cached(quota, tmp_path):
         assert _keys(cache) == []
     finally:
         plugins._reset_for_tests()
+
+
+def test_default_pool_reads_conformance_evidence_for_its_own_cloudflare_account(tmp_path):
+    """Evidence recorded for one Cloudflare account is what that account's pool
+    sees, and another account's pool does not inherit it."""
+    from freellmpool.conformance import (
+        FEATURE_TOOLS,
+        STATUS_UNSUPPORTED,
+        ConformanceStore,
+    )
+
+    path = tmp_path / "conformance.json"
+    base = {
+        "CLOUDFLARE_API_TOKEN": "t",
+        "FREELLMPOOL_CONFORMANCE_FILE": str(path),
+        "FREELLMPOOL_CONFIG_FILE": str(tmp_path / "none.toml"),
+    }
+    env_a = {**base, "CLOUDFLARE_ACCOUNT_ID": "acct-a"}
+    env_b = {**base, "CLOUDFLARE_ACCOUNT_ID": "acct-b"}
+    pool_a = Pool.from_default_config(env=env_a, quota=None)
+    [cf] = [p for p in pool_a.providers if p.id == "cloudflare"]
+    model = next(m.name for m in cf.models if m.enabled)
+    ConformanceStore(path, env=env_a).record(
+        cf, model, FEATURE_TOOLS, status=STATUS_UNSUPPORTED, classification="unsupported"
+    )
+
+    assert pool_a.conformance.evidence(cf, model)
+    pool_b = Pool.from_default_config(env=env_b, quota=None)
+    assert pool_b.conformance.evidence(cf, model) == {}
