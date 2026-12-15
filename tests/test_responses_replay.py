@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from freellmpool.proxy import _responses_input_to_messages
 
 
@@ -131,3 +133,44 @@ def test_chat_tools_must_be_named_function_tools(providers, env, quota):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+@pytest.mark.parametrize(
+    ("req", "message"),
+    [
+        ({"previous_response_id": "resp_1", "input": "and then?"}, "previous_response_id"),
+        ({"input": [{"type": "item_reference", "id": "msg_1"}]}, "item_reference"),
+        (
+            {
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "read this"},
+                            {"type": "input_file", "file_id": "file_1"},
+                        ],
+                    }
+                ]
+            },
+            "input_file",
+        ),
+        (
+            {"input": [{"role": "user", "content": [{"type": "input_image", "file_id": "file_2"}]}]},
+            "file_id images",
+        ),
+        (
+            {"input": [_call("a", "f"), {"type": "function_call_output", "call_id": "a", "output": {"x": 1}}]},
+            "must be a string",
+        ),
+    ],
+)
+def test_inputs_the_pool_cannot_carry_are_refused(req, message):
+    with pytest.raises(ValueError, match=message):
+        _responses_input_to_messages(req)
+
+
+def test_replayed_refusal_stays_in_the_history():
+    messages = _responses_input_to_messages(
+        {"input": [{"role": "assistant", "content": [{"type": "refusal", "refusal": "I can't help"}]}]}
+    )
+    assert messages == [{"role": "assistant", "content": [{"type": "text", "text": "I can't help"}]}]

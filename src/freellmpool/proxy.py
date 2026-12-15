@@ -2729,7 +2729,15 @@ def _responses_input_to_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
 
     `input` may be a plain string or a list of items, each with a `role` and
     `content` that is a string or a list of typed parts ({type, text}).
+    Anything the pool cannot pass on (a stored-response reference, a file, an
+    image given only by file id) raises ``ValueError`` (a 400) instead of being
+    dropped, so the model never answers without part of the request.
     """
+    if req.get("previous_response_id") is not None:
+        raise ValueError(
+            "previous_response_id is not supported (responses are not stored); "
+            "send the full conversation in 'input'"
+        )
     messages: list[dict[str, Any]] = []
     instructions = req.get("instructions")
     if isinstance(instructions, str) and instructions:
@@ -2791,6 +2799,8 @@ def _responses_input_to_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
                             "images and files in tool output are not supported"
                         )
                     output = "".join(part["text"] for part in output)
+                if not isinstance(output, str):
+                    raise ValueError("function_call_output 'output' must be a string or text parts")
                 if isinstance(call_id, str) and call_id and isinstance(output, str):
                     messages.append(
                         {
@@ -2800,8 +2810,13 @@ def _responses_input_to_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
                         }
                     )
                 continue
+            if kind == "item_reference":
+                raise ValueError(
+                    "item_reference is not supported (responses are not stored); "
+                    "send the referenced items in 'input'"
+                )
             if kind not in (None, "message"):
-                continue  # reasoning, item references, hosted-tool calls: no chat equivalent
+                continue  # reasoning and hosted-tool calls: no chat equivalent
             role = str(item.get("role", "user"))
             content = item.get("content", "")
             if isinstance(content, list):
@@ -2814,6 +2829,8 @@ def _responses_input_to_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
                     # output_text: a client replaying our previous response's output.
                     if kind in {"input_text", "output_text", "text"} and isinstance(text, str):
                         parts.append({"type": "text", "text": text})
+                    elif kind == "refusal" and isinstance(part.get("refusal"), str):
+                        parts.append({"type": "text", "text": part["refusal"]})
                     elif kind in {"input_image", "image_url"}:
                         image_url = part.get("image_url")
                         if isinstance(image_url, str):
@@ -2827,6 +2844,13 @@ def _responses_input_to_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
                             image_url.get("url"), str
                         ):
                             parts.append({"type": "image_url", "image_url": image_url})
+                        else:
+                            raise ValueError(
+                                "input_image needs an 'image_url' (a URL or data: URL); "
+                                "file_id images are not supported"
+                            )
+                    elif kind in {"input_file", "input_audio"}:
+                        raise ValueError(f"{kind} content is not supported; send text or images")
                 normalized_content: object = parts
             else:
                 normalized_content = str(content)
