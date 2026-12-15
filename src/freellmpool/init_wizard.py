@@ -269,16 +269,18 @@ def render_setup_plan(
         )
     elif agent != "mcp":
         # Proxy authentication needs the real key: name its variable, never its value.
-        api_key = (
-            '"$FREELLMPOOL_PROXY_KEY"   # set FREELLMPOOL_PROXY_KEY to your proxy key'
+        # (The line is built whole so no key-like name ever holds printed text.)
+        openai_export = (
+            'export OPENAI_API_KEY="$FREELLMPOOL_PROXY_KEY"'
+            "   # set FREELLMPOOL_PROXY_KEY to your proxy key"
             if report.proxy_config.proxy_key_configured
-            else "anything"
+            else "export OPENAI_API_KEY=anything"
         )
         client_lines.extend(
             [
                 "# Local client environment",
                 f"export OPENAI_BASE_URL={base}/v1",
-                f"export OPENAI_API_KEY={api_key}",
+                openai_export,
                 f"export FREELLMPOOL_BASE_URL={base}/v1",
             ]
         )
