@@ -26,6 +26,9 @@ CostClass = Literal["free", "metered", "paid"]
 DoctorStatus = Literal["ok", "warn", "fail"]
 
 _DEFAULT_PROXY = "http://localhost:8080"
+# Shell value for a client key: the proxy key when FREELLMPOOL_PROXY_KEY holds it
+# (proxy authentication on), otherwise any placeholder the proxy ignores.
+_SHELL_PROXY_KEY = '"${FREELLMPOOL_PROXY_KEY:-anything}"'
 
 
 @dataclass(frozen=True)
@@ -138,7 +141,7 @@ _PROFILES: tuple[Profile, ...] = (
             ),
             "env exports": (
                 f"export OPENAI_BASE_URL={_DEFAULT_PROXY}/v1\n"
-                "export OPENAI_API_KEY=anything   # ignored by freellmpool"
+                f"export OPENAI_API_KEY={_SHELL_PROXY_KEY}"
             ),
         },
         doctor_checks=[
@@ -193,7 +196,7 @@ _PROFILES: tuple[Profile, ...] = (
         config_snippets={
             "shell": (
                 f"export OPENAI_BASE_URL={_DEFAULT_PROXY}/v1\n"
-                "export OPENAI_API_KEY=anything\n"
+                f"export OPENAI_API_KEY={_SHELL_PROXY_KEY}\n"
                 "codex --config model_provider=openai"
             ),
             "~/.codex/config.toml": (
@@ -305,9 +308,9 @@ _PROFILES: tuple[Profile, ...] = (
         },
         config_snippets={
             "shell": (
-                "export ANTHROPIC_BASE_URL=http://localhost:8080\n"
-                "export ANTHROPIC_AUTH_TOKEN=dummy\n"
-                "export ANTHROPIC_API_KEY=dummy\n"
+                f"export ANTHROPIC_BASE_URL={_DEFAULT_PROXY}\n"
+                f"export ANTHROPIC_AUTH_TOKEN={_SHELL_PROXY_KEY}\n"
+                f"export ANTHROPIC_API_KEY={_SHELL_PROXY_KEY}\n"
                 "export ANTHROPIC_MODEL=auto\n"
                 "export ANTHROPIC_SMALL_FAST_MODEL=auto\n"
                 "export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1\n"
@@ -338,8 +341,8 @@ _PROFILES: tuple[Profile, ...] = (
         },
         config_snippets={
             "shell": (
-                "export OPENAI_API_BASE=http://localhost:8080/v1\n"
-                "export OPENAI_API_KEY=anything\n"
+                f"export OPENAI_API_BASE={_DEFAULT_PROXY}/v1\n"
+                f"export OPENAI_API_KEY={_SHELL_PROXY_KEY}\n"
                 "aider --model openai/auto"
             ),
         },
@@ -506,10 +509,11 @@ def render_profile(profile: Profile) -> str:
 def render_profile_quickstart(profile: Profile) -> str:
     """Render the concise copy-paste block used by ``freellmpool code <agent>``."""
     lines = [f"Wire {profile.label} to free models via freellmpool:\n"]
+    port = urlsplit(profile.base_url).port or 8080
     lines.extend(
         (
             "  Terminal 1 — keep the proxy running:",
-            "    freellmpool proxy --port 8080",
+            f"    freellmpool proxy --port {port}",
             "",
             "  Terminal 2 — configure and launch the client:",
         )
@@ -570,17 +574,24 @@ def _root_base_url(base_url: str) -> str:
 
 
 def profile_with_base_url(profile: Profile, base_url: str) -> Profile:
-    """Return ``profile`` with its proxy base URL and URL checks overridden."""
+    """Return ``profile`` with its proxy base URL, config snippets and URL checks
+    pointed at ``base_url`` instead of the default local proxy."""
     root = _root_base_url(base_url)
     if profile.client_kind in {"openai", "mcp"}:
         profile_base = f"{root}/v1"
     else:
         profile_base = root
+    snippets = {
+        label: snippet.replace(_DEFAULT_PROXY, root)
+        for label, snippet in profile.config_snippets.items()
+    }
     checks = tuple(
         replace(check, target=root) if check.kind == "url" else check
         for check in profile.doctor_checks
     )
-    return replace(profile, base_url=profile_base, doctor_checks=checks)
+    return replace(
+        profile, base_url=profile_base, config_snippets=snippets, doctor_checks=checks
+    )
 
 
 def render_doctor_plan(profile: Profile) -> str:

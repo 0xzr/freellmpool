@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -153,7 +154,7 @@ def render_detect_only(report: InitReport, *, port: int = DEFAULT_INIT_PORT) -> 
         f"proxy key configured : {'yes' if proxy.proxy_key_configured else 'no'}",
         "",
         "Recommended next commands:",
-        "  freellmpool init --yes --agent opencode",
+        f"  freellmpool init --yes --agent opencode --port {port}",
         f"  freellmpool init --yes --agent metaswarm --tailnet --port {port}",
         "  freellmpool mcp",
         "",
@@ -214,7 +215,7 @@ def render_setup_plan(
             ]
         )
     if profile is not None:
-        setup_lines.append(f"freellmpool profile install {agent}")
+        setup_lines.append(f"freellmpool profile install {agent} --base-url {shlex.quote(base)}")
     if agent == "mcp":
         setup_lines.extend(
             [
@@ -250,10 +251,9 @@ def render_setup_plan(
             ]
         )
     elif agent:
-        doctor = f"freellmpool profile doctor {agent} --dry-run"
-        if tailnet:
-            doctor = f"{doctor} --base-url {base}"
-        client_lines.append(doctor)
+        client_lines.append(
+            f"freellmpool profile doctor {agent} --dry-run --base-url {shlex.quote(base)}"
+        )
     if tailnet:
         client_lines.append(f"freellmpool tailnet connect {host} --port {port}")
         client_lines.append("")
@@ -268,11 +268,17 @@ def render_setup_plan(
             )
         )
     elif agent != "mcp":
+        # Proxy authentication needs the real key: name its variable, never its value.
+        api_key = (
+            '"$FREELLMPOOL_PROXY_KEY"   # set FREELLMPOOL_PROXY_KEY to your proxy key'
+            if report.proxy_config.proxy_key_configured
+            else "anything"
+        )
         client_lines.extend(
             [
                 "# Local client environment",
                 f"export OPENAI_BASE_URL={base}/v1",
-                "export OPENAI_API_KEY=anything",
+                f"export OPENAI_API_KEY={api_key}",
                 f"export FREELLMPOOL_BASE_URL={base}/v1",
             ]
         )

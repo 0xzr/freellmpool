@@ -43,7 +43,8 @@ freellmpool profile doctor opencode --dry-run
 
 `freellmpool code <agent>` remains a compatibility shortcut that renders the
 same profile quick-start. `profile install <agent>` is print-only and does not
-edit third-party config files. The OpenCode plugin registers its provider and
+edit third-party config files; pass `--base-url` (as `profile doctor` takes) when
+the proxy is not on `http://localhost:8080`. The OpenCode plugin registers its provider and
 six routing aliases through the runtime config hook without writing the user's
 configuration.
 

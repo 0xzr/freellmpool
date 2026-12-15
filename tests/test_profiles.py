@@ -409,3 +409,31 @@ def test_run_doctor_check_sanitizes_malformed_url_construction():
     assert "invalid endpoint" in message
     assert "sentinel-url-secret" not in message
     assert "sentinel-proxy-secret" not in message
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_profile_install_carries_a_custom_base_url_through_every_snippet(name, capsys):
+    assert main(["profile", "install", name, "--base-url", "http://127.0.0.1:9090"]) == 0
+    out = capsys.readouterr().out
+    assert "localhost:8080" not in out
+    assert "freellmpool proxy --port 9090" in out
+    assert "http://127.0.0.1:9090" in out
+
+
+def test_profile_install_rejects_an_invalid_base_url(capsys):
+    assert main(["profile", "install", "opencode", "--base-url", "ftp://example.test"]) == 3
+    assert "invalid --base-url" in capsys.readouterr().err
+
+
+def test_shell_snippets_use_the_proxy_key_variable_instead_of_a_dummy_key():
+    """With proxy authentication on, a dummy key is rejected; the shell snippets
+    read the key from FREELLMPOOL_PROXY_KEY (by name) and fall back to a dummy."""
+    claude = profile_with_base_url(PROFILES["claude"], "http://127.0.0.1:9090")
+    shell = claude.config_snippets["shell"]
+    assert "export ANTHROPIC_BASE_URL=http://127.0.0.1:9090\n" in shell
+    assert 'export ANTHROPIC_AUTH_TOKEN="${FREELLMPOOL_PROXY_KEY:-anything}"' in shell
+    assert 'export ANTHROPIC_API_KEY="${FREELLMPOOL_PROXY_KEY:-anything}"' in shell
+    assert "dummy" not in shell
+    for name, label in (("opencode", "env exports"), ("codex", "shell"), ("aider", "shell")):
+        snippet = PROFILES[name].config_snippets[label]
+        assert 'export OPENAI_API_KEY="${FREELLMPOOL_PROXY_KEY:-anything}"' in snippet

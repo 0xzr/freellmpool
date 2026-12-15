@@ -2139,12 +2139,18 @@ def cmd_profile_show(args: argparse.Namespace) -> int:
 
 
 def cmd_profile_install(args: argparse.Namespace) -> int:
-    from .profiles import get_profile, render_profile_quickstart
+    from .profiles import get_profile, profile_with_base_url, render_profile_quickstart
 
     profile = get_profile(args.name)
     if profile is None:
         print(f"freellmpool: unknown profile '{args.name}'", file=sys.stderr)
         return 3
+    if args.base_url:
+        try:
+            profile = profile_with_base_url(profile, args.base_url)
+        except (TypeError, ValueError):
+            print("freellmpool profile install: invalid --base-url", file=sys.stderr)
+            return 3
     print(render_profile_quickstart(profile))
     print("\nConfig snippets:")
     for label, snippet in sorted(profile.config_snippets.items()):
@@ -2873,6 +2879,11 @@ def build_parser() -> argparse.ArgumentParser:
         "install", help="print copy-pastable setup snippets for a profile"
     )
     p_profile_install.add_argument("name", help="profile name")
+    p_profile_install.add_argument(
+        "--base-url",
+        default=None,
+        help="proxy base URL to put in the snippets (default http://localhost:8080)",
+    )
     p_profile_install.set_defaults(func=cmd_profile_install)
 
     p_profile_doctor = profile_sub.add_parser("doctor", help="check a profile setup")
