@@ -539,10 +539,6 @@ def _parse_rows(rows: list[Any], *, allow_local: bool | None = None) -> list[Pro
     return providers
 
 
-def _parse_catalog(data: dict[str, Any]) -> list[Provider]:
-    return _parse_rows(data.get("provider", []))
-
-
 @lru_cache(maxsize=128)
 def _parsed_section_cached(
     signature: tuple[Any, ...], section: str, allow_local: bool
