@@ -656,7 +656,7 @@ def run_pending_jobs(
     halted_by_max_failures = False
     pending_snapshot = store.pending()
 
-    for index, job in enumerate(pending_snapshot):
+    for job in pending_snapshot:
         if limit is not None and len(completed) + len(failed) >= limit:
             break
         if max_failures is not None and consecutive_failures >= max_failures:
@@ -704,13 +704,8 @@ def run_pending_jobs(
                 break
         else:  # cancelled before/during execution
             cancelled.append(final)
-        _ = index  # silence unused warning; index reserved for future tracing
 
-    pending_after = tuple(
-        job
-        for job in store.jobs()
-        if not job.is_terminal
-    )
+    pending_after = tuple(store.pending())
 
     return RunOutcome(
         completed=tuple(completed),
