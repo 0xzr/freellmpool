@@ -348,8 +348,11 @@ def test_compose_matches_catalog_credentials_and_persists_runtime_state() -> Non
     }
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 
+    # A bare name passes a credential only when the host sets it. An empty
+    # default (`NAME: ${NAME:-}`) would hide a key saved in the data volume.
     for name in credential_names:
-        assert f"{name}: ${{{name}:-}}" in compose
+        assert f"      - {name}\n" in compose
+    assert ":-}" not in compose
     for retired in ("GITHUB_TOKEN", "LONGCAT_API_KEY"):
         assert retired not in compose
     assert "freellmpool-data:/home/freellmpool/.config/freellmpool" in compose
