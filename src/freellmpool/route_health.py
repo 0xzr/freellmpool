@@ -11,7 +11,7 @@ import threading
 import time
 import weakref
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -61,6 +61,21 @@ def _reset_path_locks_after_fork() -> None:
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_path_locks_after_fork)
+
+
+def _flush_live_stores_at_exit() -> None:
+    """Persist every live store's pending batch at interpreter exit.
+
+    One module-level hook instead of an ``atexit`` entry per instance, whose bound
+    ``flush`` kept every store alive for the whole process. A store with a pending
+    batch cannot be collected before it flushes: its flush timer holds it.
+    """
+    for store in tuple(_LIVE_STORES):
+        with suppress(Exception):
+            store.flush()
+
+
+atexit.register(_flush_live_stores_at_exit)
 
 
 def default_route_health_path(env: dict[str, str] | None = None) -> Path:
@@ -165,8 +180,6 @@ class RouteHealthStore:
         self._future_top_level: dict[str, Any] = {}
         self._quarantine_on_write = False
         _LIVE_STORES.add(self)
-        if self.success_flush_every > 1:
-            atexit.register(self.flush)
 
     def _after_fork_child(self) -> None:
         """Drop parent-owned success samples and reset child-local locks."""

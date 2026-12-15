@@ -40,6 +40,21 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_live_stores_after_fork)
 
 
+def _flush_live_stores_at_exit() -> None:
+    """Persist every live store's pending batch at interpreter exit.
+
+    One module-level hook instead of an ``atexit`` entry per instance, whose bound
+    ``flush`` kept every store alive for the whole process. A store with a pending
+    batch cannot be collected before it flushes: its flush timer holds it.
+    """
+    for store in tuple(_LIVE_STORES):
+        with contextlib.suppress(Exception):
+            store.flush()
+
+
+atexit.register(_flush_live_stores_at_exit)
+
+
 _EXHAUSTED_COUNT = sys.maxsize
 
 
@@ -102,8 +117,6 @@ class QuotaStore:
         self._reload_after_fork = False
         self._data: dict[str, Any] = self._load()
         _LIVE_STORES.add(self)
-        if self.flush_every > 1:
-            atexit.register(self.flush)
 
     def _after_fork_child(self) -> None:
         """Drop parent-owned batches and locks in a freshly forked child."""
