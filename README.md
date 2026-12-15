@@ -4,11 +4,11 @@
 
 ![freellmpool tokenmax terminal demo](assets/demo.svg)
 
-![178 enabled chat routes, 23 LLM providers cataloged, keyless start when available](assets/tokenmax-results.svg)
+![115 enabled chat routes, 23 LLM providers cataloged, keyless start when available](assets/tokenmax-results.svg)
 
 freellmpool catalogs 23 LLM providers as distinct groups spanning recurring
 free tiers, keyless endpoints, finite trials, pin-only routes, and disabled
-candidates. It exposes 178 enabled chat routes and 443 cataloged chat models,
+candidates. It exposes 115 enabled chat routes and 463 cataloged chat models,
 and automatically pools only
 enabled routes you can access behind one OpenAI-compatible endpoint — as a CLI,
 a Python library, or a local proxy. It can start without credentials when an
@@ -62,7 +62,7 @@ explicit finite-trial or disabled candidates. Eligibility and limits differ by
 provider. freellmpool automatically uses only enabled routes you can access,
 fails over when one is rate limited or down, and tracks local per-day usage.
 
-Several providers (Pollinations, OVHcloud, and Kilo Gateway) need no API key,
+Several providers (OVHcloud and Kilo Gateway) need no API key,
 and LLM7 works without one, so the quickstart can answer without signup when a
 keyless provider is available.
 
@@ -547,7 +547,7 @@ payment-method caveats, are in
 
 | Provider | Env var | Notes |
 |---|---|---|
-| Pollinations | — | no key needed |
+| Pollinations | — | no key needed; routes disabled while its legacy anonymous endpoint returns HTTP 400 |
 | OVHcloud | — | no key needed (anonymous tier) |
 | Kilo Gateway | — | no key needed |
 | LLM7 | `LLM7_API_KEY` | optional |
@@ -558,14 +558,15 @@ payment-method caveats, are in
 | Requesty | `REQUESTY_API_KEY` | zero-priced models only; 200 requests/day per account, no card |
 | Google Gemini | `GEMINI_API_KEY` | |
 | Cloudflare | `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` | |
-| Hugging Face router | `HF_TOKEN` | router free tier |
+| Hugging Face router | `HF_TOKEN` | no monthly credit on free accounts; PRO or purchased credit required |
 | OpenCode Zen | — | cataloged, disabled by default pending opt-in |
 | Aion Labs | `AION_API_KEY` | 20K free tokens/day, no card |
 | ModelScope API Inference | `MODELSCOPE_API_KEY` | 2,000 free calls/day |
 | Morph | `MORPH_API_KEY` | current priced aliases are retained disabled for explicit future verification |
 | Vercel AI Gateway | `AI_GATEWAY_API_KEY` | automatic routing is limited to the publicly price-verified zero-price Poolside route; other routes are pin-only or disabled; set a gateway-side budget |
 | SiliconFlow | `SILICONFLOW_API_KEY` | free models; identity verification required |
-| Mistral, Cohere, SambaNova, Z.ai, Ollama Cloud | see `.env.example` | |
+| Cohere, SambaNova, Z.ai, Ollama Cloud | see `.env.example` | |
+| Mistral | `MISTRAL_API_KEY` | free mode has no API usage; routes are disabled until the key has API access |
 
 A `config.toml` (see [config.toml.example](config.toml.example)) can hold keys,
 model aliases, and settings instead of env vars.
@@ -722,8 +723,9 @@ through the Anthropic bridge. See `freellmpool code <agent>`. (Claude Code path 
 experimental: text + tools, no vision.)
 
 **Do I need an API key?** Not while an enabled keyless route is available:
-Pollinations, OVHcloud, and Kilo Gateway expose keyless routes, and LLM7 is
-key-optional. Add applicable free-tier or trial credentials for more routes and
+OVHcloud and Kilo Gateway expose keyless routes, and LLM7 is
+key-optional. (Pollinations' legacy anonymous endpoint is cataloged but disabled
+while it returns HTTP 400 for every model.) Add applicable free-tier or trial credentials for more routes and
 capacity; availability and terms remain provider-specific.
 
 **Is it free and open source?** Yes, MIT-licensed. More at the

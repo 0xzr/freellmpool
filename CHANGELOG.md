@@ -25,8 +25,20 @@ All notable changes to this project are documented here. The format is based on
   ([audit](docs/MODEL_ACTIVITY_AUDIT_2026-10-07.md)): 17 routes that returned
   404/410, an invalid-model error, or a paywall or sign-in gate in two passes
   are disabled; 7 recovered routes are re-enabled and 5 new free routes added
-  after three fresh non-empty completions. The catalog now has 23 providers,
+  after three fresh non-empty completions. The catalog then had 23 providers,
   178 enabled chat routes, and 443 cataloged chat models.
+- Catalog refresh from local keyed probes
+  ([audit](docs/MODEL_ACTIVITY_AUDIT_2026-12-15.md)): 47 routes that returned
+  404/410 or an invalid-model error in two or more passes are disabled
+  (including Pollinations' four legacy routes, whose endpoint returns 400 for
+  every model), as are the other 25 Mistral routes (free mode no longer includes
+  API usage; 402 in two passes) and Gemini `gemini-2.5-flash` (doc-based
+  shutdown). Mistral's embedding and transcription rows are disabled too. Ten new free
+  routes were added after three fresh non-empty completions and ten more as
+  disabled pins. OpenRouter `rpd` hints now use the 50/day free floor. The
+  catalog now has 23 providers, 115 enabled chat routes, and 463 cataloged chat
+  models. 402 and 403 account-state results (Hugging Face, Ollama, Vercel,
+  NVIDIA, Cerebras) were documented, not disabled.
 - The metaswarm adapter's default strong-review panel drops five retired or
   unavailable routes. The five remaining routes all exist in the 0.13.0
   catalog; four answered in the refresh, and `mistral-medium-latest` was rate
