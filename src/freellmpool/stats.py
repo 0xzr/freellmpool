@@ -131,7 +131,9 @@ class StatsStore:
         """Like _load, but if the file EXISTS yet is corrupt/garbled, quarantine it
         (rename to .corrupt) before returning {} — so the next add() can never
         silently overwrite a present-but-unreadable file and zero the lifetime
-        total. A missing file just starts fresh; a recoverable file loads normally."""
+        total. A missing file just starts fresh; a recoverable file loads normally.
+        A failed read raises ``OSError`` rather than counting as corruption, so a
+        transient I/O error on a valid file never resets the lifetime total."""
         try:
             with self.path.open("r", encoding="utf-8") as fh:
                 data = json.load(fh)
@@ -139,7 +141,7 @@ class StatsStore:
                 return data
         except FileNotFoundError:
             return {}
-        except (json.JSONDecodeError, OSError, ValueError):
+        except ValueError:  # JSONDecodeError, UnicodeDecodeError, int-digit limit
             pass
         # Present but unparseable / not an object: preserve it loudly, don't clobber.
         with contextlib.suppress(OSError):
@@ -217,7 +219,10 @@ class StatsStore:
         if not self._pending:
             return
         with self._file_lock():
-            merged = self._load_for_write()
+            try:
+                merged = self._load_for_write()
+            except OSError:
+                return  # unreadable right now: keep the pending deltas, retry later
             for key, value in self._pending.items():
                 merged[key] = int(merged.get(key, 0)) + value
             merged.setdefault("first_seen", self._pending_first_seen or self._iso_now())
