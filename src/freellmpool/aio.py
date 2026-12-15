@@ -510,13 +510,8 @@ class AsyncPool:
             target = attempt.target
             is_deferred = attempt.retry_error is not None
             if is_deferred:
-                retry_after = (
-                    attempt.retry_error.retry_after
-                    if isinstance(attempt.retry_error, ProviderHTTPError)
-                    else None
-                )
                 delay = _client._retry_delay_seconds(
-                    retry_after,
+                    max(0.0, attempt.retry_at - p._clock()),
                     0,
                     deadline,
                     p._clock,
@@ -606,11 +601,12 @@ class AsyncPool:
                     p.metrics.record_failure(target.name, str(exc))
                 await asyncio.to_thread(p._record_route_failure, target, exc, lease)
                 if defer_retry:
+                    retry_at = p._retry_at(exc)
                     retry_lease = await asyncio.to_thread(
                         p._refresh_route_lease, lease
                     )
                     deferred.append(
-                        _ChatAttempt(target, retry_error=exc, lease=retry_lease)
+                        _ChatAttempt(target, retry_error=exc, lease=retry_lease, retry_at=retry_at)
                     )
                 emit(p._on_event, "error", target=target.name, reason=str(exc))
                 attempts.append((target.name, str(exc)))
@@ -634,7 +630,9 @@ class AsyncPool:
                     )
                 if defer_retry:
                     deferred.append(
-                        _ChatAttempt(target, retry_error=exc, lease=retry_lease)
+                        _ChatAttempt(
+                            target, retry_error=exc, lease=retry_lease, retry_at=p._retry_at(exc)
+                        )
                     )
                 emit(p._on_event, "error", target=target.name, reason=f"{type(exc).__name__}")
                 attempts.append((target.name, f"{type(exc).__name__}: {exc}"))

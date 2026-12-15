@@ -798,3 +798,24 @@ def test_required_tool_choice_rejects_a_prose_answer(providers, env, quota):
     assert reply.provider_id == "beta"
     # Without a required choice, prose is a valid answer.
     assert pool.chat([{"role": "user", "content": "hi"}], tools=_TOOLS).text
+
+
+def test_deferred_retry_waits_only_the_unused_part_of_retry_after(providers, env, quota):
+    from freellmpool.client import HTTPResult
+
+    clock = {"now": 1000.0}
+    calls = []
+
+    def post(url, headers, body, timeout):
+        calls.append(url.split("/")[2])
+        if "alpha.test" in url:
+            if calls.count("alpha.test") == 1:
+                return HTTPResult(429, {"error": "slow down"}, "", headers={"Retry-After": "5"})
+            return HTTPResult(200, openai_body("from alpha"), "")
+        clock["now"] += 6.0  # beta spends longer than alpha's Retry-After, then fails
+        return HTTPResult(500, {"error": "down"}, "")
+
+    pool = Pool(providers[:2], quota=quota, env=env, post=post, clock=lambda: clock["now"])
+    reply = pool.chat([{"role": "user", "content": "hi"}], timeout=10.0)
+    assert reply.text == "from alpha"
+    assert calls[0] == "alpha.test" and calls[-1] == "alpha.test"

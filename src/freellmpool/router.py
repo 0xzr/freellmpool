@@ -209,6 +209,7 @@ class _ChatAttempt:
     allow_defer: bool = False
     retry_error: Exception | None = None
     lease: HealthLease | None = None
+    retry_at: float = 0.0  # clock time a deferred retry becomes eligible
 
 
 def _provider_first_wave(targets: list[Target]) -> tuple[list[Target], list[Target]]:
@@ -811,6 +812,12 @@ class Pool:
             return targets
         return self.conformance.eligible_targets(targets, wanted)
 
+    def _retry_at(self, exc: Exception) -> float:
+        """When a deferred retry of a failed attempt may run (Retry-After or backoff)."""
+        retry_after = exc.retry_after if isinstance(exc, ProviderHTTPError) else None
+        wait = retry_after if retry_after is not None else _client._RETRY_BACKOFF_S
+        return self._clock() + max(0.0, wait)
+
     def _verified_set(
         self,
         targets: list[Target],
@@ -1275,13 +1282,9 @@ class Pool:
             target = attempt.target
             is_deferred = attempt.retry_error is not None
             if is_deferred:
-                retry_after = (
-                    attempt.retry_error.retry_after
-                    if isinstance(attempt.retry_error, ProviderHTTPError)
-                    else None
-                )
+                # Only the part of the wait that other attempts have not used up.
                 delay = _client._retry_delay_seconds(
-                    retry_after,
+                    max(0.0, attempt.retry_at - self._clock()),
                     0,
                     deadline,
                     self._clock,
@@ -1387,6 +1390,7 @@ class Pool:
                             target,
                             retry_error=exc,
                             lease=self._refresh_route_lease(lease),
+                            retry_at=self._retry_at(exc),
                         )
                     )
                 emit(self._on_event, "error", target=target.name, reason=str(exc))
@@ -1411,6 +1415,7 @@ class Pool:
                                 if local_saturation
                                 else self._refresh_route_lease(lease)
                             ),
+                            retry_at=self._retry_at(exc),
                         )
                     )
                 emit(self._on_event, "error", target=target.name, reason=f"{type(exc).__name__}")
