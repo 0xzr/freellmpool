@@ -1,8 +1,8 @@
 """Measure each configured provider with a tiny prompt and report a table.
 
 Backs ``freellmpool benchmark``. It calls the client directly — one model per
-provider (the first enabled one, or a pinned ``model``) — so it measures raw
-provider latency, and records the results into the given pool's
+provider (the first one automatic routing may use, or a pinned ``model``) — so
+it measures raw provider latency, and records the results into the given pool's
 :class:`~freellmpool.metrics.Metrics` (and each answered request in its quota
 counters). In a long-running process (a library embedding, or a proxy that calls
 ``benchmark(pool)`` on its own pool) that warms ``routing="fast"``; the one-shot
@@ -41,9 +41,11 @@ def _pick_model_for_health(
 
     The packaged/user catalog can drift. Health checks should report real health,
     not burn a request on a retired model when the provider exposes discovery.
-    Without a pinned ``model`` only an enabled catalog model is probed; a provider
-    without one (listed by /models, when discovery works) is reported as not
-    probeable instead of being sent to a disabled or arbitrary live model.
+    Without a pinned ``model`` only a catalog model that automatic routing may use
+    (enabled and ``auto``) is probed, so a pin-only model such as a trial-credit
+    one is never spent implicitly; a provider without one (listed by /models,
+    when discovery works) is reported as not probeable instead of being sent to a
+    disabled, pin-only or arbitrary live model.
     """
     discovered: set[str] | None = None
     if provider.adapter == "openai":
@@ -64,14 +66,14 @@ def _pick_model_for_health(
         picked = provider.model(model)
         return (picked.name if picked else model), None
 
-    enabled = [str(m.name) for m in provider.models if m.enabled]
+    automatic = [str(m.name) for m in provider.models if m.enabled and m.auto]
     if discovered:
-        enabled = [name for name in enabled if name in discovered]
-        if not enabled:
-            return None, "not probeable: no enabled catalog model is listed by /models"
-    if not enabled:
-        return None, "not probeable: no enabled catalog model"
-    return enabled[0], None
+        automatic = [name for name in automatic if name in discovered]
+        if not automatic:
+            return None, "not probeable: no automatic catalog model is listed by /models"
+    if not automatic:
+        return None, "not probeable: no automatic catalog model (pin one with -m)"
+    return automatic[0], None
 
 
 def benchmark(

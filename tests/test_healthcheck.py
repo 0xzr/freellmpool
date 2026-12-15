@@ -64,7 +64,7 @@ def test_run_healthcheck_never_probes_an_uncatalogued_live_model(quota, monkeypa
 
     assert rows[0].status == "skipped"
     assert rows[0].target == "hugging_face"
-    assert rows[0].note == "not probeable: no enabled catalog model is listed by /models"
+    assert rows[0].note == "not probeable: no automatic catalog model is listed by /models"
     assert post.calls == []
 
 
@@ -90,10 +90,45 @@ def test_run_healthcheck_never_probes_a_disabled_model(quota, monkeypatch):
     rows = run_healthcheck(Pool([provider], quota=quota, post=post), timeout=1)
 
     assert [(row.target, row.status, row.note) for row in rows] == [
-        ("demo", "skipped", "not probeable: no enabled catalog model")
+        ("demo", "skipped", "not probeable: no automatic catalog model (pin one with -m)")
     ]
     assert post.calls == []
     assert "0/0 providers ok" in render_health_table(rows)
+
+
+def test_run_healthcheck_never_spends_a_pin_only_model_implicitly(quota, monkeypatch):
+    """A pin-only (``auto = false``) model, such as Cerebras's trial-credit
+    gpt-oss-120b, is skipped without ``-m``; an automatic one is probed instead,
+    and ``-m`` still probes the pinned model."""
+    from freellmpool import benchmark
+
+    def provider(provider_id, *models):
+        return Provider(
+            id=provider_id,
+            label=provider_id,
+            adapter="openai",
+            base_url=f"https://{provider_id}.test/v1",
+            auth="none",
+            models=models,
+        )
+
+    cerebras = provider("cerebras", Model("gpt-oss-120b", auto=False))
+    mixed = provider("mixed", Model("pin-only", auto=False), Model("free"))
+    post = make_post({})
+    monkeypatch.setattr(
+        benchmark, "discover_openai_models", lambda *a, **k: ["gpt-oss-120b", "pin-only", "free"]
+    )
+    pool = Pool([cerebras, mixed], quota=quota, post=post)
+
+    rows = {row.target: row for row in run_healthcheck(pool, timeout=1)}
+
+    assert rows["cerebras"].status == "skipped"
+    assert rows["mixed/free"].ok
+    assert [call["body"]["model"] for call in post.calls] == ["free"]
+    assert "cerebras::gpt-oss-120b" not in quota.snapshot()
+
+    pinned = run_healthcheck(pool, model="gpt-oss-120b", providers=["cerebras"], timeout=1)
+    assert [(row.target, row.status) for row in pinned] == [("cerebras/gpt-oss-120b", "ok")]
 
 
 def test_run_healthcheck_keeps_its_tiny_budget_for_reasoning_models(quota, monkeypatch):
