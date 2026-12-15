@@ -4,6 +4,11 @@
 # enabled=false: skipped by auto-routing, still callable if pinned explicitly.
 # rpd = conservative free-tier daily-request hint (0 = unknown/unmetered).
 
+# Pollinations legacy anonymous endpoint, checked 2026-12-15: the public listing still
+# advertises `openai-fast` (aliases openai, gpt-oss, gpt-oss-20b, ovh-reasoning), but every
+# selector now returns HTTP 400 `Invalid model or alias: "openai/gpt-6-luna:classic"` from
+# the gateway itself (three probe passes plus a direct curl). All routes are disabled until
+# the endpoint resolves its own canonical model again.
 [[provider]]
 id = "pollinations"
 label = "Pollinations (keyless)"
@@ -15,13 +20,13 @@ models = [
     # aliases available for exact pins without retrying/fanning out to the same
     # gpt-oss-20b backend more than once during automatic routing. Alias list
     # checked against the authoritative public listing on 2026-08-29.
-    { name = "openai", rpd = 0, auto = false },
-    { name = "openai-fast", rpd = 0 },
+    { name = "openai", rpd = 0, enabled = false, auto = false },
+    { name = "openai-fast", rpd = 0, enabled = false },
     # Public listing plus three repeat non-empty anonymous completions on
     # 2026-08-23. The provider currently resolves this selector to gpt-oss-20b.
-    { name = "gpt-oss", rpd = 0, auto = false },
+    { name = "gpt-oss", rpd = 0, enabled = false, auto = false },
     { name = "gpt-oss-20b", rpd = 0, enabled = false, auto = false },
-    { name = "ovh-reasoning", rpd = 0, auto = false },
+    { name = "ovh-reasoning", rpd = 0, enabled = false, auto = false },
 ]
 
 [[provider]]
@@ -37,7 +42,7 @@ models = [
     # `pro` is intentionally absent because it is a paid selector.
     { name = "default", rpd = 60 },
     { name = "fast", rpd = 60 },
-    { name = "codestral-latest", rpd = 0 },
+    { name = "codestral-latest", rpd = 0, enabled = false },
     { name = "qwen3-235b", rpd = 0, enabled = false },
     { name = "kimi-k2.6", rpd = 0, enabled = false },
     { name = "minimax-m2.7", rpd = 0, enabled = false },
@@ -62,16 +67,26 @@ models = [
     { name = "Qwen3.5-397B-A17B", rpd = 0 },
     { name = "gpt-oss-120b", rpd = 0 },
     { name = "Mistral-Small-3.2-24B-Instruct-2506", rpd = 0 },
-    { name = "Mistral-Nemo-Instruct-2407", rpd = 0 },
+    { name = "Mistral-Nemo-Instruct-2407", rpd = 0, enabled = false },
     { name = "Qwen3.6-27B", rpd = 0 },
     { name = "Qwen3-32B", rpd = 0, enabled = false },
     { name = "Qwen3.5-9B", rpd = 0 },
     { name = "Qwen2.5-VL-72B-Instruct", rpd = 0 },
-    { name = "Mistral-7B-Instruct-v0.3", rpd = 0 },
+    { name = "Mistral-7B-Instruct-v0.3", rpd = 0, enabled = false },
     { name = "gpt-oss-20b", rpd = 0 },
-    { name = "Qwen3-Coder-30B-A3B-Instruct", rpd = 0 },
+    { name = "Qwen3-Coder-30B-A3B-Instruct", rpd = 0, enabled = false },
     # Three repeat non-empty completions on 2026-10-07; slow canaries keep it pin-only.
     { name = "Qwen3.8-27B", rpd = 0, auto = false },
+    # One non-empty completion each on 2026-12-15 (0.3-1.6 s), then OVH's anonymous quota
+    # for the probing host returned 429 before three canaries finished. Disabled and
+    # pin-only until three repeat canaries pass.
+    { name = "DeepSeek-V4.1-Flash-1017", rpd = 0, enabled = false, auto = false },
+    { name = "gemma-4-26b-a4b", rpd = 0, enabled = false, auto = false },
+    { name = "qwen3.6-35b-a3b", rpd = 0, enabled = false, auto = false },
+    { name = "laguna-xs-2.1", rpd = 0, enabled = false, auto = false },
+    { name = "nemotron3-nano-30b", rpd = 0, enabled = false, auto = false },
+    { name = "nemotron3-omni-30b", rpd = 0, enabled = false, auto = false },
+    { name = "qwen3-vl-30b-a3b", rpd = 0, enabled = false, auto = false },
 ]
 
 # Kilo Gateway: keyless OpenAI-compatible aggregator of FREE models (200 req/hr per IP,
@@ -90,20 +105,20 @@ models = [
     { name = "openrouter/free", rpd = 0 },
     { name = "kilo-auto/free", rpd = 0 },
     { name = "poolside/laguna-m.1:free", rpd = 0, enabled = false },
-    { name = "poolside/laguna-xs-2.1:free", rpd = 0 },
-    { name = "stepfun/step-3.7-flash:free", rpd = 0 },
+    { name = "poolside/laguna-xs-2.1:free", rpd = 0, enabled = false },
+    { name = "stepfun/step-3.7-flash:free", rpd = 0, enabled = false },
     { name = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", rpd = 0 },
-    { name = "nvidia/nemotron-3-super-120b-a12b:free", rpd = 0 },
+    { name = "nvidia/nemotron-3-super-120b-a12b:free", rpd = 0, enabled = false },
     { name = "nvidia/nemotron-3-ultra-550b-a55b:free", rpd = 0 },
-    { name = "cohere/north-mini-code:free", rpd = 0 },
+    { name = "cohere/north-mini-code:free", rpd = 0, enabled = false },
     # Three repeat non-empty keyless completions on 2026-08-29.
-    { name = "dots-studio/dots-3-note-preview:free", rpd = 0 },
+    { name = "dots-studio/dots-3-note-preview:free", rpd = 0, enabled = false },
     { name = "inclusionai/ling-3.0-flash-fin:free", rpd = 0, enabled = false },
-    { name = "liquid/lfm-2.5-2.6b:free", rpd = 0 },
+    { name = "liquid/lfm-2.5-2.6b:free", rpd = 0, enabled = false },
     { name = "meituan/longcat-2.0-free", rpd = 0, enabled = false },
     { name = "minimax/minimax-m2.7:free", rpd = 0, enabled = false },
     { name = "nvidia/nemotron-3.5-lightning:free", rpd = 0 },
-    { name = "poolside/laguna-s-2.1:free", rpd = 0 },
+    { name = "poolside/laguna-s-2.1:free", rpd = 0, enabled = false },
     { name = "tencent/hy3:free", rpd = 0, enabled = false },
     # Listed free, but not enabled until healthy keyless canaries succeed.
     { name = "minimax/minimax-m3:free", rpd = 0, enabled = false, auto = false },
@@ -111,12 +126,21 @@ models = [
     { name = "thinkingmachines/inkling:free", rpd = 0, enabled = false, auto = false },
     { name = "kwaipilot/kat-coder-pro-v2.5:free", rpd = 0, enabled = false },
     # Three repeat non-empty completions on 2026-10-07.
-    { name = "inclusionai/ling-3.0-flash-sante:free", rpd = 0 },
+    { name = "inclusionai/ling-3.0-flash-sante:free", rpd = 0, enabled = false },
+    # Three repeat non-empty keyless completions on 2026-12-15, all within 2.1 s.
+    { name = "meta/muse-ember-1.1:free", rpd = 0 },
+    { name = "nvidia/nemotron-3.5-super-vl:free", rpd = 0 },
+    { name = "recursive/flint-v1.1:free", rpd = 0 },
 ]
 
 # OpenCode Zen: keyless OpenAI-compatible gateway. Free promotional routes expire
 # quickly and are not part of the default zero-key pool until explicitly vetted for
-# privacy/retention posture.
+# privacy/retention posture. 2026-12-15: its docs say free chat models require OpenCode
+# (https://opencode.ai/docs/zen) and the docs list https://opencode.ai/inference/openai/v1
+# as the endpoint; every free id, on both that URL and /zen/v1, answered HTTP 429 "Free
+# usage limit reached" to a non-OpenCode client, so the listed ids were not probed to
+# completion and base_url is unchanged. Eight of the rows below were retired upstream (400
+# "Model is unavailable" and absent from the listing); all stay disabled.
 [[provider]]
 id = "opencode"
 label = "OpenCode Zen (keyless)"
@@ -136,8 +160,11 @@ models = [
 ]
 
 # Hugging Face router: OpenAI-compatible aggregator over inference providers (Fireworks,
-# Together, Novita, DeepInfra, …). Accounts receive recurring monthly Inference credits;
-# the included amount varies by account tier.
+# Together, Novita, DeepInfra, …). Free accounts receive no monthly Inference credit; PRO
+# accounts receive $2/month and Team/Enterprise $2/seat, and anything else needs purchased
+# credit: https://huggingface.co/docs/inference-providers/pricing
+# Without credit the router answers HTTP 402, which is account state, so those routes stay
+# enabled; ids the router no longer lists or serves (400 not supported) are disabled.
 # Models live-validated 2026-07-14; ids that route to Cerebras (gpt-oss, Llama-3.3-70B) return
 # upstream 403 here and are already pooled directly, so they're excluded.
 [[provider]]
@@ -149,23 +176,23 @@ key_env = "HF_TOKEN"
 models = [
     { name = "Qwen/Qwen3-Coder-30B-A3B-Instruct", rpd = 0 },
     { name = "Qwen/Qwen3-Coder-Next", rpd = 0 },
-    { name = "Qwen/Qwen3.5-122B-A10B", rpd = 0 },
+    { name = "Qwen/Qwen3.5-122B-A10B", rpd = 0, enabled = false },
     { name = "Qwen/Qwen3.5-35B-A3B", rpd = 0 },
-    { name = "Qwen/Qwen3-4B-Instruct-2507", rpd = 0 },
+    { name = "Qwen/Qwen3-4B-Instruct-2507", rpd = 0, enabled = false },
     { name = "deepseek-ai/DeepSeek-V4-Flash", rpd = 0 },
     { name = "deepseek-ai/DeepSeek-V4-Pro", rpd = 0 },
-    { name = "deepseek-ai/DeepSeek-R1", rpd = 0 },
+    { name = "deepseek-ai/DeepSeek-R1", rpd = 0, enabled = false },
     { name = "CohereLabs/c4ai-command-a-03-2025", rpd = 0 },
-    { name = "CohereLabs/aya-vision-32b", rpd = 0 },
-    { name = "CohereLabs/aya-expanse-32b", rpd = 0 },
+    { name = "CohereLabs/aya-vision-32b", rpd = 0, enabled = false },
+    { name = "CohereLabs/aya-expanse-32b", rpd = 0, enabled = false },
     { name = "CohereLabs/c4ai-command-r-08-2024", rpd = 0 },
     { name = "CohereLabs/command-a-vision-07-2025", rpd = 0, enabled = false },
-    { name = "CohereLabs/command-a-reasoning-08-2025", rpd = 0 },
+    { name = "CohereLabs/command-a-reasoning-08-2025", rpd = 0, enabled = false },
     { name = "MiniMaxAI/MiniMax-M2.7", rpd = 0 },
     { name = "MiniMaxAI/MiniMax-M3", rpd = 0 },
     { name = "Qwen/Qwen3.6-27B", rpd = 0 },
     { name = "Qwen/Qwen3.6-35B-A3B", rpd = 0 },
-    { name = "XiaomiMiMo/MiMo-V2.5-Pro", rpd = 0 },
+    { name = "XiaomiMiMo/MiMo-V2.5-Pro", rpd = 0, enabled = false },
     { name = "google/gemma-4-31B-it", rpd = 0 },
     { name = "moonshotai/Kimi-K2.7-Code", rpd = 0, context = 262144 },
     { name = "zai-org/GLM-5.2", rpd = 0 },
@@ -324,7 +351,7 @@ key_env = "NVIDIA_API_KEY"
 models = [
     { name = "meta/llama-3.3-70b-instruct", rpd = 0, enabled = false },
     { name = "moonshotai/kimi-k2.6", rpd = 0, enabled = false },
-    { name = "nvidia/nemotron-3-super-120b-a12b", rpd = 0 },
+    { name = "nvidia/nemotron-3-super-120b-a12b", rpd = 0, enabled = false },
     { name = "mistralai/mistral-small-4-119b-2603", rpd = 0, enabled = false },
     { name = "deepseek-ai/deepseek-r1", rpd = 0, enabled = false },
     { name = "01-ai/yi-large", rpd = 0, enabled = false },
@@ -348,7 +375,7 @@ models = [
     { name = "google/gemma-3-4b-it", rpd = 0, enabled = false },
     { name = "google/gemma-3n-e2b-it", rpd = 0, enabled = false },
     { name = "google/gemma-3n-e4b-it", rpd = 0, enabled = false },
-    { name = "google/gemma-4-31b-it", rpd = 0, auto = false },
+    { name = "google/gemma-4-31b-it", rpd = 0, enabled = false, auto = false },
     { name = "google/recurrentgemma-2b", rpd = 0, enabled = false },
     { name = "ibm/granite-3.0-3b-a800m-instruct", rpd = 0, enabled = false },
     { name = "ibm/granite-3.0-8b-instruct", rpd = 0, enabled = false },
@@ -357,10 +384,10 @@ models = [
     { name = "meta/codellama-70b", rpd = 0, enabled = false },
     { name = "meta/llama-3.1-70b-instruct", rpd = 0, enabled = false, auto = false },
     { name = "meta/llama-3.1-8b-instruct", rpd = 0, enabled = false, auto = false },
-    { name = "meta/llama-3.2-11b-vision-instruct", rpd = 0 },
+    { name = "meta/llama-3.2-11b-vision-instruct", rpd = 0, enabled = false },
     { name = "meta/llama-3.2-1b-instruct", rpd = 0, enabled = false },
     { name = "meta/llama-3.2-3b-instruct", rpd = 0, enabled = false, auto = false },
-    { name = "meta/llama-3.2-90b-vision-instruct", rpd = 0 },
+    { name = "meta/llama-3.2-90b-vision-instruct", rpd = 0, enabled = false },
     { name = "meta/llama-4-maverick-17b-128e-instruct", rpd = 0, enabled = false },
     { name = "meta/llama2-70b", rpd = 0, enabled = false },
     { name = "microsoft/phi-3-vision-128k-instruct", rpd = 0, enabled = false },
@@ -401,7 +428,7 @@ models = [
     { name = "nvidia/nvidia-nemotron-nano-9b-v2", rpd = 0, enabled = false, auto = false },
     { name = "nvidia/vila", rpd = 0, enabled = false },
     { name = "openai/gpt-oss-120b", rpd = 0, enabled = false },
-    { name = "openai/gpt-oss-20b", rpd = 0 },
+    { name = "openai/gpt-oss-20b", rpd = 0, enabled = false },
     { name = "qwen/qwen3-coder-480b-a35b-instruct", rpd = 0, enabled = false },
     { name = "qwen/qwen3-next-80b-a3b-instruct", rpd = 0, enabled = false },
     { name = "qwen/qwen3.5-122b-a10b", rpd = 0, enabled = false },
@@ -421,12 +448,15 @@ models = [
     { name = "poolside/laguna-xs-2.1", rpd = 0 },
     { name = "thinkingmachines/inkling", rpd = 0, enabled = false, auto = false },
     { name = "meta/muse-glimmer-30b", rpd = 0, enabled = false, auto = false },
-    { name = "moonshotai/kimi-k3", rpd = 0, auto = false },
+    { name = "moonshotai/kimi-k3", rpd = 0, enabled = false, auto = false },
     { name = "nvidia/nemotron-3.5-lightning-30b-a3b", rpd = 0 },
     # Three repeat non-empty completions on 2026-10-07.
-    { name = "z-ai/glm-5.3", rpd = 0 },
+    { name = "z-ai/glm-5.3", rpd = 0, enabled = false },
 ]
 
+# OpenRouter free models are capped per account at 20 requests/minute and 50 requests/day
+# unless at least $10 of credit has ever been purchased, which raises the daily cap to 1,000
+# (https://openrouter.ai/docs/api-reference/limits). Route rpd hints use the 50/day floor.
 [[provider]]
 id = "openrouter"
 label = "OpenRouter (free models)"
@@ -434,37 +464,37 @@ adapter = "openai"
 base_url = "https://openrouter.ai/api/v1"
 key_env = "OPENROUTER_API_KEY"
 models = [
-    { name = "meta-llama/llama-3.3-70b-instruct:free", rpd = 1000, enabled = false },
-    { name = "qwen/qwen3-next-80b-a3b-instruct:free", rpd = 1000, enabled = false },
-    { name = "qwen/qwen3-coder:free", rpd = 1000, enabled = false },
-    { name = "deepseek/deepseek-chat-v3.1:free", rpd = 1000, enabled = false },
-    { name = "z-ai/glm-4.5-air:free", rpd = 1000, enabled = false },
-    { name = "nousresearch/hermes-3-llama-3.1-405b:free", rpd = 1000, enabled = false },
-    { name = "openrouter/owl-alpha", rpd = 1000, enabled = false },
-    { name = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", rpd = 1000 },
-    { name = "poolside/laguna-xs-2.1:free", rpd = 1000 },
-    { name = "poolside/laguna-m.1:free", rpd = 1000, enabled = false },
-    { name = "moonshotai/kimi-k2.6:free", rpd = 1000, enabled = false },
-    { name = "nex-agi/nex-n2-pro:free", rpd = 1000, enabled = false },
-    { name = "google/gemma-4-26b-a4b-it:free", rpd = 1000 },
-    { name = "google/gemma-4-31b-it:free", rpd = 1000 },
-    { name = "google/lyria-3-pro-preview", rpd = 1000, enabled = false },
-    { name = "google/lyria-3-clip-preview", rpd = 1000, enabled = false },
-    { name = "nvidia/nemotron-3-super-120b-a12b:free", rpd = 1000 },
-    { name = "openrouter/free", rpd = 1000 },
-    { name = "liquid/lfm-2.5-1.2b-thinking:free", rpd = 1000, enabled = false },
-    { name = "liquid/lfm-2.5-1.2b-instruct:free", rpd = 1000, enabled = false },
-    { name = "nvidia/nemotron-3-nano-30b-a3b:free", rpd = 1000, enabled = false, auto = false },
-    { name = "nvidia/nemotron-nano-12b-v2-vl:free", rpd = 1000, enabled = false, auto = false },
-    { name = "nvidia/nemotron-nano-9b-v2:free", rpd = 1000, enabled = false, auto = false },
-    { name = "openai/gpt-oss-120b:free", rpd = 1000, enabled = false },
-    { name = "openai/gpt-oss-20b:free", rpd = 1000, enabled = false, auto = false },
-    { name = "cognitivecomputations/dolphin-mistral-24b-venice-edition:free", rpd = 1000, enabled = false },
-    { name = "meta-llama/llama-3.2-3b-instruct:free", rpd = 1000, enabled = false },
-    { name = "nvidia/nemotron-3-ultra-550b-a55b:free", rpd = 1000 },
-    { name = "cohere/north-mini-code:free", rpd = 1000 },
-    { name = "tencent/hy3:free", rpd = 1000, enabled = false },
-    { name = "dots-studio/dots-3-note-preview:free", rpd = 0 },
+    { name = "meta-llama/llama-3.3-70b-instruct:free", rpd = 50, enabled = false },
+    { name = "qwen/qwen3-next-80b-a3b-instruct:free", rpd = 50, enabled = false },
+    { name = "qwen/qwen3-coder:free", rpd = 50, enabled = false },
+    { name = "deepseek/deepseek-chat-v3.1:free", rpd = 50, enabled = false },
+    { name = "z-ai/glm-4.5-air:free", rpd = 50, enabled = false },
+    { name = "nousresearch/hermes-3-llama-3.1-405b:free", rpd = 50, enabled = false },
+    { name = "openrouter/owl-alpha", rpd = 50, enabled = false },
+    { name = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", rpd = 50 },
+    { name = "poolside/laguna-xs-2.1:free", rpd = 50, enabled = false },
+    { name = "poolside/laguna-m.1:free", rpd = 50, enabled = false },
+    { name = "moonshotai/kimi-k2.6:free", rpd = 50, enabled = false },
+    { name = "nex-agi/nex-n2-pro:free", rpd = 50, enabled = false },
+    { name = "google/gemma-4-26b-a4b-it:free", rpd = 50 },
+    { name = "google/gemma-4-31b-it:free", rpd = 50 },
+    { name = "google/lyria-3-pro-preview", rpd = 50, enabled = false },
+    { name = "google/lyria-3-clip-preview", rpd = 50, enabled = false },
+    { name = "nvidia/nemotron-3-super-120b-a12b:free", rpd = 50, enabled = false },
+    { name = "openrouter/free", rpd = 50 },
+    { name = "liquid/lfm-2.5-1.2b-thinking:free", rpd = 50, enabled = false },
+    { name = "liquid/lfm-2.5-1.2b-instruct:free", rpd = 50, enabled = false },
+    { name = "nvidia/nemotron-3-nano-30b-a3b:free", rpd = 50, enabled = false, auto = false },
+    { name = "nvidia/nemotron-nano-12b-v2-vl:free", rpd = 50, enabled = false, auto = false },
+    { name = "nvidia/nemotron-nano-9b-v2:free", rpd = 50, enabled = false, auto = false },
+    { name = "openai/gpt-oss-120b:free", rpd = 50, enabled = false },
+    { name = "openai/gpt-oss-20b:free", rpd = 50, enabled = false, auto = false },
+    { name = "cognitivecomputations/dolphin-mistral-24b-venice-edition:free", rpd = 50, enabled = false },
+    { name = "meta-llama/llama-3.2-3b-instruct:free", rpd = 50, enabled = false },
+    { name = "nvidia/nemotron-3-ultra-550b-a55b:free", rpd = 50 },
+    { name = "cohere/north-mini-code:free", rpd = 50, enabled = false },
+    { name = "tencent/hy3:free", rpd = 50, enabled = false },
+    { name = "dots-studio/dots-3-note-preview:free", rpd = 0, enabled = false },
     { name = "inclusionai/ling-3.0-flash-fin:free", rpd = 0, enabled = false, auto = false },
     { name = "liquid/lfm-2.5-2.6b:free", rpd = 0, enabled = false, auto = false },
     { name = "minimax/minimax-m2.7:free", rpd = 0, enabled = false, auto = false },
@@ -475,9 +505,15 @@ models = [
     { name = "thinkingmachines/inkling:free", rpd = 0, enabled = false, auto = false },
     { name = "z-ai/glm-5.2:free", rpd = 0, enabled = false, auto = false },
     # Three repeat non-empty completions on 2026-10-07.
-    { name = "apodex/apodex-1.1-mini:free", rpd = 0 },
+    { name = "apodex/apodex-1.1-mini:free", rpd = 0, enabled = false },
     # Three repeat non-empty completions on 2026-10-07.
-    { name = "inclusionai/ling-3.0-flash-sante:free", rpd = 0 },
+    { name = "inclusionai/ling-3.0-flash-sante:free", rpd = 0, enabled = false },
+    # Three repeat non-empty completions on 2026-12-15, all within 3.9 s. The 1.7B
+    # liquid/lfm-3 route stays pin-only.
+    { name = "meta/muse-ember-1.1:free", rpd = 50 },
+    { name = "nvidia/nemotron-3.5-super-vl:free", rpd = 50 },
+    { name = "recursive/flint-v1.1:free", rpd = 50 },
+    { name = "liquid/lfm-3-1.7b:free", rpd = 50, auto = false },
 ]
 
 # Requesty: OpenAI-compatible router. The no-card free tier allows 200 requests
@@ -515,7 +551,9 @@ models = [
     # history, but never offer them to automatic routing.
     { name = "gemini-2.0-flash", rpd = 1500, enabled = false },
     { name = "gemini-2.0-flash-lite", rpd = 1500, enabled = false },
-    { name = "gemini-2.5-flash", rpd = 250 },
+    # Doc-based, 2026-12-15: https://aistudio.google.com/docs/deprecations lists a
+    # 2026-12-01 shutdown with calls rerouted to gemini-3.5-flash-lite. No local key to probe.
+    { name = "gemini-2.5-flash", rpd = 250, enabled = false },
     # Current Standard free-tier model IDs from Google's official pricing page
     # on 2026-08-29. Keep them disabled until credentialed completion canaries
     # pass; 3.6/3.7 also require the sampling-field omission in the adapters.
@@ -524,6 +562,10 @@ models = [
     { name = "gemini-3.5-flash-lite", rpd = 0, enabled = false, auto = false },
     { name = "gemini-3.6-flash", rpd = 0, enabled = false, auto = false },
     { name = "gemini-3.7-flash", rpd = 0, enabled = false, auto = false },
+    # Doc-based 2026-12-15 (https://aistudio.google.com/docs/pricing lists a free tier); no
+    # local key, so never probed. Disabled and pin-only until a credentialed canary passes.
+    { name = "gemini-4-hydrogen", rpd = 0, enabled = false, auto = false },
+    { name = "gemini-3.8-flash", rpd = 0, enabled = false, auto = false },
 ]
 
 [[provider]]
@@ -540,12 +582,12 @@ models = [
     # Deprecated by Cloudflare on 2026-05-30.
     { name = "@cf/meta/llama-3.1-70b-instruct", rpd = 0, enabled = false },
     { name = "@cf/openai/gpt-oss-120b", rpd = 0 },
-    { name = "@cf/google/gemma-2b-it-lora", rpd = 0 },
+    { name = "@cf/google/gemma-2b-it-lora", rpd = 0, enabled = false },
     { name = "@cf/meta/llama-3.2-3b-instruct", rpd = 0 },
     { name = "@cf/mistral/mistral-7b-instruct-v0.2-lora", rpd = 0 },
-    { name = "@cf/deepseek-ai/deepseek-r1-distill-qwen-32b", rpd = 0 },
-    { name = "@cf/meta/llama-3.1-8b-instruct-fp8", rpd = 0 },
-    { name = "@cf/meta/llama-3.2-1b-instruct", rpd = 0 },
+    { name = "@cf/deepseek-ai/deepseek-r1-distill-qwen-32b", rpd = 0, enabled = false },
+    { name = "@cf/meta/llama-3.1-8b-instruct-fp8", rpd = 0, enabled = false },
+    { name = "@cf/meta/llama-3.2-1b-instruct", rpd = 0, enabled = false },
     # Available only on Workers Paid despite appearing in the model listing.
     { name = "@cf/moonshotai/kimi-k2.6", rpd = 0, enabled = false },
     { name = "@cf/moonshotai/kimi-k2.7-code", rpd = 0, context = 262144, enabled = false },
@@ -553,20 +595,29 @@ models = [
     { name = "@cf/meta-llama/llama-2-7b-chat-hf-lora", rpd = 0, enabled = false },
     { name = "@cf/ibm-granite/granite-4.0-h-micro", rpd = 0 },
     { name = "@cf/qwen/qwen2.5-coder-32b-instruct", rpd = 0 },
-    { name = "@cf/nvidia/nemotron-3-120b-a12b", rpd = 0 },
+    { name = "@cf/nvidia/nemotron-3-120b-a12b", rpd = 0, enabled = false },
     { name = "@cf/aisingapore/gemma-sea-lion-v4-27b-it", rpd = 0 },
-    { name = "@cf/qwen/qwen3-30b-a3b-fp8", rpd = 0 },
+    { name = "@cf/qwen/qwen3-30b-a3b-fp8", rpd = 0, enabled = false },
     # Standard Workers AI billing; three non-empty completion canaries passed
     # through the packaged adapter on 2026-08-29.
     { name = "@cf/qwen/qwen3.8-27b", rpd = 0, context = 262144 },
-    { name = "@cf/google/gemma-7b-it-lora", rpd = 0 },
+    { name = "@cf/google/gemma-7b-it-lora", rpd = 0, enabled = false },
     { name = "@cf/google/gemma-4-26b-a4b-it", rpd = 0 },
     { name = "@cf/meta/llama-3.2-11b-vision-instruct", rpd = 0, enabled = false },
     { name = "@cf/openai/gpt-oss-20b", rpd = 0 },
     { name = "@cf/meta/llama-4-scout-17b-16e-instruct", rpd = 0 },
-    { name = "@cf/qwen/qwq-32b", rpd = 0 },
+    { name = "@cf/qwen/qwq-32b", rpd = 0, enabled = false },
+    # Three repeat non-empty completions on 2026-12-15 (0.4 s); alpha voice-agent model,
+    # kept pin-only.
+    { name = "@cf/daily-co/phonellm-mini-alpha-2", rpd = 0, auto = false },
 ]
 
+# Mistral: per https://docs.mistral.ai/deployment/ai-studio/tier, free mode no longer
+# includes API usage; keyed requests fail with HTTP 402 (code 2314) until pay-as-you-go
+# prepaid credit or a plan with API access is added. Every route returned that 402 in two
+# passes on 2026-12-15 (two retired pins returned 400 invalid model instead), so all Mistral
+# routes (chat, embeddings, transcription) are disabled. Rows are kept and stay pinnable for
+# keys that do have API access.
 [[provider]]
 id = "mistral"
 label = "Mistral"
@@ -574,46 +625,46 @@ adapter = "openai"
 base_url = "https://api.mistral.ai/v1"
 key_env = "MISTRAL_API_KEY"
 models = [
-    { name = "mistral-small-latest", rpd = 0 },
+    { name = "mistral-small-latest", rpd = 0, enabled = false },
     { name = "open-mistral-nemo", rpd = 0, enabled = false, auto = false },
-    { name = "codestral-latest", rpd = 0 },
-    { name = "mistral-medium-2505", rpd = 0, auto = false },
-    { name = "mistral-medium-2508", rpd = 0, auto = false },
-    { name = "mistral-medium-latest", rpd = 0 },
+    { name = "codestral-latest", rpd = 0, enabled = false },
+    { name = "mistral-medium-2505", rpd = 0, enabled = false, auto = false },
+    { name = "mistral-medium-2508", rpd = 0, enabled = false, auto = false },
+    { name = "mistral-medium-latest", rpd = 0, enabled = false },
     { name = "mistral-medium", rpd = 0, enabled = false, auto = false },
-    { name = "mistral-vibe-cli-with-tools", rpd = 0, auto = false },
+    { name = "mistral-vibe-cli-with-tools", rpd = 0, enabled = false, auto = false },
     { name = "open-mistral-nemo-2407", rpd = 0, enabled = false, auto = false },
     { name = "mistral-tiny-2407", rpd = 0, enabled = false, auto = false },
     { name = "mistral-tiny-latest", rpd = 0, enabled = false, auto = false },
-    { name = "codestral-2508", rpd = 0 },
-    { name = "mistral-code-latest", rpd = 0, auto = false },
-    { name = "mistral-code-fim-latest", rpd = 0, auto = false },
-    { name = "devstral-2512", rpd = 0, auto = false },
-    { name = "devstral-medium-latest", rpd = 0, auto = false },
-    { name = "devstral-latest", rpd = 0, auto = false },
-    { name = "mistral-code-agent-latest", rpd = 0, auto = false },
-    { name = "mistral-small-2603", rpd = 0 },
-    { name = "mistral-vibe-cli-fast", rpd = 0, auto = false },
-    { name = "magistral-small-latest", rpd = 0, auto = false },
+    { name = "codestral-2508", rpd = 0, enabled = false },
+    { name = "mistral-code-latest", rpd = 0, enabled = false, auto = false },
+    { name = "mistral-code-fim-latest", rpd = 0, enabled = false, auto = false },
+    { name = "devstral-2512", rpd = 0, enabled = false, auto = false },
+    { name = "devstral-medium-latest", rpd = 0, enabled = false, auto = false },
+    { name = "devstral-latest", rpd = 0, enabled = false, auto = false },
+    { name = "mistral-code-agent-latest", rpd = 0, enabled = false, auto = false },
+    { name = "mistral-small-2603", rpd = 0, enabled = false },
+    { name = "mistral-vibe-cli-fast", rpd = 0, enabled = false, auto = false },
+    { name = "magistral-small-latest", rpd = 0, enabled = false, auto = false },
     { name = "magistral-medium-2509", rpd = 0, enabled = false, auto = false },
-    { name = "magistral-medium-latest", rpd = 0, auto = false },
+    { name = "magistral-medium-latest", rpd = 0, enabled = false, auto = false },
     { name = "labs-leanstral-2603", rpd = 0, enabled = false, auto = false },
     { name = "mistral-large-2512", rpd = 0, enabled = false },
     { name = "mistral-large-latest", rpd = 0, enabled = false },
-    { name = "ministral-3b-2512", rpd = 0 },
-    { name = "ministral-3b-latest", rpd = 0 },
-    { name = "ministral-8b-2512", rpd = 0 },
-    { name = "ministral-8b-latest", rpd = 0 },
-    { name = "ministral-14b-2512", rpd = 0 },
-    { name = "ministral-14b-latest", rpd = 0 },
-    { name = "mistral-medium-3-5", rpd = 0 },
+    { name = "ministral-3b-2512", rpd = 0, enabled = false },
+    { name = "ministral-3b-latest", rpd = 0, enabled = false },
+    { name = "ministral-8b-2512", rpd = 0, enabled = false },
+    { name = "ministral-8b-latest", rpd = 0, enabled = false },
+    { name = "ministral-14b-2512", rpd = 0, enabled = false },
+    { name = "ministral-14b-latest", rpd = 0, enabled = false },
+    { name = "mistral-medium-3-5", rpd = 0, enabled = false },
     { name = "mistral-medium-3.5", rpd = 0, enabled = false, auto = false },
-    { name = "mistral-medium-3", rpd = 0 },
+    { name = "mistral-medium-3", rpd = 0, enabled = false },
     { name = "mistral-medium-2604", rpd = 0, enabled = false, auto = false },
     { name = "mistral-medium-c21211-r0-75", rpd = 0, enabled = false, auto = false },
-    { name = "mistral-vibe-cli-latest", rpd = 0, auto = false },
+    { name = "mistral-vibe-cli-latest", rpd = 0, enabled = false, auto = false },
     { name = "magistral-small-2509", rpd = 0, enabled = false, auto = false },
-    { name = "mistral-small-2506", rpd = 0, auto = false },
+    { name = "mistral-small-2506", rpd = 0, enabled = false, auto = false },
     { name = "zai-glm-5-2", rpd = 0, enabled = false, auto = false },
     { name = "labs-leanstral-1-5", rpd = 0, enabled = false, auto = false },
 ]
@@ -641,6 +692,11 @@ models = [
     { name = "tiny-aya-global", rpd = 0 },
     { name = "tiny-aya-water", rpd = 0 },
     { name = "command-a-translate-08-2025", rpd = 0 },
+    # Three repeat non-empty completions on 2026-12-15. north-mini-code-1.0 is the listed
+    # spelling of the automatic north-mini-code-1-0 route and north-small-translate-1.0 is a
+    # translation specialist, so both stay pin-only.
+    { name = "north-mini-code-1.0", rpd = 0, auto = false },
+    { name = "north-small-translate-1.0", rpd = 0, auto = false },
 ]
 
 [[provider]]
@@ -670,6 +726,10 @@ key_env = "ZHIPU_API_KEY"
 models = [
     { name = "glm-4.5-flash", rpd = 1000, auto = false },
     { name = "glm-4.7-flash", rpd = 1000 },
+    # Listed free at https://docs.z.ai/guides/overview/pricing. 2 of 3 canaries non-empty on
+    # 2026-12-15 (one 429), then two more passes returned 429 six times out of six;
+    # disabled and pin-only until three repeat canaries pass.
+    { name = "glm-4.6v-flash", rpd = 0, enabled = false, auto = false },
 ]
 
 [[provider]]
@@ -693,7 +753,7 @@ models = [
     { name = "qwen3-vl:235b-instruct", rpd = 0, enabled = false },
     { name = "qwen3-vl:235b", rpd = 0, enabled = false },
     { name = "deepseek-v3.2", rpd = 0, enabled = false },
-    { name = "nemotron-3-nano:30b", rpd = 0 },
+    { name = "nemotron-3-nano:30b", rpd = 0, enabled = false },
     { name = "gemma3:27b", rpd = 0, enabled = false },
     { name = "kimi-k2:1t", rpd = 0, enabled = false },
     { name = "qwen3-coder-next", rpd = 0, enabled = false },
@@ -762,10 +822,10 @@ adapter = "openai"
 base_url = "https://api.mistral.ai/v1"
 key_env = "MISTRAL_API_KEY"
 models = [
-    { name = "mistral-embed", rpd = 0 },
-    { name = "mistral-embed-2312", rpd = 0 },
-    { name = "codestral-embed", rpd = 0 },
-    { name = "codestral-embed-2505", rpd = 0 },
+    { name = "mistral-embed", rpd = 0, enabled = false },
+    { name = "mistral-embed-2312", rpd = 0, enabled = false },
+    { name = "codestral-embed", rpd = 0, enabled = false },
+    { name = "codestral-embed-2505", rpd = 0, enabled = false },
 ]
 
 [[embedder]]
@@ -814,7 +874,7 @@ adapter = "openai"
 base_url = "https://api.mistral.ai/v1"
 key_env = "MISTRAL_API_KEY"
 models = [
-    { name = "voxtral-mini-latest", rpd = 0 },
+    { name = "voxtral-mini-latest", rpd = 0, enabled = false },
 ]
 
 [[transcriber]]

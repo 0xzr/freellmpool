@@ -6,12 +6,12 @@
 
 ![demostración de freellmpool tokenmax en terminal](assets/demo.svg)
 
-![178 rutas de chat habilitadas, 23 proveedores catalogados, inicio sin clave cuando está disponible](assets/tokenmax-results.svg)
+![115 rutas de chat habilitadas, 23 proveedores catalogados, inicio sin clave cuando está disponible](assets/tokenmax-results.svg)
 
 freellmpool cataloga 23 proveedores de LLM como grupos distintos que abarcan
 niveles gratuitos recurrentes, endpoints sin clave, pruebas finitas, rutas solo
-por pin y candidatos deshabilitados. Expone 178 rutas de chat habilitadas y
-443 modelos de chat catalogados detrás de un endpoint compatible con OpenAI, y
+por pin y candidatos deshabilitados. Expone 115 rutas de chat habilitadas y
+463 modelos de chat catalogados detrás de un endpoint compatible con OpenAI, y
 agrupa automáticamente solo las rutas habilitadas a las que tienes acceso. Puede
 empezar sin credenciales cuando hay una ruta sin clave habilitada y disponible.
 
@@ -57,7 +57,7 @@ cambian por proveedor. freellmpool usa automáticamente solo rutas habilitadas a
 las que tienes acceso, cambia a la siguiente ante rate limit o caída y registra
 el uso diario local.
 
-Varios proveedores (Pollinations, OVHcloud y Kilo Gateway) no necesitan clave de
+Varios proveedores (OVHcloud y Kilo Gateway) no necesitan clave de
 API, y LLM7 permite una clave opcional, así que el inicio rápido anterior puede
 responder sin registro cuando una ruta sin clave está disponible.
 
@@ -318,7 +318,7 @@ tarjeta, prueba finita o precio están en [docs/ACCOUNTS.md](docs/ACCOUNTS.md).
 
 | Proveedor | Variable de entorno | Notas |
 |---|---|---|
-| Pollinations | — | no necesita clave |
+| Pollinations | — | no necesita clave; rutas deshabilitadas mientras su endpoint anónimo heredado responda HTTP 400 |
 | OVHcloud | — | no necesita clave (nivel anónimo) |
 | Kilo Gateway | — | no necesita clave |
 | LLM7 | `LLM7_API_KEY` | opcional |
@@ -469,8 +469,9 @@ a través del puente Anthropic. Consulta `freellmpool code <agent>`. (La ruta
 Claude Code es experimental: texto + herramientas, sin visión.)
 
 **¿Necesito una clave de API?** No mientras haya una ruta sin clave habilitada y disponible:
-Pollinations, OVHcloud y Kilo Gateway exponen rutas sin clave, y LLM7 permite una
-clave opcional. Agrega credenciales gratuitas o de prueba cuando correspondan
+OVHcloud y Kilo Gateway exponen rutas sin clave, y LLM7 permite una
+clave opcional (el endpoint anónimo heredado de Pollinations está en el catálogo, pero deshabilitado
+mientras responda HTTP 400 a todos los modelos). Agrega credenciales gratuitas o de prueba cuando correspondan
 para ampliar rutas y capacidad; las condiciones cambian por proveedor.
 
 **¿Es gratis y open source?** Sí, licencia MIT. Más en la

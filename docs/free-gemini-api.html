@@ -35,15 +35,21 @@ or the OpenAI-compatible endpoint. To keep working past Gemini's daily cap, pool
 <a href="https://github.com/0xzr/freellmpool">freellmpool</a>.</strong></p>
 
 <h2>What Gemini's free tier is good for</h2>
-<p>The standout is context length: Gemini 2.5 Flash handles long inputs cheaply, so reach for Gemini when
+<p>The standout is context length: Gemini's Flash models handle long inputs cheaply, so reach for Gemini when
 the task is "read this whole thing and answer." It's a weaker pick for ultra-low-latency chat (Groq is a
 better recurring-free choice there). Note the free AI Studio tier may use your prompts to improve Google's products — don't
 send sensitive data on the free tier; read Google's current data-use terms.</p>
 
 <h2>Free models</h2>
 <ul>
-<li><code>gemini-2.5-flash</code> — the currently enabled, conservatively retained
-Flash route in freellmpool.</li>
+<li><code>gemini-2.5-flash</code> — scheduled to shut down on 2026-12-01 with calls
+rerouted to <code>gemini-3.5-flash-lite</code>, so freellmpool disables it (doc-based; the
+refresh had no Gemini key).</li>
+<li>Google's <a href="https://aistudio.google.com/docs/pricing">pricing page</a> lists a free tier for
+<code>gemini-4-hydrogen</code>, <code>gemini-3.8-flash</code>, <code>gemini-3.6-flash</code>,
+<code>gemini-3.5-flash-lite</code>, <code>gemini-3.1-flash-lite</code>, <code>gemini-3-flash-preview</code>,
+and <code>gemini-2.5-flash-lite</code>. freellmpool keeps these as disabled exact pins until a
+credentialed canary passes.</li>
 </ul>
 <p>Google shut down <code>gemini-2.0-flash</code> and
 <code>gemini-2.0-flash-lite</code> on June 1, 2026. Current Gemini 3 replacements
@@ -63,7 +69,7 @@ before pinning a model.</p>
 its own request shape, but also exposes an OpenAI-compatible route:</p>
 <pre><code>curl "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions" \
   -H "Authorization: Bearer $GEMINI_API_KEY" -H "Content-Type: application/json" \
-  -d '{"model":"gemini-2.5-flash","messages":[{"role":"user","content":"Hi"}]}'</code></pre>
+  -d '{"model":"gemini-3.5-flash-lite","messages":[{"role":"user","content":"Hi"}]}'</code></pre>
 
 <h2>Limits and gotchas</h2>
 <ul>

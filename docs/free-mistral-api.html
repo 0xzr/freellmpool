@@ -35,6 +35,13 @@ endpoint at <code>https://api.mistral.ai/v1</code>. Pool it with other tiers via
 <a href="https://github.com/0xzr/freellmpool">freellmpool</a> so a rate limit doesn't interrupt a coding
 session.</strong></p>
 
+<p><strong>Status, 2026-12-15:</strong> Mistral's
+<a href="https://docs.mistral.ai/deployment/ai-studio/tier">plan tiers page</a> says free mode no longer
+includes API usage. Keyed requests return HTTP 402 (code 2314) until the account enables pay-as-you-go
+with prepaid credits or moves to a plan with API access, so freellmpool's catalog now disables every
+Mistral route (chat, embeddings, and transcription). The rest of this guide applies to keys that do have
+API access; do not add credit only to use the pool.</p>
+
 <h2>What Mistral's free tier is good for</h2>
 <p>Use it for evaluation and general chat within the included account allowance.
 Mistral publishes EU/GDPR-oriented privacy material, but freellmpool's catalog
