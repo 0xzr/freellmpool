@@ -144,6 +144,11 @@ def _is_account_quota_exhaustion(
             "quota exhausted",
             "quota has been exhausted",
             "credit balance",
+            # Observed in the 2026-12-15 refresh: account-level, not per model.
+            "purchase pre-paid credits",  # Hugging Face
+            "add usage credits",  # Ollama Cloud
+            "subscription to access this api",  # Mistral free mode
+            "payment required to access this resource",  # Cerebras
         )
     )
 
