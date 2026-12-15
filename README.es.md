@@ -25,14 +25,15 @@ comparaciones.
 
 ## Estado de versión y distribución
 
-- **Última versión: 0.13.0.** La versión de GitHub y el paquete de PyPI son
-  0.13.0; incluyen el catálogo auditado, el endurecimiento de streaming y del
-  sentinel, el perfil de Hermes, las APIs operativas `/livez`, `/readyz`,
-  `/v1/providers` y `/v1/models?ready=true`, y el enrutamiento `spread`.
+- **Última versión: 0.14.0.** La versión de GitHub y el paquete de PyPI son
+  0.14.0; incluyen el plugin de Claude Code, los plugins de OpenCode v2, el
+  proveedor Requesty, la protección del proxy sin clave frente a sitios web,
+  el confinamiento de rutas de las recetas MCP y la actualización del catálogo
+  del 2026-12-15.
 
 - **Estado de publicación en npm: pendiente.** `opencode-freellmpool` y
   `opencode-freellmpool-tui` están probados, pero no publicados en npm al
-  2026-08-29. Por ahora usa las instrucciones de instalación local del repo.
+  2026-12-15. Por ahora usa las instrucciones de instalación local del repo.
 
 ## Inicio rápido en 30 segundos
 

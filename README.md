@@ -23,15 +23,15 @@ enabled keyless route is available.
 
 ## Release and distribution status
 
-- **Latest release: 0.13.0.** The GitHub release and PyPI package are both
-  0.13.0; `pip install freellmpool` and `uvx freellmpool` install the audited
-  provider catalog, bounded streaming and sentinel hardening, Hermes profile,
-  proxy readiness/provider APIs, `spread` routing, and OpenCode
-  registry-readiness hardening.
+- **Latest release: 0.14.0.** The GitHub release and PyPI package are both
+  0.14.0; `pip install freellmpool` and `uvx freellmpool` install the Claude
+  Code plugin, the OpenCode v2 plugins, the Requesty provider, the keyless
+  proxy's browser guard, MCP recipe path confinement, and the 2026-12-15
+  catalog refresh.
 
 - **Registry publication status: pending.** `opencode-freellmpool` and
   `opencode-freellmpool-tui` are tested but not published on npm as of
-  2026-08-29. Use their repository-local installation instructions for now.
+  2026-12-15. Use their repository-local installation instructions for now.
 
 ## 30-second quickstart
 
@@ -244,7 +244,7 @@ docker volume create freellmpool-data
 docker run --rm -p 127.0.0.1:8080:8080 \
   --volume freellmpool-data:/home/freellmpool/.config/freellmpool \
   --env GROQ_API_KEY \
-  ghcr.io/0xzr/freellmpool:0.13.0
+  ghcr.io/0xzr/freellmpool:0.14.0
 ```
 
 Omit `--env GROQ_API_KEY` if you want a credential-free start; the proxy can

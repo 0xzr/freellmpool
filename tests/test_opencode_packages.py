@@ -187,8 +187,8 @@ def test_opencode_docs_include_current_release_and_registry_hardening() -> None:
     ]
     for path in paths:
         text = path.read_text(encoding="utf-8")
-        assert "plugin sources are included in 0.12.0" in text
-        assert "registry-readiness hardening" in text
+        assert "OpenCode v2" in text
+        assert "0.14.0" in text
         assert "0.11.4" not in text
 
 

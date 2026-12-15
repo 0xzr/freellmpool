@@ -49,8 +49,8 @@ your editor and lives alongside OpenCode's own Context / MCP / LSP panels.
 
 > **Registry publication status: pending.** `opencode-freellmpool-tui` and the
 > companion `opencode-freellmpool` server plugin are pack/install/load-tested
-> in CI, but neither package was published on npm as of 2026-08-29.
-> Repository-local plugin sources are included in 0.12.0 with registry-readiness hardening and corrected defaults. Use the local path
+> in CI, but neither package was published on npm as of 2026-12-15.
+> The OpenCode v2 plugin sources (0.2.0) are included in freellmpool 0.14.0. Use the local path
 > below until verified registry versions exist.
 
 Per the [v2 plugin docs](https://opencode.ai/v2/docs/build/plugins/cli/), TUI plugins export

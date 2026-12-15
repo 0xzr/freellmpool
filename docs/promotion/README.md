@@ -5,21 +5,20 @@ registry polish. Use this pack when posting externally.
 
 ## Current launch facts
 
-These facts describe the 0.13.0 GitHub and PyPI release, except the catalog
+These facts describe the 0.14.0 GitHub and PyPI release, except the catalog
 counts, which track `main`.
 
 - Repository: <https://github.com/0xzr/freellmpool>
 - Docs: <https://0xzr.github.io/freellmpool/>
 - PyPI: <https://pypi.org/project/freellmpool/>
-- Version: `0.13.0`
+- Version: `0.14.0`
 - First-run hook: installs with `pip install freellmpool` and can answer with no
   provider credentials while an enabled keyless/key-optional route is available.
 - Interfaces: CLI, Python library, OpenAI-compatible proxy, experimental
   Anthropic-compatible proxy path, and MCP server.
 - Audio: OpenAI-compatible speech-to-text through the transcription endpoint.
 - Catalog on `main`: 23 cataloged providers, 115 enabled chat routes, 463
-  cataloged chat models. The 0.13.0 release predates the Requesty provider,
-  which ships in the next release.
+  cataloged chat models.
 - Strongest visual assets:
   - `assets/social-preview.png`
   - `assets/demo.png`

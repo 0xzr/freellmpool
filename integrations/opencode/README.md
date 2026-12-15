@@ -51,10 +51,9 @@ aggregate quota matters more than keeping every turn in the strongest tier.
 
 > **Registry publication status: pending.** `opencode-freellmpool` and its
 > companion `opencode-freellmpool-tui` are pack/install/load-tested in CI, but
-> neither package was published on npm as of 2026-08-29.
-> Repository-local plugin sources are included in 0.12.0 with registry-readiness hardening
-> and corrected defaults. Use the local-file path below until verified registry
-> versions exist.
+> neither package was published on npm as of 2026-12-15.
+> The OpenCode v2 plugin sources (0.2.0) are included in freellmpool 0.14.0.
+> Use the local-file path below until verified registry versions exist.
 
 **Option A — local package (recommended until registry publication):**
 

@@ -13,12 +13,12 @@
 > buffered, and stream failover is allowed only before the downstream response is committed.
 
 ## Release status
-- Latest release: 0.13.0. GitHub and PyPI include the audited provider catalog,
-  bounded streaming and sentinel hardening, the Hermes profile, `spread` routing,
-  `/livez`, `/readyz`, `/v1/providers`, `/v1/models?ready=true`, and OpenCode
-  registry-readiness hardening.
+- Latest release: 0.14.0. GitHub and PyPI include the Claude Code plugin, the
+  OpenCode v2 plugins, the Requesty provider, the keyless proxy's browser guard,
+  MCP recipe path confinement, `spread` routing, `/livez`, `/readyz`,
+  `/v1/providers`, `/v1/models?ready=true`, and the 2026-12-15 catalog refresh.
 - OpenCode npm registry publication is pending; `opencode-freellmpool` and
-  `opencode-freellmpool-tui` were not published as of 2026-08-29.
+  `opencode-freellmpool-tui` were not published as of 2026-12-15.
 
 ## Docs
 - [README](https://github.com/0xzr/freellmpool/blob/main/README.md): install, CLI, library, proxy, MCP, provider keys, routing.
