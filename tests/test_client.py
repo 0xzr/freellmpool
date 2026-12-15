@@ -568,3 +568,21 @@ def test_gemini_contents_send_inline_images_and_refuse_remote_ones():
     assert not exc_info.value.retryable
     # Plain text is unchanged, including an empty string.
     assert C._to_gemini_contents([{"role": "user", "content": ""}])[1][0]["parts"] == [{"text": ""}]
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        'data: {"error": {}}',
+        'data: {"choices":[{"delta":{},"finish_reason":"error"}]}',
+        'data: {"choices":[{"delta":{},"error":{"message":"overloaded"}}]}',
+    ],
+)
+def test_stream_error_events_fail_even_when_empty_or_choice_level(event):
+    with pytest.raises(ProviderHTTPError, match="upstream stream error"):
+        list(_stream_lines('data: {"choices":[{"delta":{"content":"part"}}]}', event, "data: [DONE]"))
+
+
+@pytest.mark.parametrize("raw", ["²", "9" * 4301, "12a", " 42 "])
+def test_token_count_never_raises_on_digit_like_strings(raw):
+    assert C._token_count(raw) == (42 if raw == " 42 " else None)

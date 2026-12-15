@@ -62,8 +62,10 @@ def _token_count(value: object) -> int | None:
     """A provider usage counter as a non-negative int, or None if absent/malformed."""
     if isinstance(value, bool):
         return None
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
+    if isinstance(value, str):
+        text = value.strip()
+        # ASCII digits only ("²" passes isdigit), and short enough for int().
+        return int(text) if text.isascii() and text.isdigit() and len(text) <= 18 else None
     if isinstance(value, int):
         return value if value >= 0 else None
     if isinstance(value, float) and value == value and 0 <= value < float("inf"):
@@ -86,6 +88,19 @@ _EARLY_FINISH = {
 }
 
 
+def _stream_error(event: dict[str, Any], choice: object) -> str | None:
+    """The failure a stream event reports, or None: a top-level or choice-level
+    ``error`` (any non-null value, even ``{}``) or ``finish_reason: "error"``."""
+    choice = choice if isinstance(choice, dict) else {}
+    for error in (event.get("error"), choice.get("error")):
+        if error is not None and error is not False:
+            message = error.get("message") if isinstance(error, dict) else error
+            return str(message or "error event")
+    if choice.get("finish_reason") == "error":
+        return "finish_reason error"
+    return None
+
+
 def _early_finish(value: object) -> str | None:
     return _EARLY_FINISH.get(value) if isinstance(value, str) else None
 
@@ -96,9 +111,13 @@ def _usage_of(body: dict[str, Any], key: str = "usage") -> dict[str, Any]:
 
 
 def _valid_tool_calls(raw: object) -> list[dict[str, Any]]:
-    """Keep only tool calls a client can execute: a named function with JSON-text
-    arguments. Malformed entries (e.g. ``[null]``) would otherwise count as a
-    successful reply and break the Anthropic and Responses converters later."""
+    """Normalize tool calls to named functions with ids and text arguments.
+
+    Entries that are not a named function (e.g. ``[null]``) are dropped. Object
+    arguments are serialized and missing ones become ``{}``; anything else is
+    kept as sent, so the router can reject a reply whose arguments are not a
+    JSON object instead of the client inventing them.
+    """
     calls: list[dict[str, Any]] = []
     for index, call in enumerate(raw if isinstance(raw, list) else []):
         if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
@@ -110,7 +129,7 @@ def _valid_tool_calls(raw: object) -> list[dict[str, Any]]:
         arguments = function.get("arguments")
         if isinstance(arguments, dict):
             arguments = json.dumps(arguments)
-        elif not isinstance(arguments, str):
+        elif arguments is None or arguments == "":
             arguments = "{}"
         call_id = call.get("id")
         calls.append(
@@ -600,14 +619,13 @@ def stream_call(
                 continue
             if not isinstance(obj, dict):
                 continue  # keep-alive or non-object event
-            error = obj.get("error")
-            if error:
-                # Some gateways report a failure as a data event (then [DONE]);
-                # without this a truncated answer would be returned as complete.
-                message = error.get("message") if isinstance(error, dict) else error
-                raise ProviderHTTPError(502, f"upstream stream error: {str(message)[:200]}", retryable=True)
             choices = obj.get("choices")
             choice = choices[0] if isinstance(choices, list) and choices else None
+            error = _stream_error(obj, choice)
+            if error is not None:
+                # Some gateways report a failure as a data event (then [DONE]);
+                # without this a truncated answer would be returned as complete.
+                raise ProviderHTTPError(502, f"upstream stream error: {error[:200]}", retryable=True)
             delta = choice.get("delta") if isinstance(choice, dict) else None
             content = delta.get("content") if isinstance(delta, dict) else None
             if isinstance(content, str) and content:

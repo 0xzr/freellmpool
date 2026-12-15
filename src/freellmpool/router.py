@@ -131,11 +131,50 @@ def _is_health_failure(exc: Exception) -> bool:
 _JSON_FENCE = re.compile(r"\A```(?:json)?[ \t]*\n(.*)\n```\Z", re.DOTALL)
 
 
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not standard JSON")
+
+
 def _parsed_json(text: str) -> tuple[bool, Any]:
+    """Parse standard JSON only: NaN and Infinity are rejected."""
     try:
-        return True, json.loads(text)
+        return True, json.loads(text, parse_constant=_reject_constant)
     except (ValueError, RecursionError):
         return False, None
+
+
+def _tool_call_problem(
+    calls: list[Any], tools: Any, tool_choice: Any, finish_reason: str | None
+) -> str | None:
+    """Why a reply's tool calls must not be executed, or None if they can."""
+    if not tools:
+        return "tool call without any offered tool"
+    if tool_choice == "none":
+        return "tool call although tool_choice is none"
+    if finish_reason == "length":
+        return "tool call cut off at the token limit"
+    offered = {
+        tool["function"].get("name")
+        for tool in tools
+        if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+    }
+    forced = None
+    if isinstance(tool_choice, dict) and isinstance(tool_choice.get("function"), dict):
+        forced = tool_choice["function"].get("name")
+    for call in calls:
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict):
+            return "malformed tool call"
+        name = function.get("name")
+        if offered and name not in offered:
+            return "tool call for a function that was not offered"
+        if forced and name != forced:
+            return "tool call for a different function than tool_choice requires"
+        arguments = function.get("arguments")
+        ok, value = _parsed_json(arguments) if isinstance(arguments, str) else (False, None)
+        if not ok or not isinstance(value, dict):
+            return "tool call arguments are not a JSON object"
+    return None
 
 
 def _cache_entry(reply: Reply) -> dict[str, Any]:
@@ -195,14 +234,19 @@ def _exhausted(
     return AllProvidersExhausted(attempts)
 
 
-def _reply_problem(reply: Reply, tool_choice: Any, response_format: Any = None) -> str | None:
+def _reply_problem(
+    reply: Reply, tool_choice: Any, response_format: Any = None, tools: Any = None
+) -> str | None:
     """Why a decoded reply must not count as a success, or None if it can.
 
-    For a JSON ``response_format`` the text must parse (a JSON object for
-    ``json_object``). A reply wrapped in one Markdown code fence is unwrapped
-    in place, since many free models add the fence even in JSON mode.
+    Tool calls must target an offered function with JSON-object arguments
+    (and the forced one, if any). For a JSON ``response_format`` the text must
+    be standard JSON (an object for ``json_object``). A reply wrapped in one
+    Markdown code fence is unwrapped in place, since many free models add the
+    fence even in JSON mode.
     """
-    has_tool_calls = bool(reply.message and reply.message.get("tool_calls"))
+    tool_calls = reply.message.get("tool_calls") if reply.message else None
+    has_tool_calls = bool(tool_calls)
     if not reply.text and not has_tool_calls:
         return "empty completion"
     required = tool_choice == "required" or (
@@ -210,6 +254,11 @@ def _reply_problem(reply: Reply, tool_choice: Any, response_format: Any = None) 
     )
     if required and not has_tool_calls:
         return "no tool call for a required tool_choice"
+    if has_tool_calls:
+        calls = tool_calls if isinstance(tool_calls, list) else [tool_calls]
+        problem = _tool_call_problem(calls, tools, tool_choice, reply.finish_reason)
+        if problem is not None:
+            return problem
     kind = response_format.get("type") if isinstance(response_format, dict) else None
     if kind in ("json_object", "json_schema") and not has_tool_calls:
         text = reply.text.strip()
@@ -1478,7 +1527,7 @@ class Pool:
                 attempts.append((target.name, f"{type(exc).__name__}: {exc}"))
                 continue
 
-            problem = _reply_problem(reply, tool_choice, response_format)
+            problem = _reply_problem(reply, tool_choice, response_format, tools)
             if problem is not None:
                 non_ctx_failure = True
                 self.metrics.record_failure(target.name, problem)
