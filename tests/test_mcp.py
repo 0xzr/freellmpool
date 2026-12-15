@@ -1115,3 +1115,27 @@ def test_tools_call_ask_resolves_a_provider_only_alias(providers, env, quota, mo
     assert resp["result"]["isError"] is False
     assert captured["providers"] == ["beta"]
     assert captured["model"] is None
+
+
+def test_tools_call_recipe_missing_variable_fails_before_any_provider_call(
+    providers, env, quota
+):
+    post = make_post({})
+    pool = _pool(providers, env, quota, post=post)
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 136,
+            "method": "tools/call",
+            "params": {
+                "name": "free_llm_recipe",
+                "arguments": {"name": "metaswarm-worker-review", "prompt": "worker summary"},
+            },
+        },
+    )
+    assert resp["result"]["isError"] is True
+    text = resp["result"]["content"][0]["text"]
+    assert text.startswith("MissingRecipeVariableError: ")
+    assert "validation_output" in text
+    assert post.calls == []

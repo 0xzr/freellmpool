@@ -49,9 +49,7 @@ from .panel import (
     run_panel,
 )
 from .recipes import (
-    MissingRecipeVariableError,
     RecipeError,
-    UnknownRecipeError,
     collect_recipe_input,
     get_recipe,
     project_root,
@@ -585,9 +583,7 @@ def _tool_recipe(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
         return _text("'name' is required", is_error=True)
     try:
         recipe = get_recipe(name.strip())
-    except UnknownRecipeError as exc:
-        return _text(f"{type(exc).__name__}: {exc}", is_error=True)
-    except RecipeError as exc:  # unknown schema / malformed JSON
+    except RecipeError as exc:  # unknown recipe / unknown schema / malformed JSON
         return _text(f"{type(exc).__name__}: {exc}", is_error=True)
 
     # Inline prompt (or `input`) is the recipe's `input` template variable.
@@ -618,22 +614,7 @@ def _tool_recipe(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
     except RecipeError as exc:
         return _text(f"{type(exc).__name__}: {exc}", is_error=True)
 
-    variables = {
-        "input": input_text,
-        "path": path_used or "",
-        "validation_output": validation_output,
-    }
-
-    # Fail-fast: surface missing-variable errors before any fan-out work.
-    # run_recipe would raise the same MissingRecipeVariableError itself, but
-    # doing the render_prompt check here keeps that contract explicit at the
-    # MCP boundary and returns a clean tool error in the same code path.
-    from .recipes import render_prompt, run_recipe
-
-    try:
-        render_prompt(recipe, variables)
-    except MissingRecipeVariableError as exc:
-        return _text(f"{type(exc).__name__}: {exc}", is_error=True)
+    from .recipes import run_recipe
 
     opinions = clamp_panel_count(args.get("opinions")) if args.get("opinions") is not None else 3
     max_tokens_arg = args.get("max_tokens")
@@ -642,6 +623,8 @@ def _tool_recipe(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
     else:
         max_tokens = 1024
 
+    # run_recipe renders the prompt first, so a missing variable is reported here
+    # before any provider is asked.
     try:
         run = run_recipe(
             pool,
@@ -653,8 +636,6 @@ def _tool_recipe(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
             synthesize=bool(args.get("synthesize")),
             max_tokens=max_tokens,
         )
-    except MissingRecipeVariableError as exc:
-        return _text(f"{type(exc).__name__}: {exc}", is_error=True)
     except Exception as exc:  # noqa: BLE001 - surface as a tool error, not a traceback
         return _text(f"{type(exc).__name__}: {exc}", is_error=True)
 
