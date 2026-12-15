@@ -644,17 +644,20 @@ class Pool:
         inputs = [texts] if isinstance(texts, str) else list(texts)
         if not self.embedders:
             raise NoProvidersConfigured(
-                "no embedder configured; set a key for one of: cohere, github, "
-                "cloudflare, mistral, nvidia (see docs/ACCOUNTS.md)"
+                "no embedder configured; set a key for one of: cohere, "
+                "cloudflare, nvidia (see docs/ACCOUNTS.md)"
             )
         include = {p.strip() for p in providers} if providers else None
+        # Like chat, an exact provider+model pin may use a row that is disabled
+        # for automatic selection (e.g. a paid-plan route).
+        exact_pin = model is not None and include is not None and len(include) == 1
         attempts: list[tuple[str, str]] = []
         client_error: ProviderHTTPError | None = None
         for emb in self.embedders:
             if include is not None and emb.id not in include:
                 continue
             for m in emb.models:
-                if not m.enabled:
+                if not m.enabled and not exact_pin:
                     continue
                 if model is not None and m.name != model:
                     continue
@@ -722,13 +725,14 @@ class Pool:
                 "no transcriber configured; set a key for one of: groq (see docs/ACCOUNTS.md)"
             )
         include = {p.strip() for p in providers} if providers else None
+        exact_pin = model is not None and include is not None and len(include) == 1
         attempts: list[tuple[str, str]] = []
         client_error: ProviderHTTPError | None = None
         for tr in self.transcribers:
             if include is not None and tr.id not in include:
                 continue
             for m in tr.models:
-                if not m.enabled:
+                if not m.enabled and not exact_pin:
                     continue
                 if model is not None and m.name != model:
                     continue

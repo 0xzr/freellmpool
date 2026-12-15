@@ -223,3 +223,17 @@ def test_pool_transcribe_classifies_nonretryable_error(
     assert exc_info.value.client_status == expected_client_status
     if expected_client_status is not None:
         assert message in (exc_info.value.client_message or "")
+
+
+def test_pool_transcribe_exact_pin_may_use_a_disabled_row():
+    tr = _transcriber("alpha", "A_KEY")
+    tr = Provider(**{**tr.__dict__, "models": (Model("paid-only", enabled=False),)})
+
+    def post(url, headers, files, data, timeout):
+        return C.HTTPResult(200, {"text": "ok"}, "")
+
+    pool = Pool([], env={"A_KEY": "a"}, transcribers=[tr], transcribe_post=post)
+    reply = pool.transcribe(b"AUDIO", "a.wav", model="paid-only", providers=["alpha"])
+    assert reply.model == "paid-only"
+    with pytest.raises(NoProvidersConfigured):
+        pool.transcribe(b"AUDIO", "a.wav", model="paid-only")

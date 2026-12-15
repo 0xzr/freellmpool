@@ -158,3 +158,16 @@ def test_client_embed_reorders_rows_by_index_and_checks_the_count():
     ):
         with pytest.raises(ProviderHTTPError):
             C.embed(e, "emb-1", ["a", "b"], api_key="k", env={}, post=post_with(bad))
+
+
+def test_pool_embed_exact_pin_may_use_a_disabled_row():
+    emb = _embedder("alpha", "A_KEY")
+    emb = Provider(**{**emb.__dict__, "models": (Model("paid-only", enabled=False),)})
+
+    def post(url, headers, body, timeout):
+        return C.HTTPResult(200, _embed_body(), "")
+
+    pool = Pool([], env={"A_KEY": "a"}, post=post, embedders=[emb])
+    assert pool.embed("hi", model="paid-only", providers=["alpha"]).model == "paid-only"
+    with pytest.raises(NoProvidersConfigured):
+        pool.embed("hi", model="paid-only")  # not an exact provider pin
