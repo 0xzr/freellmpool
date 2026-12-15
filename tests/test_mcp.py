@@ -475,6 +475,62 @@ def test_ask_failover_in_tool(providers, env, quota):
     assert resp["result"]["isError"] is True
 
 
+def test_ask_named_provider_keeps_model_literal(quota):
+    """An MCP provider + model pair is used literally: no prefix re-split, no alias."""
+    from freellmpool.models import Model, Provider
+
+    providers = [
+        Provider(
+            id="requesty",
+            label="Requesty",
+            adapter="openai",
+            base_url="https://requesty.test/v1",
+            auth="none",
+            models=(Model("nvidia/muse-glimmer-30b"),),
+        ),
+        Provider(
+            id="nvidia",
+            label="NVIDIA",
+            adapter="openai",
+            base_url="https://nvidia.test/v1",
+            auth="none",
+            models=(Model("muse-glimmer-30b"),),
+        ),
+        Provider(
+            id="cerebras",
+            label="Cerebras",
+            adapter="openai",
+            base_url="https://cerebras.test/v1",
+            auth="none",
+            models=(Model("llama3.1-8b"), Model("gpt-oss-120b", auto=False)),
+        ),
+    ]
+    post = make_post({})
+    pool = Pool(providers, quota=quota, env={}, post=post)
+    for provider, model in (
+        ("requesty", "nvidia/muse-glimmer-30b"),
+        ("cerebras", "gpt-oss-120b"),  # looks like an OpenAI alias; pin-only on Cerebras
+    ):
+        resp = handle_message(
+            pool,
+            {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "free_llm_ask",
+                    "arguments": {"prompt": "hi", "provider": provider, "model": model},
+                },
+            },
+        )
+        assert resp["result"]["isError"] is False, resp
+    served = [(call["url"].split("/")[2], call["body"]["model"]) for call in post.calls]
+    assert served == [
+        ("requesty.test", "nvidia/muse-glimmer-30b"),
+        ("cerebras.test", "gpt-oss-120b"),
+    ]
+
+
 def test_parse_error_returns_neg32700():
     # serve_stdio emits a JSON-RPC parse error for invalid JSON
     import io

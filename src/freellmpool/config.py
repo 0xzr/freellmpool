@@ -209,6 +209,34 @@ def split_provider_model(
     return None, requested
 
 
+def resolve_model_selection(
+    model: str | None,
+    providers: list[str] | None,
+    provider_ids: set[str] | None,
+    env: dict[str, str] | None = None,
+) -> tuple[list[str] | None, str | None]:
+    """Resolve a caller's provider and model choice to ``(providers, model)`` filters.
+
+    When the caller names providers, the model is used literally on them: no alias
+    resolution and no ``provider/`` prefix split, so a model id that contains a slash
+    (``nvidia/...`` on Requesty, Kilo's ``openrouter/free``) stays on the chosen
+    provider. Only a model given on its own may name its provider as a prefix
+    (``groq/llama-3.3-70b``) or be a well-known alias (``gpt-4o-mini``) resolved to a
+    free target. No model, or ``auto``, means any model.
+    """
+    if not model or model == "auto":
+        return providers, None
+    if providers:
+        return providers, model
+    prov, mdl = split_provider_model(model, provider_ids)
+    if prov is not None:
+        return prov, mdl
+    model = resolve_alias(model, env)
+    if model == "auto":
+        return None, None
+    return split_provider_model(model, provider_ids)
+
+
 def known_aliases(env: dict[str, str] | None = None) -> list[str]:
     """Model aliases understood by :func:`resolve_alias`.
 

@@ -39,7 +39,7 @@ import time
 from typing import Any
 
 from .battle import render_battle_markdown, run_battle
-from .config import resolve_alias, split_provider_model
+from .config import resolve_model_selection
 from .mode import current_mode, provider_headroom_rows, render_quota_wise_status
 from .panel import (
     MAX_PANEL_COUNT,
@@ -114,7 +114,7 @@ TOOLS = [
                 "system": {"type": "string", "description": "Optional system instruction."},
                 "model": {
                     "type": "string",
-                    "description": "Optional model name or provider/model (e.g. groq/llama-3.3-70b-versatile). Default: auto.",
+                    "description": "Optional model name or provider/model (e.g. groq/llama-3.3-70b-versatile). With 'provider' set, the model is used exactly as given on that provider. Default: auto.",
                 },
                 "provider": {
                     "type": "string",
@@ -469,18 +469,6 @@ def _max_tokens(value: Any, default: int) -> int:
     return _clamp_int(value, default, 1, 8192)
 
 
-def _resolve_model(model: Any, env: Any, provider_ids: Any = None) -> tuple[list[str] | None, str | None]:
-    """Resolve a model arg to (providers, model) filters, honoring aliases. Only splits a
-    ``provider/model`` prefix when it's a real provider id, so slash-bearing model names
-    (HF / OpenRouter / Kilo ids) aren't mis-split."""
-    if not (isinstance(model, str) and model):
-        return None, None
-    model = resolve_alias(model, env)
-    if model == "auto":
-        return None, None
-    return split_provider_model(model, provider_ids)
-
-
 def _call_tool(pool: Pool, params: dict[str, Any], notify: Any = None) -> dict[str, Any]:
     name = params.get("name")
     args = params.get("arguments") or {}
@@ -519,10 +507,13 @@ def _tool_ask(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(prompt, str) or not prompt.strip():
         return _text("'prompt' is required", is_error=True)
     provider = args.get("provider")
-    providers = [provider] if provider else None
-    p_filter, model = _resolve_model(args.get("model"), pool.env, {p.id for p in pool.providers})
-    if p_filter is not None:
-        providers = p_filter
+    model = args.get("model")
+    providers, model = resolve_model_selection(
+        model if isinstance(model, str) else None,
+        [provider] if provider else None,
+        {p.id for p in pool.providers},
+        pool.env,
+    )
     routing = _routing_arg(args.get("routing"))
     started = time.monotonic()
     try:

@@ -796,6 +796,42 @@ def test_cli_ask_pins_resolve_against_the_constructed_pool(quota, monkeypatch, c
     ]
 
 
+def test_cli_ask_named_provider_keeps_a_slash_model_literal(quota, monkeypatch, capsys):
+    """`--providers requesty --model nvidia/x` must not be re-split onto provider nvidia."""
+    from helpers import make_post
+
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    providers = [
+        Provider(
+            id="requesty",
+            label="Requesty",
+            adapter="openai",
+            base_url="https://requesty.test/v1",
+            auth="none",
+            models=(Model("nvidia/muse-glimmer-30b"),),
+        ),
+        Provider(
+            id="nvidia",
+            label="NVIDIA",
+            adapter="openai",
+            base_url="https://nvidia.test/v1",
+            auth="none",
+            models=(Model("muse-glimmer-30b"),),
+        ),
+    ]
+    post = make_post({})
+    pool = Pool(providers, quota=quota, env={}, post=post)
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    argv = ["ask", "hi", "--providers", "requesty", "--model", "nvidia/muse-glimmer-30b"]
+    assert main(argv) == 0, capsys.readouterr().err
+    served = [(call["url"].split("/")[2], call["body"]["model"]) for call in post.calls]
+    assert served == [("requesty.test", "nvidia/muse-glimmer-30b")]
+
+
 def test_cli_tokenmax_passes_timeout(monkeypatch):
     from freellmpool.cli import main
     from freellmpool.router import Pool

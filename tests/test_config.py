@@ -879,6 +879,37 @@ def test_split_provider_model_guards_against_slash_model_names():
     assert split_provider_model("groq/x", None) == (None, "groq/x")
 
 
+def test_resolve_model_selection_keeps_a_model_literal_on_a_named_provider():
+    from freellmpool.config import resolve_model_selection
+
+    pids = {"requesty", "nvidia", "kilo", "openrouter", "cerebras"}
+    # A named provider takes the model literally: no prefix split, no alias.
+    assert resolve_model_selection("nvidia/muse-glimmer-30b", ["requesty"], pids, {}) == (
+        ["requesty"],
+        "nvidia/muse-glimmer-30b",
+    )
+    assert resolve_model_selection("openrouter/free", ["kilo"], pids, {}) == (
+        ["kilo"],
+        "openrouter/free",
+    )
+    assert resolve_model_selection("gpt-oss-120b", ["cerebras"], pids, {}) == (
+        ["cerebras"],
+        "gpt-oss-120b",
+    )
+    assert resolve_model_selection("auto", ["cerebras"], pids, {}) == (["cerebras"], None)
+    # A model on its own may carry a provider prefix or be an alias.
+    assert resolve_model_selection("nvidia/muse-glimmer-30b", None, pids, {}) == (
+        ["nvidia"],
+        "muse-glimmer-30b",
+    )
+    assert resolve_model_selection("gpt-4o-mini", None, pids, {}) == (None, None)
+    assert resolve_model_selection(
+        "big", None, pids, {"FREELLMPOOL_ALIAS_BIG": "cerebras/gpt-oss-120b"}
+    ) == (["cerebras"], "gpt-oss-120b")
+    assert resolve_model_selection("Qwen/Qwen3-Coder", None, pids, {}) == (None, "Qwen/Qwen3-Coder")
+    assert resolve_model_selection(None, None, pids, {}) == (None, None)
+
+
 def test_custom_provider_rejects_unsafe_environment_variable_names():
     from freellmpool.config import _parse_rows
 

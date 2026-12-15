@@ -21,9 +21,8 @@ from .config import (
     configured_providers,
     effective_env,
     load_catalog,
-    resolve_alias,
+    resolve_model_selection,
     settings,
-    split_provider_model,
 )
 from .conformance import (
     FEATURE_ANTHROPIC_MESSAGES,
@@ -106,25 +105,14 @@ def cmd_ask(args: argparse.Namespace) -> int:
 
     pool = Pool.from_default_config()
 
-    # Support `--model provider/model` as a shorthand for picking an exact
-    # model on an exact provider (in addition to `--providers` + bare `--model`).
-    # Only a provider id in this pool (packaged, user catalog or plugin) counts as a
-    # prefix; otherwise the full slash-containing model name is kept (e.g.
-    # huggingface/Qwen ids, openrouter :free ids). A model given on its own may be a
-    # common OpenAI/Anthropic name (gpt-4o-mini, ...) that resolves to a free target;
-    # a model pinned to a provider is used literally.
-    provider_filter = args.providers.split(",") if args.providers else None
-    model_filter = args.model or None
-    if model_filter:
-        provider_ids = {p.id for p in pool.providers}
-        if provider_filter is None and split_provider_model(model_filter, provider_ids)[0] is None:
-            model_filter = resolve_alias(model_filter)
-        if model_filter == "auto":
-            model_filter = None
-        elif "/" in model_filter:
-            prov, mdl = split_provider_model(model_filter, provider_ids)
-            if prov is not None:
-                provider_filter, model_filter = prov, mdl
+    # `--model provider/model` is shorthand for `--providers provider --model model`
+    # (any provider id in this pool counts as a prefix). With `--providers`, the model
+    # is used literally on those providers.
+    provider_filter, model_filter = resolve_model_selection(
+        args.model or None,
+        args.providers.split(",") if args.providers else None,
+        {p.id for p in pool.providers} if args.model else None,
+    )
 
     pool_env = cast("dict[str, str]", getattr(pool, "env", os.environ))
     mode_settings = settings(pool_env)
