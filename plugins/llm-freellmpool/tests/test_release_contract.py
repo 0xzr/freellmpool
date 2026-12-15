@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import tomllib
 from pathlib import Path
 
@@ -9,6 +10,19 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 PUBLISH = ROOT / ".github" / "workflows" / "publish-llm-plugin.yml"
 STABLE_TARGET = "groq/openai/gpt-oss-20b"
 DEAD_TARGET = "groq/llama-3.3-70b-versatile"
+USES = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)", re.MULTILINE)
+PINNED = re.compile(r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$")
+
+
+def assert_pinned(text: str, *actions: str) -> None:
+    """Every action is pinned to a full commit SHA; Dependabot may move the SHA."""
+    refs = USES.findall(text)
+    assert refs, "no actions found"
+    for ref in refs:
+        assert PINNED.match(ref), f"{ref} is not pinned to a full commit SHA"
+    names = {ref.split("@", maxsplit=1)[0] for ref in refs}
+    for action in actions:
+        assert action in names, f"{action} is not used"
 
 
 def test_release_metadata_is_exact() -> None:
@@ -60,7 +74,6 @@ def test_ci_builds_and_fresh_installs_the_plugin_wheel() -> None:
     job = workflow.split("\n  llm-plugin:\n", maxsplit=1)[1]
     for required in (
         "permissions:\n      contents: read",
-        "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
         'python-version: "3.12"',
         "build==1.5.0",
         "twine==7.0.0",
@@ -73,6 +86,7 @@ def test_ci_builds_and_fresh_installs_the_plugin_wheel() -> None:
         "plugins/llm-freellmpool/tests/smoke_cli.py",
     ):
         assert required in job
+    assert_pinned(job, "actions/checkout", "actions/setup-python")
 
 
 def test_publish_workflow_is_manual_protected_exact_sha_and_verified() -> None:
@@ -92,11 +106,6 @@ def test_publish_workflow_is_manual_protected_exact_sha_and_verified() -> None:
         "name: pypi",
         "contents: read",
         "id-token: write",
-        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-        "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
-        "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
-        "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
-        "pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33",
         'git merge-base --is-ancestor "$RELEASE_COMMIT" origin/main',
         "git cat-file -t",
         "Revalidate immutable root release in the protected publish job",
@@ -118,6 +127,14 @@ def test_publish_workflow_is_manual_protected_exact_sha_and_verified() -> None:
         "plugins/llm-freellmpool/tests/smoke_cli.py",
     ):
         assert required in workflow
+    assert_pinned(
+        workflow,
+        "actions/checkout",
+        "actions/setup-python",
+        "actions/upload-artifact",
+        "actions/download-artifact",
+        "pypa/gh-action-pypi-publish",
+    )
 
     build_text, remainder = workflow.split("\n  publish:\n", maxsplit=1)
     publish_text, verify_text = remainder.split("\n  verify:\n", maxsplit=1)
