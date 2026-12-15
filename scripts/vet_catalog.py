@@ -117,14 +117,17 @@ _MODEL_GONE = re.compile(
 # Wording that blames the caller's data policy, plan, account, access or a
 # request parameter, or says the outage is temporary: "No endpoints found for
 # vendor/m:free that match your data policy", "Model vendor/m:free is not
-# available on this plan", "... is temporarily unavailable", "Unsupported model
-# settings: top_p". Such a message is never retirement evidence, even when it
+# available on this plan", "... is temporarily unavailable", "... is down for
+# maintenance, retry later", "Unsupported model settings: top_p". Such a
+# message is never retirement evidence, even when it
 # names the model or also matches _MODEL_GONE.
 _NOT_RETIREMENT = re.compile(
     r"\bpolic(?:y|ies)\b|\bprivacy\b|\b(?:plan|subscription|tier)s?\b"
     r"|\baccess\b|\bpermission|\bnot (?:allowed|enabled|permitted|authori[sz]ed)\b"
     r"|\bparam|\bsettings?\b|\barguments?\b|\boptions?\b"
-    r"|\baccounts?\b|\btemporar(?:y|ily)\b"
+    # "your account" blames the caller; "all/every/any account(s)" is global.
+    r"|(?<!\ball )(?<!\bevery )(?<!\bany )\baccounts?\b"
+    r"|\btemporar(?:y|ily)\b|\bmaintenance\b|\bretry\b|\btry again\b"
 )
 
 

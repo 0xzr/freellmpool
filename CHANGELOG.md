@@ -268,7 +268,7 @@ by GPT-6.3 Astra.
   line cannot be read still gets a separator before the next record, and
   `doctor` reports a catalog it cannot even inspect. Catalog vetting no
   longer treats data-policy, plan, account, access or parameter errors, or
-  temporary outages, as retirement.
+  temporary outages (maintenance, retry later), as retirement.
 - The OpenCode plugin's tools and toast use the configured `freellmpool`
   provider's address and key (its own `Authorization` header, then its
   `apiKey`, then `FREELLMPOOL_PROXY_KEY`), so they reach the same proxy as

@@ -226,6 +226,12 @@ def test_failure_classification_ignores_policy_plan_access_and_parameter_errors(
     assert vetter._classify(404, account, model) == "other"
     paused = "HTTP 404: Model vendor/m:free is temporarily unavailable"
     assert vetter._classify(404, paused, model) == "other"
+    upkeep = "HTTP 404: Model vendor/m:free is unavailable during maintenance, please retry in 10 minutes"
+    assert vetter._classify(404, upkeep, model) == "other"
+    # Retirement that applies to every account is still retirement.
+    for scope in ("all accounts", "every account", "any account"):
+        retired = f"HTTP 410: Model vendor/m:free has been permanently retired for {scope}"
+        assert vetter._classify(410, retired, model) == "dead", scope
     # The standard OpenAI-style unknown-model answer still confirms removal.
     gone = "HTTP 404: The model `old` does not exist or you do not have access to it."
     assert vetter._classify(404, gone, "old") == "dead"
