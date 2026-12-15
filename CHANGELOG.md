@@ -118,7 +118,7 @@ Dependabot kept the workflow actions and dev tools current (#148, #154).
   replaces both files atomically at mode 0600, and never drops existing
   inventory records; provider add refuses a catalog it would make invalid.
 
-The fixes below came from four rounds of independent audit of this release
+The fixes below came from five rounds of independent audit of this release
 by GPT-6.3 Astra.
 
 - Answers cut off at the token limit or by a content filter are reported as
@@ -241,6 +241,22 @@ by GPT-6.3 Astra.
   `encoding_format: base64` is supported, and `dimensions` gets a 400. A
   truncated-JSON or HTML "success" from a transcription provider fails over
   instead of becoming the transcript.
+- A model name that is in the catalog (`gpt-oss-120b`) is kept instead of
+  being rerouted to `auto` like other `gpt-` names, in the CLI, MCP and every
+  proxy protocol.
+- The Responses bridge returns a 400 for a `conversation` reference, a
+  function call or output without its `call_id`, and hosted-tool items,
+  instead of answering without them; `developer` messages become system
+  messages. Live Responses streams report `parallel_tool_calls` as sent.
+- Anthropic server tools (`web_search_20250305` and similar) are no longer
+  offered to pooled models as empty functions; a request with only server
+  tools gets a 400. A `tool_choice` that no offered tool can meet is a 400 on
+  every protocol, streamed or not.
+- Reasoning models get the same token headroom whether a request is
+  buffered, streamed or async, and the context-window check counts it.
+- Transcription reads the response media type properly (no error objects
+  or binary bodies as transcripts), and `verbose_json` keeps language,
+  duration, segments and words.
 
 ## [0.13.0] — 2026-08-29
 
