@@ -397,6 +397,26 @@ def test_path_payload_never_reads_freellmpool_config_dir(tmp_path, monkeypatch):
         raise AssertionError("freellmpool's own config must never be read into a prompt")
 
 
+def test_project_local_config_override_hides_only_that_file(tmp_path, monkeypatch):
+    from freellmpool.recipes import collect_recipe_input
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "README.md").write_text("README_MARKER\n")
+    (project / "config.toml").write_text('[keys]\nGROQ_API_KEY = "CONFIG_MARKER"\n')
+    (project / "keys.toml").write_text('KEYS_MARKER = "x"\n')
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(project / "config.toml"))
+    monkeypatch.setenv("FREELLMPOOL_KEYS_PATH", str(project / "keys.toml"))
+    recipe = get_recipe("repo-summary")
+
+    payload, _ = collect_recipe_input(recipe, path=str(project / "*"))
+
+    assert "README_MARKER" in payload
+    assert "CONFIG_MARKER" not in payload
+    assert "KEYS_MARKER" not in payload
+
+
 def test_path_payload_caps_file_size_and_count(tmp_path, monkeypatch):
     import freellmpool.recipes as recipes_module
     from freellmpool.recipes import collect_recipe_input

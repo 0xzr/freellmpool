@@ -303,17 +303,21 @@ def project_root(env: dict[str, str] | None = None) -> Path:
     return Path(configured).expanduser().resolve() if configured else Path.cwd().resolve()
 
 
-def _config_dirs() -> tuple[Path, ...]:
-    """freellmpool's own config locations, which hold provider keys."""
-    dirs = {Path.home() / ".config" / "freellmpool"}
-    for name in ("FREELLMPOOL_CONFIG_FILE", "FREELLMPOOL_CONFIG"):
+def _config_locations() -> tuple[Path, ...]:
+    """freellmpool's config directory plus any override files: they hold keys.
+
+    Override files are listed individually, so pointing one at a file inside a
+    project does not hide the rest of that project from recipes.
+    """
+    locations = [Path.home() / ".config" / "freellmpool"]
+    for name in ("FREELLMPOOL_CONFIG_FILE", "FREELLMPOOL_CONFIG", "FREELLMPOOL_KEYS_PATH"):
         value = os.environ.get(name, "").strip()
         if value:
-            dirs.add(Path(value).expanduser().parent)
+            locations.append(Path(value).expanduser())
     resolved = []
-    for directory in dirs:
+    for location in locations:
         try:
-            resolved.append(directory.resolve())
+            resolved.append(location.resolve())
         except OSError:
             continue
     return tuple(resolved)
@@ -354,7 +358,7 @@ def _path_payload(pattern: str, *, root: Path | None = None) -> str:
     )
     if not matches:
         raise MissingRecipeInputError(f"--path matched no files: {pattern}")
-    config_dirs = _config_dirs()
+    config_dirs = _config_locations()
     parts: list[str] = []
     total = 0
     outside = secret = 0
