@@ -45,44 +45,20 @@ function authHeaders() {
   return PROXY_KEY ? { Authorization: `Bearer ${PROXY_KEY}` } : {};
 }
 
-// GET <path> as JSON. Never throws — returns {ok, data?, error?} so a down proxy
-// surfaces as a friendly message instead of crashing the tool/hook.
-async function getJSON(path) {
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), TIMEOUT_MS);
-  try {
-    const res = await fetch(`${BASE_URL}${path}`, {
-      headers: { Accept: "application/json", ...authHeaders() },
-      signal: ac.signal,
-    });
-    const text = await res.text();
-    let data;
-    try { data = text ? JSON.parse(text) : {}; }
-    catch { return { ok: false, error: `non-JSON response (HTTP ${res.status})` }; }
-    if (!res.ok) {
-      const msg = data?.error?.message || data?.error || `HTTP ${res.status}`;
-      return { ok: false, error: String(msg) };
-    }
-    return { ok: true, data };
-  } catch (err) {
-    const why = err?.name === "AbortError"
-      ? `timed out after ${TIMEOUT_MS}ms`
-      : err?.message || String(err);
-    return { ok: false, error: `cannot reach freellmpool proxy at ${BASE_URL} (${why})` };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-// POST <path> with a JSON body. Like getJSON, never throws.
-async function postJSON(path, body, timeoutMs = TIMEOUT_MS) {
+// GET or POST <path> as JSON. Never throws — returns {ok, data?, error?} so a down
+// proxy surfaces as a friendly message instead of crashing the tool/hook.
+async function requestJSON(path, { body, timeoutMs = TIMEOUT_MS } = {}) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
     const res = await fetch(`${BASE_URL}${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json", ...authHeaders() },
-      body: JSON.stringify(body),
+      method: body === undefined ? "GET" : "POST",
+      headers: {
+        Accept: "application/json",
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        ...authHeaders(),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
       signal: ac.signal,
     });
     const text = await res.text();
@@ -270,7 +246,7 @@ export default Plugin.define({
           additionalProperties: false,
         },
         execute: async (input) => {
-          const { ok, data, error } = await getJSON("/status");
+          const { ok, data, error } = await requestJSON("/status");
           if (!ok) return { content: `freellmpool status unavailable: ${error}` };
           return { content: renderStatus(data, { verbose: !!input.verbose }) };
         },
@@ -287,7 +263,7 @@ export default Plugin.define({
           additionalProperties: false,
         },
         execute: async () => {
-          const { ok, data, error } = await getJSON("/v1/models");
+          const { ok, data, error } = await requestJSON("/v1/models");
           if (!ok) return { content: `freellmpool models unavailable: ${error}` };
           const ids = (data?.data || []).map((m) => m.id).filter(Boolean);
           if (!ids.length) return { content: "freellmpool: no models reported." };
@@ -327,7 +303,7 @@ export default Plugin.define({
             return { content: "freellmpool_tokenmax: 'prompt' is required" };
           const body = { prompt: String(input.prompt) };
           if (typeof input.max_models === "number") body.max_models = input.max_models;
-          const { ok, data, error } = await postJSON("/tokenmax", body, 180000);
+          const { ok, data, error } = await requestJSON("/tokenmax", { body, timeoutMs: 180000 });
           if (!ok) return { content: `freellmpool tokenmax unavailable: ${error}` };
           const answers = Array.isArray(data.answers) ? data.answers : [];
           const lines = [
@@ -368,7 +344,7 @@ export default Plugin.define({
     async function servedFor(info) {
       const created = toMs(info.time?.created);
       for (let attempt = 0; attempt < 4 && !abort.signal.aborted; attempt++) {
-        const { ok, data } = await getJSON("/status");
+        const { ok, data } = await requestJSON("/status");
         if (ok) {
           const recent = Array.isArray(data.recent) ? data.recent : [];
           if (recent.some((r) => typeof r?.ts === "number") && Number.isFinite(created)) {

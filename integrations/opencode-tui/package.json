@@ -1,6 +1,6 @@
 {
   "name": "opencode-freellmpool-tui",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Embedded freellmpool quota, routing, latency, and savings dashboard for the OpenCode TUI.",
   "private": false,
   "type": "module",

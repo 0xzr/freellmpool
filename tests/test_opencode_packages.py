@@ -30,7 +30,7 @@ def test_opencode_package_manifests_are_publishable_and_explicit() -> None:
         manifest = _manifest(directory)
         names.add(str(manifest["name"]))
         assert manifest["name"] == expected["name"]
-        assert manifest["version"] == "0.1.0"
+        assert manifest["version"] == "0.2.0"
         assert manifest["private"] is False
         assert manifest["type"] == "module"
         assert manifest["license"] == "MIT"

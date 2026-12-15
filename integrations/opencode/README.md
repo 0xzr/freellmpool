@@ -6,7 +6,8 @@ and control routing quality — all from inside [OpenCode](https://opencode.ai).
 It talks to a running [freellmpool](https://github.com/0xzr/freellmpool) proxy
 (`freellmpool proxy`, default `http://localhost:8080`).
 
-> **Requires OpenCode v2.** For OpenCode v1 use freellmpool ≤ 0.12.x.
+> **Requires OpenCode v2** (`@opencode/cli`). For OpenCode v1 (`opencode-ai`), use the plugin from
+> [freellmpool v0.13.0](https://github.com/0xzr/freellmpool/tree/v0.13.0/integrations/opencode).
 
 ## What it adds
 
@@ -60,7 +61,7 @@ aggregate quota matters more than keeping every turn in the strongest tier.
 ```sh
 cd /absolute/path/to/integrations/opencode
 npm pack
-npm install --prefix ~/.config/opencode ./opencode-freellmpool-0.1.0.tgz
+npm install --prefix ~/.config/opencode ./opencode-freellmpool-0.2.0.tgz
 ```
 
 Then reference the plugin in your `opencode.json` (v2 syntax):
