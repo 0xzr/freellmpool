@@ -77,3 +77,44 @@ def test_openrouter_daily_allowance_is_account_wide():
         retryable=True,
     )
     assert _is_account_quota_exhaustion(exc, "openrouter")
+
+
+def test_provider_usage_counts_unmetered_models(quota):
+    """Calls to a model without an rpd hint still count toward the provider total."""
+    assert provider_headroom_rows([OTHER], {"other::o1": 12})[0].used == 12
+    pool = Pool([OTHER], quota=quota, env=ENV)
+    quota.record("other", "o1", 12)
+    entry = _status_payload(pool, [])["providers"][0]
+    assert (entry["used_today"], entry["daily_limit"]) == (12, None)
+
+
+INDEPENDENT = Provider(
+    id="indep",
+    label="Independent",
+    adapter="openai",
+    base_url="https://indep.test/v1",
+    key_env="INDEP_KEY",
+    models=(Model("a", rpd=60), Model("b", rpd=60), Model("free", rpd=0)),
+)
+
+
+def test_independent_caps_keep_their_own_remaining():
+    """Spending one model's own cap (or unmetered calls) leaves the other model's allowance."""
+    row = provider_headroom_rows([INDEPENDENT], {"indep::a": 60, "indep::free": 5})[0]
+    assert (row.used, row.limit, row.remaining, row.status) == (65, 120, 60, "available")
+
+
+def test_mcp_quota_reports_outstanding_allowance(quota):
+    from freellmpool.mcp_server import handle_message
+
+    pool = Pool([INDEPENDENT, SHARED], quota=quota, env={**ENV, "INDEP_KEY": "i"})
+    quota.record("indep", "a", 60)
+    quota.record("shared", "m1", 30)
+    quota.record("shared", "m2", 15)
+    resp = handle_message(
+        pool,
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "free_llm_quota"}},
+    )
+    lines = resp["result"]["content"][0]["text"].splitlines()
+    assert next(line for line in lines if line.startswith("indep")).split() == ["indep", "60", "~120", "60"]
+    assert next(line for line in lines if line.startswith("shared")).split() == ["shared", "45", "~50", "5"]

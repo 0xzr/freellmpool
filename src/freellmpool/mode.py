@@ -135,8 +135,8 @@ def provider_ids_with_declared_headroom(
 def provider_headroom_rows(providers: Sequence[Any], snapshot: Mapping[str, int]) -> list[ProviderHeadroom]:
     rows: list[ProviderHeadroom] = []
     for provider in providers:
-        used = 0
         limit = 0
+        outstanding = 0  # what each capped model still has left, summed
         declared_models = 0
         for model in provider.models:
             if not getattr(model, "enabled", True):
@@ -146,16 +146,20 @@ def provider_headroom_rows(providers: Sequence[Any], snapshot: Mapping[str, int]
                 continue
             declared_models += 1
             limit += rpd
-            used += int(snapshot.get(f"{provider.id}::{model.name}", 0))
+            outstanding += max(0, rpd - int(snapshot.get(f"{provider.id}::{model.name}", 0)))
+        # Usage counts every model, capped or not; only the remaining allowance
+        # depends on the caps.
+        used = provider_used(snapshot, provider.id)
         shared = _shared_rpd(provider)
         if shared > 0:  # one account-wide allowance, not one per model
+            shared_left = max(0, shared - used)
+            outstanding = min(outstanding, shared_left) if declared_models else shared_left
             limit = shared
-            used = provider_used(snapshot, provider.id)
         if limit <= 0:
             remaining = None
             status = "unknown"
         else:
-            remaining = max(0, limit - used)
+            remaining = outstanding
             if remaining == 0:
                 status = "exhausted"
             elif remaining <= max(1, int(limit * 0.2)):

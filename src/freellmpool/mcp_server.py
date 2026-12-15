@@ -40,7 +40,7 @@ from typing import Any
 
 from .battle import render_battle_markdown, run_battle
 from .config import resolve_alias, split_provider_model
-from .mode import current_mode, render_quota_wise_status
+from .mode import current_mode, provider_headroom_rows, render_quota_wise_status
 from .panel import (
     MAX_PANEL_COUNT,
     clamp_max_tokens,
@@ -855,26 +855,20 @@ def _tool_route(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
 def _quota_summary(pool: Pool) -> str:
     from .savings import usd_saved
 
-    snap = pool.quota.snapshot()  # {provider::model: count} for today (UTC)
-    used: dict[str, int] = {}
-    for key, count in snap.items():
-        pid = key.split("::", 1)[0]
-        used[pid] = used.get(pid, 0) + count
-    # per-provider daily-limit hint = max rpd across its models (0 = unmetered)
-    limit: dict[str, int] = {}
-    for p in pool.providers:
-        rpds = [m.rpd for m in p.models if m.rpd > 0]
-        limit[p.id] = max(rpds) if rpds else 0
-
+    # Provider totals for today (UTC): a shared account cap counts once, and
+    # independently capped models each keep their own outstanding allowance.
+    rows = {
+        row.provider_id: row
+        for row in provider_headroom_rows(pool.providers, pool.quota.snapshot())
+    }
     lines = ["Today's free-tier usage (UTC):", ""]
-    lines.append(f"{'provider':<13}{'used':>6}  {'daily limit/model':<18}remaining")
+    lines.append(f"{'provider':<13}{'used':>6}  {'daily limit':<18}remaining")
     for p in pool.providers:
-        u = used.get(p.id, 0)
-        lim = limit[p.id]
-        if lim:
-            lines.append(f"{p.id:<13}{u:>6}  ~{lim:<17}{max(0, lim - u)}")
+        row = rows[p.id]
+        if row.remaining is None:
+            lines.append(f"{p.id:<13}{row.used:>6}  {'unmetered':<18}-")
         else:
-            lines.append(f"{p.id:<13}{u:>6}  {'unmetered':<18}-")
+            lines.append(f"{p.id:<13}{row.used:>6}  ~{row.limit:<17}{row.remaining}")
 
     s = pool.stats_snapshot()
     lines += [
