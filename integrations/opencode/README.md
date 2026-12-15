@@ -125,7 +125,9 @@ below into its configuration. The plugin never rewrites that file.
 If a `freellmpool` provider is already configured, the plugin only fills in what is missing
 (package, `baseURL`, `apiKey`, integration) and never overwrites your values. The tools and the
 toast then use that provider's `baseURL` (minus `/v1`) and key, so they reach the same proxy as
-your chats; the variables above apply only where the provider does not set them. The served-model
+your chats; the variables above apply only where the provider does not set them. An
+`Authorization` entry in the provider's `headers` (any case) wins over its `apiKey`, for chats
+and tools alike. The served-model
 toast matches the proxy's `recent[].ts` timestamps against the message's creation and
 completion times, so it needs the proxy and OpenCode clocks to be roughly in sync. It only
 appears for messages OpenCode attributes to the `freellmpool` provider, and stays quiet when

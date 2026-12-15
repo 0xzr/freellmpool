@@ -30,6 +30,7 @@ const TOAST = !/^(0|false|off|no)$/i.test(process.env.FREELLMPOOL_TOAST || "");
 const MODELS_DISCOVERY = /^(1|true|on|yes)$/i.test(process.env.FREELLMPOOL_MODELS_DISCOVERY || "");
 const TIMEOUT_MS = 5000;
 const PROVIDER_PACKAGE = "@opencode/ai/providers/openai-compatible";
+const DUMMY_KEY = "dummy-key"; // the SDK wants some apiKey; a keyless proxy ignores it
 
 // Routing aliases exposed in the OpenCode model picker.
 // models is a plain object keyed by model id (mirrors opencode.json provider format).
@@ -47,6 +48,14 @@ const ENV_PROXY = { url: BASE_URL, authorization: PROXY_KEY ? `Bearer ${PROXY_KE
 
 function authHeaders(proxy) {
   return proxy.authorization ? { Authorization: proxy.authorization } : {};
+}
+
+// A configured provider's own Authorization header, whatever its case, or "".
+function explicitAuthorization(headers) {
+  for (const [name, value] of Object.entries(headers || {})) {
+    if (name.toLowerCase() === "authorization" && value) return String(value);
+  }
+  return "";
 }
 
 // GET or POST <path> on `proxy` as JSON. Never throws — returns {ok, data?, error?} so a
@@ -188,7 +197,7 @@ export default Plugin.define({
       const headers = PROXY_KEY ? { authorization: `Bearer ${PROXY_KEY}` } : undefined;
       const current = editor.get(PROVIDER_ID);
       // Defaults the proxy needs; anything the user configured always wins.
-      const defaults = { baseURL: `${BASE_URL}/v1`, apiKey: PROXY_KEY || "dummy-key" };
+      const defaults = { baseURL: `${BASE_URL}/v1`, apiKey: PROXY_KEY || DUMMY_KEY };
 
       if (!current) {
         editor.add({
@@ -218,13 +227,14 @@ export default Plugin.define({
             settings.modelsDiscovery = { enabled: true, ...(user.modelsDiscovery ?? {}) };
           }
           draft.settings = settings;
-          if (headers && !draft.headers?.authorization) {
-            draft.headers = { ...draft.headers, ...headers };
-          }
+          // One key for chats and tools: an explicit Authorization header (any case), then
+          // the provider's apiKey, then FREELLMPOOL_PROXY_KEY (already the apiKey default),
+          // so no header is added here that could override a configured key.
           proxy = {
             url: String(settings.baseURL || BASE_URL).replace(/\/+$/, "").replace(/\/v1$/, ""),
             authorization:
-              draft.headers?.authorization || (user.apiKey ? `Bearer ${user.apiKey}` : ""),
+              explicitAuthorization(draft.headers) ||
+              (settings.apiKey && settings.apiKey !== DUMMY_KEY ? `Bearer ${settings.apiKey}` : ""),
           };
           if (integrationOk && !draft.integrationID) draft.integrationID = INTEGRATION_ID;
         });

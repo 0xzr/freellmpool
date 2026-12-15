@@ -105,7 +105,7 @@ const ALIASES = ["agent", "spread", "auto", "fast", "quality", "fair"]
 const fail = (message) => { throw new Error(message) }
 
 // Fake host: a provider registry whose editor.update really mutates the stored provider.
-async function setup({ seed, integrationFails = false }) {
+async function setup({ seed, integrationFails = false, plugin = mod.default }) {
   const providers = new Map()
   const modelLists = new Map()
   if (seed) {
@@ -134,7 +134,7 @@ async function setup({ seed, integrationFails = false }) {
     tool: { transform: async (fn) => fn({ add: (tool) => tools.set(tool.name, tool) }) },
     event: { subscribe: () => (async function* () {})() },
   }
-  const cleanup = await mod.default.setup(ctx)
+  const cleanup = await plugin.setup(ctx)
   if (typeof cleanup !== "function") fail("server plugin setup did not return a cleanup function")
   cleanup()
   const entry = providers.get("freellmpool")
@@ -195,9 +195,9 @@ globalThis.fetch = async (url, init) => {
   requests.push(String(url) + " " + (init?.headers?.Authorization ?? "no-auth"))
   return { ok: true, status: 200, text: async () => "{}" }
 }
-async function toolRequests(seed) {
+async function toolRequests(seed, plugin = mod.default) {
   requests.length = 0
-  const { tools } = await setup({ seed })
+  const { tools } = await setup({ seed, plugin })
   await tools.get("freellmpool_status").execute({})
   await tools.get("freellmpool_models").execute({})
   await tools.get("freellmpool_tokenmax").execute({ prompt: "hi" })
@@ -213,6 +213,33 @@ if (remote !== expected("http://100.64.0.42:9090", "Bearer remote-key")) {
 }
 const local = await toolRequests(undefined)
 if (local !== expected("http://127.0.0.1:7777", "no-auth")) fail("tools ignored FREELLMPOOL_PROXY_URL: " + local)
+
+// 5. with FREELLMPOOL_PROXY_KEY set (a fresh module instance reads it), chats and tools use one
+//    key: an explicit Authorization header in any case, then the provider's apiKey, then the env
+process.env.FREELLMPOOL_PROXY_KEY = "env-key"
+const keyed = (await import(import.meta.resolve("opencode-freellmpool") + "?env-key")).default
+const keyedRemote = { id: "freellmpool", settings: { baseURL: "http://100.64.0.42:9090/v1", apiKey: "remote-key" } }
+const remoteWithEnv = await toolRequests({ provider: structuredClone(keyedRemote) }, keyed)
+if (remoteWithEnv !== expected("http://100.64.0.42:9090", "Bearer remote-key")) {
+  fail("tools sent the environment key to the configured provider proxy: " + remoteWithEnv)
+}
+const keyedProvider = (await setup({ seed: { provider: structuredClone(keyedRemote) }, plugin: keyed })).provider
+if (keyedProvider.settings.apiKey !== "remote-key" || Object.keys(keyedProvider.headers ?? {}).length) {
+  fail("the environment key overrode the provider's apiKey: " + JSON.stringify(keyedProvider))
+}
+const headerSeed = { ...structuredClone(keyedRemote), headers: { Authorization: "Bearer header-key" } }
+const withHeader = await toolRequests({ provider: headerSeed }, keyed)
+if (withHeader !== expected("http://100.64.0.42:9090", "Bearer header-key")) {
+  fail("tools ignored the provider's Authorization header: " + withHeader)
+}
+const keyless = await toolRequests({ provider: { id: "freellmpool", settings: { baseURL: "http://100.64.0.42:9090/v1" } } }, keyed)
+if (keyless !== expected("http://100.64.0.42:9090", "Bearer env-key")) {
+  fail("tools did not fall back to FREELLMPOOL_PROXY_KEY: " + keyless)
+}
+const localWithEnv = await toolRequests(undefined, keyed)
+if (localWithEnv !== expected("http://127.0.0.1:7777", "Bearer env-key")) {
+  fail("tools did not send FREELLMPOOL_PROXY_KEY to the env proxy: " + localWithEnv)
+}
 `
   run(process.execPath, ["--input-type=module", "-e", script], { cwd: installDir })
 }
