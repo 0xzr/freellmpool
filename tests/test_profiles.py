@@ -437,3 +437,51 @@ def test_shell_snippets_use_the_proxy_key_variable_instead_of_a_dummy_key():
     for name, label in (("opencode", "env exports"), ("codex", "shell"), ("aider", "shell")):
         snippet = PROFILES[name].config_snippets[label]
         assert 'export OPENAI_API_KEY="${FREELLMPOOL_PROXY_KEY:-anything}"' in snippet
+
+
+@pytest.mark.parametrize(
+    ("configured_key", "expected_code"),
+    [("codex-doctor-proxy-secret", 0), ("wrong-codex-doctor-key", 3), (None, 1)],
+)
+def test_profile_doctor_codex_against_the_real_proxy(
+    configured_key, expected_code, providers, env, quota, tmp_path, monkeypatch, capsys
+):
+    """The minimal Responses probe draws the proxy's expected 400 once it passes
+    authentication; that counts as reachable with or without a configured key, while
+    a rejected key still fails."""
+    from helpers import make_post
+
+    from freellmpool.proxy import serve
+    from freellmpool.router import Pool
+
+    monkeypatch.setattr("freellmpool.profiles.shutil.which", lambda name: f"/fake/{name}")
+    monkeypatch.delenv("FREELLMPOOL_PROXY_KEY", raising=False)
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f'[settings]\nproxy_key = "{configured_key}"\n' if configured_key else "",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(config))
+    post = make_post({})
+    pool = Pool(providers, quota=quota, env=env, post=post)
+    httpd = serve(pool, host="127.0.0.1", port=0, api_key="codex-doctor-proxy-secret")
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        code = main(["profile", "doctor", "codex", "--base-url", base_url])
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    out = capsys.readouterr().out
+    assert code == expected_code
+    assert post.calls == []
+    responses_line = next(line for line in out.splitlines() if "proxy /v1/responses" in line)
+    if configured_key == "codex-doctor-proxy-secret":
+        assert responses_line.startswith("  [ok]")
+        assert "All required checks passed" in out
+    elif configured_key:
+        assert "configured authentication rejected (HTTP 401)" in responses_line
+    else:
+        assert "authentication unverified (HTTP 401)" in responses_line
+    assert "codex-doctor-proxy-secret" not in out

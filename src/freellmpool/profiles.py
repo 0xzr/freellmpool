@@ -673,14 +673,13 @@ def run_doctor_check(
                 return "ok", f"reachable ({status}{suffix})"
             return "fail", f"unexpected HTTP {status}"
         except urllib.error.HTTPError as exc:
-            if proxy_key:
-                if exc.code in {401, 403}:
-                    return "fail", f"configured authentication rejected (HTTP {exc.code})"
-                return "fail", f"responded HTTP {exc.code}"
             if exc.code in {401, 403}:
+                if proxy_key:
+                    return "fail", f"configured authentication rejected (HTTP {exc.code})"
                 return "warn", f"reachable; authentication unverified (HTTP {exc.code})"
             # A minimal POST may be rejected before a provider call while still
-            # proving that the expected proxy route is present.
+            # proving that the expected proxy route is present. The proxy checks
+            # its key first, so with a configured key this 400 also means accepted.
             if check.method == "POST" and exc.code == 400:
                 return "ok", "reachable (HTTP 400 rejected minimal probe)"
             return "fail", f"responded HTTP {exc.code}"
