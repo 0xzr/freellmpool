@@ -1973,3 +1973,54 @@ def test_cli_conformance_implicit_run_skips_pin_only_models(monkeypatch, capsys,
     assert probed == ["free", "free"]
     assert main(["conformance", "run", "--features", "chat", "--model", "credits"]) == 0
     assert probed[-1] == "credits"
+
+
+def test_cli_conformance_records_quota_and_skips_exhausted_targets(
+    monkeypatch, capsys, tmp_path
+):
+    """A default run skips a target whose declared daily allowance is used up and
+    hands the quota store to the canaries; a named --model is still probed."""
+    from freellmpool.cli import main
+    from freellmpool.conformance import ConformanceStore
+    from freellmpool.quota import QuotaStore
+
+    spent = Provider(
+        id="spent",
+        label="Spent",
+        adapter="openai",
+        base_url="https://spent.test/v1",
+        auth="none",
+        models=(Model("a"), Model("b")),
+        rpd=2,
+    )
+    fresh = Provider(
+        id="fresh",
+        label="Fresh",
+        adapter="openai",
+        base_url="https://fresh.test/v1",
+        auth="none",
+        models=(Model("c", rpd=5),),
+    )
+    quota_path = tmp_path / "quota.json"
+    monkeypatch.setenv("FREELLMPOOL_QUOTA_PATH", str(quota_path))
+    QuotaStore(quota_path).record("spent", "a", 2)
+    store = ConformanceStore(tmp_path / "conformance.json")
+    probed = []
+
+    def fake_run(provider, model, **kwargs):
+        probed.append((provider.id, model))
+        kwargs["quota"].record(provider.id, model)
+        return {"chat": {"status": "pass", "classification": "verified"}}
+
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [spent, fresh])
+    monkeypatch.setattr("freellmpool.cli.configured_providers", lambda catalog, env=None: catalog)
+    monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda *_a, **_k: store)
+    monkeypatch.setattr("freellmpool.cli.run_target_canaries", fake_run)
+
+    assert main(["conformance", "run", "--features", "chat", "--all-models"]) == 0
+    assert probed == [("fresh", "c")]
+    assert "skipped 2 model(s) whose declared daily quota is used up" in capsys.readouterr().err
+    assert QuotaStore(quota_path).used("fresh", "c") == 1
+
+    assert main(["conformance", "run", "--features", "chat", "--model", "b"]) == 0
+    assert probed[-1] == ("spent", "b")

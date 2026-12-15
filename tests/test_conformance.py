@@ -985,3 +985,47 @@ def test_live_protocol_stream_skips_routes_unsupported_for_that_protocol(tmp_pat
     with pytest.raises(NoProvidersConfigured):
         next(pool.stream_chat(messages, protocol=FEATURE_RESPONSES))
     assert next(pool.stream_chat(messages))["provider"] == "alpha"
+
+
+def test_canary_answers_count_against_model_and_shared_provider_quota(tmp_path):
+    """Every answered canary is recorded like a routed request, including one that
+    fails validation; a refused request spends nothing."""
+    from freellmpool.mode import target_remaining
+    from freellmpool.router import Target
+
+    provider = Provider(
+        id="shared",
+        label="shared",
+        adapter="openai",
+        base_url="https://shared.test/v1",
+        auth="none",
+        models=(Model("model-1"), Model("model-2")),
+        rpd=50,
+    )
+
+    def call_fn(provider, model, messages, **kwargs):
+        if kwargs.get("tools"):
+            raise ProviderHTTPError(400, "tools unsupported", retryable=False)
+        if kwargs.get("response_format"):
+            return Reply(text="not json", provider_id=provider.id, model=model, raw={})
+        return Reply(text="OK", provider_id=provider.id, model=model, raw={})
+
+    def stream_fn(provider, model, messages, **kwargs):
+        yield "OK"
+
+    quota = QuotaStore(tmp_path / "quota.json")
+    results = run_target_canaries(
+        provider,
+        "model-1",
+        env={},
+        features=(FEATURE_CHAT, FEATURE_STREAMING, FEATURE_TOOLS, FEATURE_JSON),
+        call_fn=call_fn,
+        stream_fn=stream_fn,
+        quota=quota,
+    )
+
+    assert results[FEATURE_JSON]["classification"] == "malformed_json"
+    assert results[FEATURE_TOOLS]["status"] == STATUS_UNSUPPORTED
+    assert quota.used("shared", "model-1") == 3
+    other = Target(provider, "model-2", 0)
+    assert target_remaining(other, QuotaStore(tmp_path / "quota.json").snapshot()) == 47

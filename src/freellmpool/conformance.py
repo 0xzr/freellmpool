@@ -24,6 +24,7 @@ from .models import Provider, Reply
 
 if TYPE_CHECKING:
     from .client import HTTPResult
+    from .quota import QuotaStore
     from .router import Target
 
 try:  # pragma: no cover - Windows fallback
@@ -520,12 +521,14 @@ def run_target_canaries(
     timeout: float = 20.0,
     call_fn: Callable[..., Reply] | None = None,
     stream_fn: Callable[..., Iterable[str]] | None = None,
+    quota: QuotaStore | None = None,
 ) -> dict[str, dict[str, str]]:
     """Run a deterministic, quota-bounded feature matrix for one exact target.
 
     Each selected feature performs at most one provider call with at most 16 output
     tokens. Inputs are module constants only. Returned rows contain no response,
-    exception, credential, prompt, repository, or user content.
+    exception, credential, prompt, repository, or user content. Each answer is
+    counted in ``quota`` as a routed request is, even one that fails validation.
     """
 
     selected = tuple(features)
@@ -547,6 +550,7 @@ def run_target_canaries(
     api_key = provider.api_key(env)
     results: dict[str, dict[str, str]] = {}
     for feature in selected:
+        answered = False
         try:
             if feature == FEATURE_STREAMING:
                 chunks = list(
@@ -561,6 +565,7 @@ def run_target_canaries(
                         timeout=bounded_timeout,
                     )
                 )
+                answered = True
                 classification = validate_canary_result(feature, chunks)
             else:
                 messages: list[dict[str, Any]]
@@ -630,6 +635,7 @@ def run_target_canaries(
                     enforce_thinking_floor=False,
                     **call_kwargs,
                 )
+                answered = True
                 if feature == FEATURE_RESPONSES:
                     framed = _to_responses_object(reply)
                     content = framed.get("output", [{}])[0].get("content", [{}])[0].get("text", "")
@@ -651,6 +657,8 @@ def run_target_canaries(
                 classification = validate_canary_result(feature, reply)
         except Exception as exc:  # noqa: BLE001 - every feature result remains advisory
             classification = classify_canary_exception(exc)
+        if answered and quota is not None:
+            quota.record(provider.id, model)
         results[feature] = {
             "status": _canary_status(classification),
             "classification": classification,

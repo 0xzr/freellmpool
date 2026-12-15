@@ -48,12 +48,13 @@ from .mode import (
     is_wise_enabled,
     render_quota_wise_status,
     shared_allowance,
+    target_remaining,
     targets_with_declared_headroom,
 )
 from .panel import render_panel_markdown, run_panel
 from .quota import QuotaStore
 from .roles import format_roles, get_role
-from .router import Pool
+from .router import Pool, Target
 from .routing_modes import PUBLIC_ROUTING_ALIASES, routing_override
 from .savings import format_saved
 from .task_quality import TASK_HINTS
@@ -1133,6 +1134,7 @@ def cmd_conformance_run(args: argparse.Namespace) -> int:
         )
         return 2
     configured = configured_providers(catalog, env)
+    quota = QuotaStore()
     targets: list[tuple[Any, str]] = []
     if args.include_disabled:
         if not args.provider or not args.model or args.providers or args.all_models:
@@ -1169,6 +1171,8 @@ def cmd_conformance_run(args: argparse.Namespace) -> int:
             )
             return 2
         only = {part.strip() for part in args.providers.split(",")} if args.providers else None
+        snapshot = quota.snapshot()
+        exhausted = 0
         for provider in configured:
             if only is not None and provider.id not in only:
                 continue
@@ -1180,10 +1184,24 @@ def cmd_conformance_run(args: argparse.Namespace) -> int:
                 if model.enabled
                 and (model.auto if args.model is None else model.name == args.model)
             ]
+            if args.model is None:
+                # Spend no probes on a target whose declared daily allowance is used up.
+                with_quota = [
+                    model
+                    for model in models
+                    if target_remaining(Target(provider, model.name, model.rpd), snapshot) != 0
+                ]
+                exhausted += len(models) - len(with_quota)
+                models = with_quota
             if not args.all_models:
                 models = models[:1]
             targets.extend((provider, model.name) for model in models)
         targets = targets[: args.max_targets]
+        if exhausted:
+            print(
+                f"freellmpool: skipped {exhausted} model(s) whose declared daily quota is used up",
+                file=sys.stderr,
+            )
     if not targets:
         print("freellmpool: no configured provider/model matched the conformance filters", file=sys.stderr)
         return 3
@@ -1197,6 +1215,7 @@ def cmd_conformance_run(args: argparse.Namespace) -> int:
             env=env,
             features=features,
             timeout=args.timeout,
+            quota=quota,
         )
         try:
             for feature, result in results.items():

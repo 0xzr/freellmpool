@@ -31,7 +31,9 @@ freellmpool conformance run \
 ```
 
 Each selected feature makes at most one request per target, requests no more
-than 16 output tokens, and clamps its timeout to 60 seconds. The prompts,
+than 16 output tokens, and clamps its timeout to 60 seconds. Every answer counts
+against the local daily quota, as a routed request does, and a run without
+`--model` skips models whose declared daily allowance is already used up. The prompts,
 tool schema, and one-pixel vision image are fixed synthetic constants. Canaries
 never send repository files, user prompts, or previous conversations.
 
