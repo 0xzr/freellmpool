@@ -77,7 +77,9 @@ be configured before dispatch.
 
 `check_release_ready.py` now bootstraps its own compatible `twine`/`pkginfo`
 environment before running `twine check`, so host packaging-tool drift does not
-block the full release smoke.
+block the full release smoke. Its wheel and PyPI smokes drop `PYTHONPATH`, run
+from a temporary directory, and fail unless `freellmpool` imports from the test
+venv, so `PYTHONPATH=src` above cannot make them test the checkout.
 
 Use the checksum-pinned GitHub CLI for all release and attestation operations.
 The distro CLI may be too old to verify immutable releases:

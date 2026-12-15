@@ -261,3 +261,33 @@ def test_proxy_stress_script_tiny_profile():
     stress_proxy = _load_script("stress_proxy")
 
     assert stress_proxy.run_stress(requests=24, concurrency=4, json_output=True) == 0
+
+
+def test_wheel_smoke_checks_the_installed_wheel_not_the_checkout(tmp_path, monkeypatch):
+    import os
+
+    release_ready = _load_script("check_release_ready")
+    root = tmp_path / "repo"
+    root.mkdir()
+    dist = tmp_path / "dist"
+    calls: list[tuple[list[str], Path, dict[str, str]]] = []
+
+    def fake_run(cmd, *, cwd, check, env=None):
+        calls.append((cmd, Path(cwd), dict(os.environ if env is None else env)))
+        if "--outdir" in cmd:
+            (dist / "freellmpool-9.9.9-py3-none-any.whl").write_bytes(b"")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setenv("PYTHONPATH", str(root / "src"))
+    monkeypatch.setattr(release_ready.subprocess, "run", fake_run)
+
+    release_ready.build_and_smoke(root, version="9.9.9", dist_dir=dist)
+
+    assert all("PYTHONPATH" not in env for _cmd, _cwd, env in calls)
+    [(check_cmd, check_cwd, _env)] = [call for call in calls if "-c" in call[0]]
+    [(_cli_cmd, cli_cwd, _env)] = [call for call in calls if call[0][-1] == "--version"]
+    venv = Path(check_cmd[0]).parent.parent
+    assert "freellmpool.__file__" in check_cmd[-1]
+    assert repr(str(venv.resolve())) in check_cmd[-1]
+    for cwd in (check_cwd, cli_cwd):
+        assert not cwd.resolve().is_relative_to(root.resolve())
