@@ -149,6 +149,38 @@ def test_recipe_run_second_opinion_uses_panel_helper(monkeypatch):
     assert "freellmpool panel" in result.output
 
 
+def test_panel_recipe_with_no_successful_answer_is_an_error(monkeypatch):
+    import pytest
+
+    import freellmpool.recipes as recipes
+    from freellmpool.recipes import RecipeError
+
+    def panel_with(*answers):
+        def fake_run_panel(pool, *, prompt, **kwargs):
+            return PanelResult(
+                prompt=prompt,
+                requested_count=2,
+                selected_count=len(answers),
+                max_tokens=512,
+                answers=answers,
+            )
+
+        return fake_run_panel
+
+    recipe = get_recipe("second-opinion")
+    monkeypatch.setattr(recipes, "run_panel", panel_with())
+    with pytest.raises(RecipeError, match="no eligible provider"):
+        run_recipe(object(), recipe, input_text="q", opinions=2)
+
+    failed = PanelAnswer(
+        provider_id="alpha", model="a", label="alpha/a", family="alpha",
+        text=None, latency_ms=1, error="HTTP 429",
+    )
+    monkeypatch.setattr(recipes, "run_panel", panel_with(failed))
+    with pytest.raises(RecipeError, match="alpha/a: HTTP 429"):
+        run_recipe(object(), recipe, input_text="q", opinions=2)
+
+
 def test_recipe_run_can_read_stdin(monkeypatch, capsys):
     from freellmpool.cli import main
     from freellmpool.router import Pool

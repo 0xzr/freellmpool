@@ -240,6 +240,16 @@ def run_recipe(
             timeout=timeout,
             synthesize=synthesize,
         )
+        if not result.successful_answers:
+            # A report headed "0 free models" is not a result; callers (MCP,
+            # CLI, jobs) turn RecipeError into a failure instead of a success.
+            reasons = "; ".join(
+                f"{answer.provider_id}/{answer.model}: {answer.error}"
+                for answer in result.answers
+                if answer.error
+            )
+            detail = reasons[:500] if reasons else "no eligible provider"
+            raise RecipeError(f"no free model answered ({detail})")
         return RecipeRun(recipe=recipe, output=render_panel_markdown(result), prompt=prompt)
 
     reply = pool.ask(
