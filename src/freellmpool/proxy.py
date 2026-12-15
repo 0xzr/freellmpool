@@ -2682,6 +2682,8 @@ def _responses_input_to_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
                         }
                     )
                 continue
+            if kind not in (None, "message"):
+                continue  # reasoning, item references, hosted-tool calls: no chat equivalent
             role = str(item.get("role", "user"))
             content = item.get("content", "")
             if isinstance(content, list):
@@ -2691,7 +2693,8 @@ def _responses_input_to_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
                         continue
                     kind = part.get("type")
                     text = part.get("text")
-                    if kind in {"input_text", "text"} and isinstance(text, str):
+                    # output_text: a client replaying our previous response's output.
+                    if kind in {"input_text", "output_text", "text"} and isinstance(text, str):
                         parts.append({"type": "text", "text": text})
                     elif kind in {"input_image", "image_url"}:
                         image_url = part.get("image_url")

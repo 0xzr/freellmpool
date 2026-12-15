@@ -2789,3 +2789,28 @@ def test_chat_sse_chunks_include_integer_created_timestamp(
     assert chunks
     assert all(isinstance(chunk["created"], int) for chunk in chunks)
     assert len({chunk["created"] for chunk in chunks}) == 1
+
+
+def test_responses_output_round_trips_into_the_next_request():
+    from freellmpool.models import Reply
+    from freellmpool.proxy import _responses_input_to_messages, _to_responses_object
+
+    previous = _to_responses_object(
+        Reply(text="The answer is 42.", provider_id="p", model="m", raw={})
+    )
+    messages = _responses_input_to_messages(
+        {
+            "input": [
+                {"role": "user", "content": "What is the answer?"},
+                *previous["output"],
+                {"type": "reasoning", "summary": [], "encrypted_content": "opaque"},
+                {"role": "user", "content": [{"type": "input_text", "text": "Why?"}]},
+            ]
+        }
+    )
+
+    assert messages == [
+        {"role": "user", "content": "What is the answer?"},
+        {"role": "assistant", "content": [{"type": "text", "text": "The answer is 42."}]},
+        {"role": "user", "content": [{"type": "text", "text": "Why?"}]},
+    ]
