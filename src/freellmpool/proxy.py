@@ -2728,22 +2728,24 @@ def _responses_input_to_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
                     and name
                     and isinstance(arguments, str)
                 ):
-                    messages.append(
-                        {
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "id": call_id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": name,
-                                        "arguments": arguments,
-                                    },
-                                }
-                            ],
-                        }
-                    )
+                    call = {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": name, "arguments": arguments},
+                    }
+                    previous = messages[-1] if messages else None
+                    if (
+                        previous is not None
+                        and previous.get("role") == "assistant"
+                        and isinstance(previous.get("tool_calls"), list)
+                    ):
+                        # Parallel calls are one assistant turn: chat providers
+                        # expect every call before the first tool result.
+                        previous["tool_calls"].append(call)
+                    else:
+                        messages.append(
+                            {"role": "assistant", "content": "", "tool_calls": [call]}
+                        )
                 continue
             if kind == "function_call_output":
                 call_id = item.get("call_id")
