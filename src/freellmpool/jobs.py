@@ -75,6 +75,9 @@ JOB_TERMINAL_STATUSES = frozenset(
 )
 
 _JOB_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+# Runner-only outcome: recovery could not tell whether a crashed attempt already
+# finished, so the job is left for the next run instead of being executed again.
+_DEFERRED = "deferred"
 
 
 class JobError(ValueError):
@@ -600,6 +603,7 @@ class RunOutcome:
     pending: tuple[Job, ...]
     consecutive_failures: int
     halted_by_max_failures: bool
+    deferred: tuple[Job, ...] = ()
 
     @property
     def total_processed(self) -> int:
@@ -652,6 +656,7 @@ def run_pending_jobs(
     completed: list[Job] = []
     failed: list[Job] = []
     cancelled: list[Job] = []
+    deferred: list[Job] = []
     consecutive_failures = 0
     halted_by_max_failures = False
     pending_snapshot = store.pending()
@@ -689,6 +694,9 @@ def run_pending_jobs(
             )
         if outcome is None:
             continue
+        if outcome == _DEFERRED:
+            deferred.append(refreshed)
+            continue
         final = store.get(job.job_id) or refreshed
         if final.is_terminal:
             # The journal decides: a cancel that beat our terminal append wins.
@@ -714,6 +722,7 @@ def run_pending_jobs(
         pending=pending_after,
         consecutive_failures=consecutive_failures,
         halted_by_max_failures=halted_by_max_failures,
+        deferred=tuple(deferred),
     )
 
 
@@ -738,11 +747,16 @@ def _execute_job(
     }
     if is_resumed:
         attempt_metadata["previous_event_seq"] = job.events[-1].seq
-        saved = (
-            _saved_run_record(record_store, job.job_id, job.attempt)
-            if job.kind == JOB_KIND_RECIPE
-            else None
-        )
+        try:
+            saved = (
+                _saved_run_record(record_store, job.job_id, job.attempt)
+                if job.kind == JOB_KIND_RECIPE
+                else None
+            )
+        except OSError:
+            # The crashed attempt may have finished; never call the provider
+            # again on a guess. The job stays recoverable for the next run.
+            return _DEFERRED
         if saved is not None:
             # The crashed runner saved this attempt's result but died before
             # journaling it: finish from the record instead of calling again.
@@ -857,8 +871,10 @@ def _execute_job(
 
 
 def _saved_run_record(record_store: Any, job_id: str, attempt: int) -> Any | None:
-    """The completed run record saved for this job attempt, if there is one."""
-    for record in reversed(record_store.records()):
+    """The completed run record saved for this job attempt, if there is one.
+
+    Raises ``OSError`` when the records file exists but cannot be read."""
+    for record in reversed(record_store.records(strict=True)):
         if (
             record.status == "completed"
             and record.metadata.get("job_id") == job_id
@@ -1155,6 +1171,11 @@ def render_run_summary(outcome: RunOutcome) -> str:
         f"cancelled: {len(outcome.cancelled)}",
         f"pending:   {len(outcome.pending)}",
     ]
+    if outcome.deferred:
+        lines.append(
+            f"deferred:  {len(outcome.deferred)} (run records could not be read; "
+            "run again to finish recovery)"
+        )
     if outcome.halted_by_max_failures:
         lines.append("halted: --max-failures reached")
     return "\n".join(lines)

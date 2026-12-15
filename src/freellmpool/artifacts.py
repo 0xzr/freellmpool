@@ -183,9 +183,11 @@ class RunRecordStore:
             self._append_locked(record)
         return record
 
-    def records(self) -> list[RunRecord]:
+    def records(self, *, strict: bool = False) -> list[RunRecord]:
+        """Valid records in append order. ``strict=True`` raises ``OSError`` when
+        the file exists but cannot be read, instead of reporting no records."""
         out: list[RunRecord] = []
-        for data in _read_jsonl_dicts(self.path):
+        for data in _read_jsonl_dicts(self.path, strict=strict):
             with contextlib.suppress(RunRecordError):
                 out.append(RunRecord.from_dict(data))
         return out
@@ -293,7 +295,7 @@ def _suffix_for_format(fmt: str) -> str:
     raise RunRecordError(f"unsupported report format: {fmt!r}")
 
 
-def _read_jsonl_dicts(path: Path) -> list[dict[str, Any]]:
+def _read_jsonl_dicts(path: Path, *, strict: bool = False) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     try:
         with path.open("r", encoding="utf-8") as fh:
@@ -307,7 +309,11 @@ def _read_jsonl_dicts(path: Path) -> list[dict[str, Any]]:
                     continue
                 if isinstance(data, dict):
                     rows.append(data)
+    except FileNotFoundError:
+        return []
     except OSError:
+        if strict:
+            raise
         return []
     return rows
 

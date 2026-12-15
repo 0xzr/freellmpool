@@ -275,3 +275,62 @@ def test_a_saved_record_for_another_attempt_does_not_complete_the_job(tmp_path):
     assert [done.job_id for done in outcome.completed] == [job_id]
     final = store.get(job_id)
     assert final is not None and final.output == "answer" and final.attempt == 3
+
+
+def test_recovery_defers_a_job_whose_run_records_cannot_be_read(tmp_path, monkeypatch):
+    import errno
+
+    path = tmp_path / "jobs.jsonl"
+    job_id = _add_recipe_job(path)
+    record_store = _record_store(tmp_path)
+    module = _RecipeModule()
+
+    def crash(*args: Any, **kwargs: Any) -> None:
+        raise _Crash
+
+    # The runner dies after saving the run record, before journaling completion.
+    monkeypatch.setattr(jobs, "write_report", crash)
+    with pytest.raises(_Crash):
+        run_pending_jobs(
+            JobStore(path),
+            pool_factory=object,
+            recipes_module=module,
+            record_store=record_store,
+        )
+    monkeypatch.setattr(jobs, "write_report", lambda record, fmt, *, store: None)
+    real_open = Path.open
+
+    def unreadable_records(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if self == record_store.path and "r" in mode:
+            raise OSError(errno.EIO, "transient read failure")
+        return real_open(self, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", unreadable_records)
+        outcome = run_pending_jobs(
+            JobStore(path),
+            pool_factory=object,
+            recipes_module=module,
+            record_store=record_store,
+        )
+
+    assert module.calls == 1
+    assert [job.job_id for job in outcome.deferred] == [job_id]
+    assert [job.job_id for job in outcome.pending] == [job_id]
+    assert not outcome.completed and not outcome.failed
+    assert "deferred:  1" in jobs.render_run_summary(outcome)
+    assert [event.event for event in JobStore(path).events()] == [
+        JOB_EVENT_QUEUED,
+        JOB_EVENT_STARTED,
+    ]
+
+    # Once the records can be read again, the next run finishes from the record.
+    outcome = run_pending_jobs(
+        JobStore(path),
+        pool_factory=object,
+        recipes_module=module,
+        record_store=record_store,
+    )
+    assert module.calls == 1
+    assert [job.job_id for job in outcome.completed] == [job_id]
+    assert not outcome.deferred
