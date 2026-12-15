@@ -58,7 +58,7 @@ from .errors import (
     FreeLLMPoolError,
     NoProvidersConfigured,
 )
-from .mode import provider_headroom_rows, provider_used
+from .mode import provider_headroom_rows
 from .readiness import ReadinessSnapshot, readiness_snapshot
 from .router import Pool
 from .routing_modes import PUBLIC_ROUTING_ALIASES, routing_override
@@ -344,14 +344,14 @@ def _status_payload(pool: Pool, recent: Sequence[dict[str, Any]], tokenmax: dict
         provider_health = health_snap.get(f"{p.id}/*")
 
         headroom = provider_headroom_rows([p], quota_snap)[0]
-        shared_left = max(0, p.rpd - provider_used(quota_snap, p.id)) if p.rpd > 0 else None
+        shared_left = max(0, p.rpd - headroom.used) if p.rpd > 0 else None
         models_list = []
         for m in p.models:
             if not m.enabled:
                 continue
             key = f"{p.id}::{m.name}"
             used = quota_snap.get(key, 0)
-            remaining = (m.rpd - used) if m.rpd > 0 else None
+            remaining = max(0, m.rpd - used) if m.rpd > 0 else None
             if shared_left is not None:
                 remaining = shared_left if remaining is None else min(remaining, shared_left)
             stat = metrics_snap.get(f"{p.id}/{m.name}")

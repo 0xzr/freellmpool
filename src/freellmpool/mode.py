@@ -163,11 +163,13 @@ def provider_headroom_rows(providers: Sequence[Any], snapshot: Mapping[str, int]
         limit = 0
         outstanding = 0  # what each capped model still has left, summed
         declared_models = 0
+        uncapped = False  # an enabled model with no cap of its own
         for model in provider.models:
             if not getattr(model, "enabled", True):
                 continue
             rpd = int(getattr(model, "rpd", 0) or 0)
             if rpd <= 0:
+                uncapped = True
                 continue
             declared_models += 1
             limit += rpd
@@ -178,7 +180,9 @@ def provider_headroom_rows(providers: Sequence[Any], snapshot: Mapping[str, int]
         shared = _shared_rpd(provider)
         if shared > 0:  # one account-wide allowance, not one per model
             shared_left = max(0, shared - used)
-            outstanding = min(outstanding, shared_left) if declared_models else shared_left
+            # A model without its own cap can spend whatever the shared allowance has left.
+            capped_only = declared_models and not uncapped
+            outstanding = min(outstanding, shared_left) if capped_only else shared_left
             limit = shared
         if limit <= 0:
             remaining = None

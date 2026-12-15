@@ -143,3 +143,27 @@ def test_capacity_counts_the_shared_cap_once():
     report = build_capacity_report(env=ENV, quota=FakeQuota(), catalog=[SHARED])
     row = report.providers[0]
     assert (row.status, row.quota_hint, row.used_today) == ("exhausted", 50, 50)
+
+
+MIXED = Provider(
+    id="mixed",
+    label="Mixed",
+    adapter="openai",
+    base_url="https://mixed.test/v1",
+    key_env="MIXED_KEY",
+    models=(Model("a", rpd=1), Model("b", rpd=0)),
+    rpd=10,
+)
+
+
+def test_uncapped_model_can_spend_the_rest_of_a_shared_allowance(quota):
+    """Model a's own cap is spent, but b (no cap of its own) still has the shared 8 left;
+    no model reports a negative remaining."""
+    row = provider_headroom_rows([MIXED], {"mixed::a": 2})[0]
+    assert (row.used, row.limit, row.remaining, row.status) == (2, 10, 8, "available")
+    assert provider_headroom_rows([MIXED], {"mixed::a": 2, "mixed::b": 8})[0].status == "exhausted"
+
+    pool = Pool([MIXED], quota=quota, env={"MIXED_KEY": "m"})
+    quota.record("mixed", "a", 2)
+    entry = _status_payload(pool, [])["providers"][0]
+    assert {m["name"]: m["remaining"] for m in entry["models"]} == {"a": 0, "b": 8}
