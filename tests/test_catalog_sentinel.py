@@ -953,3 +953,34 @@ def test_catalog_sentinel_operator_contract_is_documented():
     ):
         assert phrase in doc
     assert "docs/CATALOG_SENTINEL.md" in contributing
+
+
+def test_failed_first_listing_does_not_become_the_discovery_baseline():
+    provider = _provider()
+    first = SENTINEL.discover(
+        [provider],
+        timeout=1,
+        max_bytes=1024,
+        now=datetime(2026, 7, 22, 12, tzinfo=UTC),
+        fetch=lambda _url, **_kwargs: (503, None),
+    )
+    assert first["providers"][0]["baseline_initialized"] is False
+    assert first["providers"][0]["observed_models"] == []
+
+    second = SENTINEL.discover(
+        [provider],
+        timeout=1,
+        max_bytes=1024,
+        now=datetime(2026, 7, 29, 12, tzinfo=UTC),
+        previous=first,
+        fetch=lambda _url, **_kwargs: (
+            200,
+            {"data": [{"id": "kept"}, {"id": "candidate-a"}]},
+        ),
+    )
+
+    record = second["providers"][0]
+    assert record["baseline_initialized"] is True
+    assert record["new_models"] == []
+    assert record["catalog_gaps"] == ["candidate-a"]
+    assert second["drift"]["has_changes"] is False

@@ -254,7 +254,13 @@ def _apply_discovery_lifecycle(
     record: dict[str, Any],
     previous: dict[str, Any] | None,
 ) -> None:
-    prior_models = _safe_model_set((previous or {}).get("observed_models"))
+    # A failed first listing stores an empty, uninitialized model list; it is
+    # not a baseline, so the first successful listing still establishes one.
+    prior_models = (
+        _safe_model_set((previous or {}).get("observed_models"))
+        if (previous or {}).get("baseline_initialized") is not False
+        else None
+    )
     prior_streaks = _safe_absence_streaks((previous or {}).get("absence_streaks"))
     current_models = set(record["observed_models"])
     listing_worked = record["status"] == 200 and bool(current_models)
