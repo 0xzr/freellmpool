@@ -35,6 +35,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .quota import _count  # a malformed stored counter reads as 0, never raises
+
 try:
     import fcntl  # POSIX advisory file locks
 except ImportError:  # pragma: no cover - non-POSIX (Windows)
@@ -192,7 +194,7 @@ class StatsStore:
         with self._lock:
             self._prepare_after_fork_locked()
             for key, value in clean.items():
-                self._data[key] = int(self._data.get(key, 0)) + value
+                self._data[key] = _count(self._data.get(key, 0)) + value
                 self._pending[key] = int(self._pending.get(key, 0)) + value
             if self._pending_first_seen is None:
                 self._pending_first_seen = str(
@@ -224,7 +226,7 @@ class StatsStore:
             except OSError:
                 return  # unreadable right now: keep the pending deltas, retry later
             for key, value in self._pending.items():
-                merged[key] = int(merged.get(key, 0)) + value
+                merged[key] = _count(merged.get(key, 0)) + value
             merged.setdefault("first_seen", self._pending_first_seen or self._iso_now())
             merged.setdefault("version", _SCHEMA)
             old_data = self._data
@@ -261,10 +263,13 @@ class StatsStore:
             self._prepare_after_fork_locked()
             loaded = self._load()
             for key, value in self._pending.items():
-                loaded[key] = int(loaded.get(key, 0)) + value
+                loaded[key] = _count(loaded.get(key, 0)) + value
             self._data = loaded
-            out: dict[str, Any] = {k: int(loaded.get(k, 0)) for k in _FIELDS}
-            out["first_seen"] = loaded.get("first_seen") or self._pending_first_seen
+            out: dict[str, Any] = {k: _count(loaded.get(k, 0)) for k in _FIELDS}
+            first_seen = loaded.get("first_seen")
+            if not isinstance(first_seen, str) or not first_seen:
+                first_seen = self._pending_first_seen
+            out["first_seen"] = first_seen
             return out
 
     def _iso_now(self) -> str:

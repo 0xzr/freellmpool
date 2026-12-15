@@ -122,7 +122,7 @@ def _clean_feature(value: object) -> dict[str, Any] | None:
     classification = value.get("classification")
     verified_at = value.get("verified_at")
     count = value.get("verification_count")
-    if status not in STATUSES:
+    if not isinstance(status, str) or status not in STATUSES:
         return None
     if not isinstance(classification, str) or not _SAFE_CLASSIFICATION.fullmatch(classification):
         return None
