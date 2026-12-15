@@ -2021,12 +2021,10 @@ def _responses_response_format(req: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _content(message: dict[str, Any]) -> str:
-    """Flatten OpenAI content (string or array of parts) into plain text."""
+    """Non-list OpenAI content as text (lists of parts are kept as they are)."""
     content = message.get("content", "")
     if isinstance(content, str):
         return content
-    if isinstance(content, list):
-        return "".join(part.get("text", "") for part in content if isinstance(part, dict))
     if content is None:
         return ""  # OpenAI uses content: null for assistant tool-call turns
     return str(content)
