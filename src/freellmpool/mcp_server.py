@@ -49,12 +49,12 @@ from .panel import (
     run_panel,
 )
 from .recipes import (
-    MissingRecipeInputError,
     MissingRecipeVariableError,
     RecipeError,
     UnknownRecipeError,
     collect_recipe_input,
     get_recipe,
+    project_root,
 )
 from .roles import format_roles, valid_roles
 from .router import Pool
@@ -271,7 +271,11 @@ TOOLS = [
                 },
                 "path": {
                     "type": "string",
-                    "description": "Optional glob for path-input recipes (e.g. `repo-summary --path 'src/**/*.py'`).",
+                    "description": (
+                        "Optional glob for path-input recipes (e.g. `repo-summary --path 'src/**/*.py'`). "
+                        "Relative to the project root (FREELLMPOOL_PROJECT_ROOT or the server's working "
+                        "directory); files outside it and credential files are never read."
+                    ),
                 },
                 "input": {
                     "type": "string",
@@ -614,8 +618,11 @@ def _tool_recipe(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
             stdin="",
             input_file=None,
             path=path_arg,
+            # A tool caller is a model, so a glob may only read the project tree
+            # (FREELLMPOOL_PROJECT_ROOT or the server's working directory).
+            path_root=project_root() if path_arg else None,
         )
-    except MissingRecipeInputError as exc:
+    except RecipeError as exc:
         return _text(f"{type(exc).__name__}: {exc}", is_error=True)
 
     variables = {

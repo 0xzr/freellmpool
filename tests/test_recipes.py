@@ -306,3 +306,135 @@ def test_recipe_package_data_is_in_build_config():
         source = f"src/freellmpool/recipes/{name}.json"
         assert source in wheel_force_include
         assert source in sdist_force_include
+
+
+# --- path-input confinement (reported in #155 by @ujjwalD16) ---------------------------
+
+
+def _recipe_pool(captured):
+    class FakePool:
+        def ask(self, prompt, **kwargs):
+            captured["prompt"] = prompt
+            return Reply(text="summary", provider_id="fake", model="m", raw={})
+
+    return FakePool()
+
+
+def test_path_payload_confined_to_root_rejects_outside_absolute_glob(tmp_path):
+    from freellmpool.recipes import RecipePathError, collect_recipe_input
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "inside.py").write_text("INSIDE_MARKER\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("OUTSIDE_MARKER\n", encoding="utf-8")
+    recipe = get_recipe("repo-summary")
+
+    try:
+        collect_recipe_input(recipe, path=str(outside / "*.txt"), path_root=root.resolve())
+    except RecipePathError as exc:
+        assert "outside the project root" in str(exc)
+    else:  # pragma: no cover - the assertion is the test
+        raise AssertionError("outside glob must be rejected")
+
+    text, _ = collect_recipe_input(recipe, path="*.py", path_root=root.resolve())
+    assert "INSIDE_MARKER" in text
+
+
+def test_path_payload_blocks_symlink_escape_from_root(tmp_path):
+    from freellmpool.recipes import RecipePathError, collect_recipe_input
+
+    root = tmp_path / "project"
+    root.mkdir()
+    target = tmp_path / "keys.txt"
+    target.write_text("ESCAPED_MARKER\n", encoding="utf-8")
+    (root / "link.txt").symlink_to(target)
+    recipe = get_recipe("repo-summary")
+
+    try:
+        collect_recipe_input(recipe, path="*.txt", path_root=root.resolve())
+    except RecipePathError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("a symlink pointing outside the root must not be read")
+
+
+def test_path_payload_skips_dotenv_and_pem_even_when_named(tmp_path, monkeypatch):
+    from freellmpool.recipes import RecipePathError, collect_recipe_input
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".env").write_text("ENV_MARKER=1\n", encoding="utf-8")
+    (project / "server.pem").write_text("PEM_MARKER\n", encoding="utf-8")
+    recipe = get_recipe("repo-summary")
+
+    for name in (".env", "server.pem"):
+        try:
+            collect_recipe_input(recipe, path=str(project / name))
+        except RecipePathError as exc:
+            assert "credential" in str(exc)
+        else:  # pragma: no cover
+            raise AssertionError(f"{name} must never be read")
+
+
+def test_path_payload_never_reads_freellmpool_config_dir(tmp_path, monkeypatch):
+    from freellmpool.recipes import RecipePathError, collect_recipe_input
+
+    home = tmp_path / "home"
+    config_dir = home / ".config" / "freellmpool"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text('[keys]\nGROQ_API_KEY = "CONFIG_MARKER"\n')
+    monkeypatch.setenv("HOME", str(home))
+    recipe = get_recipe("repo-summary")
+
+    try:
+        collect_recipe_input(recipe, path=str(config_dir / "*.toml"))
+    except RecipePathError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("freellmpool's own config must never be read into a prompt")
+
+
+def test_path_payload_caps_file_size_and_count(tmp_path, monkeypatch):
+    import freellmpool.recipes as recipes_module
+    from freellmpool.recipes import collect_recipe_input
+
+    monkeypatch.setattr(recipes_module, "_MAX_PATH_FILE_BYTES", 10)
+    monkeypatch.setattr(recipes_module, "_MAX_PATH_FILES", 2)
+    for i in range(4):
+        (tmp_path / f"f{i}.txt").write_text("x" * 50, encoding="utf-8")
+    recipe = get_recipe("repo-summary")
+
+    text, _ = collect_recipe_input(recipe, path=str(tmp_path / "*.txt"))
+    assert text.count("<truncated>") == 2
+    assert "<stopped after 2 files" in text
+    assert "x" * 11 not in text
+
+
+def test_project_root_honors_env(tmp_path, monkeypatch):
+    from freellmpool.recipes import project_root
+
+    monkeypatch.chdir(tmp_path)
+    assert project_root({}) == tmp_path.resolve()
+    other = tmp_path / "other"
+    other.mkdir()
+    assert project_root({"FREELLMPOOL_PROJECT_ROOT": str(other)}) == other.resolve()
+
+
+def test_cli_recipe_path_outside_cwd_still_works(monkeypatch, tmp_path, capsys):
+    """The CLI runs with the user's authority: no project-root confinement."""
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    (tmp_path / "module.py").write_text("CLI_MARKER = 1\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    captured: dict[str, str] = {}
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: _recipe_pool(captured)))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    assert main(["recipe", "run", "repo-summary", "--path", str(tmp_path / "*.py")]) == 0
+    assert "CLI_MARKER" in captured["prompt"]

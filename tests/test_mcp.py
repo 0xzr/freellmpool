@@ -931,3 +931,51 @@ def test_tools_call_quota_wise_never_leaks_keys_or_tokens(providers, env, quota)
     text = resp["result"]["content"][0]["text"]
     for needle in ("GROQ_API_KEY", "CEREBRAS_API_KEY", "bearer", "Authorization:"):
         assert needle not in text
+
+
+def test_tools_call_recipe_path_outside_project_root_is_rejected(
+    providers, env, quota, tmp_path, monkeypatch
+):
+    """#155 (@ujjwalD16): a model-supplied glob must not read files outside the project."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_text("INSIDE_MARKER = 1\n", encoding="utf-8")
+    outside = tmp_path / "private.txt"
+    outside.write_text("OUTSIDE_MARKER\n", encoding="utf-8")
+    monkeypatch.chdir(project)
+    monkeypatch.delenv("FREELLMPOOL_PROJECT_ROOT", raising=False)
+    sent: list[dict] = []
+
+    def post(url, headers, body, timeout):
+        sent.append(body)
+        return make_post({})(url, headers, body, timeout)
+
+    pool = _pool(providers, env, quota, post=post)
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 136,
+            "method": "tools/call",
+            "params": {
+                "name": "free_llm_recipe",
+                "arguments": {"name": "repo-summary", "path": str(outside)},
+            },
+        },
+    )
+    assert resp["result"]["isError"] is True
+    assert "outside the project root" in resp["result"]["content"][0]["text"]
+    assert not sent, "no provider call may happen for a rejected path"
+
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 137,
+            "method": "tools/call",
+            "params": {"name": "free_llm_recipe", "arguments": {"name": "repo-summary", "path": "*.py"}},
+        },
+    )
+    assert resp["result"]["isError"] is False
+    assert any("INSIDE_MARKER" in str(body) for body in sent)
+    assert not any("OUTSIDE_MARKER" in str(body) for body in sent)
