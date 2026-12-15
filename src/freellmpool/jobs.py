@@ -295,13 +295,6 @@ class JobStore:
                         raise DuplicateJobError(
                             f"job with dedupe_key {dedupe_key!r} is already queued or running"
                         )
-                    if (
-                        job.spec.get("dedupe_key") == dedupe_key
-                        and job.status == JOB_STATUS_PENDING
-                    ):
-                        raise DuplicateJobError(
-                            f"job with dedupe_key {dedupe_key!r} is already queued"
-                        )
             seq = self._next_seq_locked()
             job_id = self._id_factory()
             created_at = self._iso_now()
@@ -880,13 +873,10 @@ def _import_recipes() -> Any:
 def _default_pool_factory(pool_module: Any | None) -> Callable[[], Any]:
     if pool_module is not None:
 
-        def _make_factory() -> Callable[[], Any]:
-            def _factory() -> Any:
-                return pool_module.Pool.from_default_config()
+        def _module_factory() -> Any:
+            return pool_module.Pool.from_default_config()
 
-            return _factory
-
-        return _make_factory()
+        return _module_factory
     from .router import Pool
 
     def _factory() -> Any:
@@ -915,36 +905,6 @@ def _first_event_seq(job: Job) -> int:
     if not job.events:
         return 0
     return min(event.seq for event in job.events)
-
-
-def _is_retryable(job: Job) -> bool:
-    """A job is retryable when it is not yet terminal.
-
-    This covers both newly queued (pending) jobs and jobs whose last
-    event is a stranded ``started``/``running`` event from a crashed
-    previous run. The runner will append a fresh ``started`` event with
-    an incremented attempt before doing the actual work.
-    """
-    return not job.is_terminal
-
-
-def _stranded_jobs(jobs: Iterable[Job]) -> list[Job]:
-    """Return jobs whose last event is a non-terminal ``started``/``running``.
-
-    This is the crash signature: the JSONL ends with ``started`` (or any
-    other non-terminal running-state event) and never reached
-    ``completed``, ``failed``, or ``cancelled``. The runner re-runs these
-    by appending a new ``started`` event with an incremented attempt
-    before doing the real work.
-    """
-    stranded: list[Job] = []
-    for job in jobs:
-        if not job.events:
-            continue
-        last = job.events[-1]
-        if last.event in {JOB_EVENT_STARTED} and not job.is_terminal:
-            stranded.append(job)
-    return stranded
 
 
 def _materialize_event(event: JobEvent, prior: Job | None) -> Job:

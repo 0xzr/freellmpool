@@ -824,6 +824,4 @@ def _owns_transition(
     )
     if latest > lease.started_at:
         return False
-    if _state(row.get("state")) == "half_open":
-        return lease.generations.get(key) == _integer(row.get("lease_generation"))
     return True
