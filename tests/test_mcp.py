@@ -981,7 +981,7 @@ def test_tools_call_recipe_path_outside_project_root_is_rejected(
     assert not any("OUTSIDE_MARKER" in str(body) for body in sent)
 
 
-@pytest.mark.parametrize("bad", ["two", True, 0, -1])
+@pytest.mark.parametrize("bad", ["two", True, 0, -1, None])
 def test_tokenmax_rejects_invalid_max_models(providers, env, quota, bad):
     post = make_post({})
     pool = _pool(providers, env, quota, post=post)

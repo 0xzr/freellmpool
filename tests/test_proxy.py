@@ -869,8 +869,9 @@ def test_tokenmax_requires_prompt(server):
 
 
 def test_tokenmax_rejects_invalid_max_models(server):
-    """A typo'd limit is a 400, never a silent fan-out to every eligible target."""
-    for bad in ("two", True, 0, -1):
+    """A typo'd limit (or an explicit null) is a 400, never a silent fan-out to every
+    eligible target."""
+    for bad in ("two", True, 0, -1, None):
         with pytest.raises(urllib.error.HTTPError) as exc:
             _post_json(server + "/tokenmax", {"prompt": "hi", "max_models": bad})
         assert exc.value.code == 400

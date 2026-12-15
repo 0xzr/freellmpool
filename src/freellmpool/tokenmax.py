@@ -96,6 +96,20 @@ def parse_max_models(value: Any) -> int | None:
     return min(HARD_CAP, value)
 
 
+def max_models_field(body: dict[str, Any]) -> int | None:
+    """Read ``max_models`` from a JSON request (proxy ``/tokenmax``, MCP ``tokenmax``).
+
+    Only an absent field means "use the default". An explicit ``null`` is rejected like
+    any other non-integer, so it can never widen the swarm to the whole eligible pool.
+    """
+    if "max_models" not in body:
+        return None
+    value = body["max_models"]
+    if value is None:
+        raise ValueError("max_models must be a positive integer, got None")
+    return parse_max_models(value)
+
+
 def select_targets(
     pool: Pool,
     messages: list[dict[str, Any]],

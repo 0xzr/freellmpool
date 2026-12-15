@@ -849,7 +849,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 max_tokens = 350
 
             try:
-                picks, n_providers = _tm.select_targets(pool, msgs, req.get("max_models"))
+                picks, n_providers = _tm.select_targets(pool, msgs, _tm.max_models_field(req))
             except ValueError as exc:
                 self._error(400, str(exc), "invalid_request_error")
                 return

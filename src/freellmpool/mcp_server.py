@@ -72,7 +72,7 @@ from .task_quality import (
     task_evidence_table,
     task_resolution,
 )
-from .tokenmax import HARD_CAP, RAINBOW_BANNER, fan_out, select_targets
+from .tokenmax import HARD_CAP, RAINBOW_BANNER, fan_out, max_models_field, select_targets
 
 _DEFAULT_PROTOCOL = "2025-06-18"
 _MAX_PANEL = MAX_PANEL_COUNT
@@ -776,7 +776,7 @@ def _tool_tokenmax(pool: Pool, args: dict[str, Any], notify: Any = None) -> dict
     max_tokens = _max_tokens(args.get("max_tokens"), 350)
     msgs = _messages(args.get("system"), prompt)
     try:
-        picks, n_providers = select_targets(pool, msgs, args.get("max_models"))
+        picks, n_providers = select_targets(pool, msgs, max_models_field(args))
     except ValueError as exc:
         return _text(str(exc), is_error=True)
     if not picks:
