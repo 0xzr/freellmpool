@@ -262,9 +262,7 @@ def run_panel(
         answers = tuple(ex.map(ask_one, picks))
 
     synthesis = (
-        _synthesize(
-            pool, prompt, msgs, answers, token_limit, timeout, wise=quota_snapshot is not None
-        )
+        _synthesize(pool, prompt, answers, token_limit, timeout, wise=quota_snapshot is not None)
         if synthesize
         else None
     )
@@ -314,7 +312,6 @@ def model_family(name: str) -> str | None:
 def _synthesize(
     pool: Pool,
     prompt: str,
-    messages: Sequence[dict[str, str]],
     answers: Sequence[PanelAnswer],
     max_tokens: int,
     timeout: float,
