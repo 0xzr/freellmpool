@@ -603,6 +603,49 @@ def test_router_tries_verified_targets_before_unverified(tmp_path):
     assert pool.chat([{"role": "user", "content": "x"}], tools=tools).provider_id == "beta"
 
 
+def test_verified_models_come_before_provider_diversity(tmp_path):
+    # Provider A has two verified tool models, B one unverified. When A's first
+    # model fails, A's second verified model is tried before B (sync and async).
+    import dataclasses
+
+    alpha = dataclasses.replace(_provider("alpha"), models=(Model("model-1"), Model("model-2")))
+    beta = _provider("beta")
+    store = ConformanceStore(tmp_path / "conformance.json")
+    for model in alpha.models:
+        store.record(alpha, model.name, FEATURE_TOOLS, status=STATUS_PASS, classification="verified")
+    tools = [{"type": "function", "function": {"name": "answer", "parameters": {}}}]
+
+    def script():
+        seen = []
+
+        def rule(url, headers, body):
+            seen.append(body["model"])
+            if len(seen) == 1:  # whichever alpha model is tried first fails
+                return 400, {"error": {"message": "bad request"}}
+            return 200, {"choices": [{"message": {"content": "ok"}}]}
+
+        return {"alpha.test": rule}
+
+    sync_post = make_post(script())
+    pool = Pool([alpha, beta], env={}, post=sync_post, conformance=store)
+    reply = pool.chat([{"role": "user", "content": "x"}], tools=tools)
+    assert reply.provider_id == "alpha"
+    assert [c["url"].split("/")[2] for c in sync_post.calls] == ["alpha.test", "alpha.test"]
+    assert sync_post.calls[0]["body"]["model"] != reply.model
+
+    async_calls = []
+    inner = make_post(script())
+
+    async def apost(url, headers, body, timeout):
+        async_calls.append(url)
+        return inner(url, headers, body, timeout)
+
+    apool = AsyncPool(Pool([alpha, beta], env={}, conformance=store), apost=apost)
+    areply = asyncio.run(apool.achat([{"role": "user", "content": "x"}], tools=tools))
+    assert areply.provider_id == "alpha"
+    assert len(async_calls) == 2 and all("alpha.test" in url for url in async_calls)
+
+
 @pytest.mark.parametrize(
     ("exc", "expected"),
     [

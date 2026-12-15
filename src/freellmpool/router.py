@@ -807,6 +807,20 @@ class Pool:
             return targets
         return self.conformance.eligible_targets(targets, wanted)
 
+    def _verified_set(
+        self,
+        targets: list[Target],
+        features: Iterable[str],
+        *,
+        exact_pin: bool,
+    ) -> frozenset[Target]:
+        """Targets with passing conformance evidence for every wanted feature."""
+
+        wanted = frozenset(features)
+        if not wanted or exact_pin or self.conformance is None or not targets:
+            return frozenset()
+        return frozenset(self.conformance.verified_targets(targets, wanted))
+
     def _prefer_verified(
         self,
         targets: list[Target],
@@ -816,11 +830,51 @@ class Pool:
     ) -> list[Target]:
         """Stable-partition an ordered route list: conformance-verified targets first."""
 
-        wanted = frozenset(features)
-        if not wanted or exact_pin or self.conformance is None or not targets:
+        verified = self._verified_set(targets, features, exact_pin=exact_pin)
+        if not verified:
             return targets
-        verified = set(self.conformance.verified_targets(targets, wanted))
         return [t for t in targets if t in verified] + [t for t in targets if t not in verified]
+
+    def _attempt_queues(
+        self,
+        targets: list[Target],
+        verified: frozenset[Target],
+        *,
+        exact_pin: bool,
+    ) -> tuple[deque[_ChatAttempt], deque[_ChatAttempt]]:
+        """Plan the failover order for one buffered chat (shared by sync and async).
+
+        Providers that are cooling down or backed off go last, not skipped, so a
+        transient 429 never fails a request outright; each target's state is read
+        once so a concurrent 429 cannot put it in both buckets. Among the rest,
+        conformance-verified targets come first. With several usable providers,
+        each tier tries one target per provider (those may defer a Retry-After)
+        before a second model of the same provider.
+        """
+        now = self._clock()
+        targets = [t for t in targets if t in verified] + [t for t in targets if t not in verified]
+        cooled = {
+            t
+            for t in targets
+            if self._cooled(t.provider.id, now) or self._account_backed_off(t.provider.id, now)
+        }
+        sequence = [t for t in targets if t not in cooled] + [t for t in targets if t in cooled]
+        usable = {
+            t.provider.id
+            for t in sequence
+            if t.provider.keyless or t.provider.api_key(self.env) is not None
+        }
+        if exact_pin or len(usable) <= 1:
+            return deque(_ChatAttempt(t) for t in sequence), deque()
+        lead = [t for t in sequence if t in verified and t not in cooled]
+        pending: deque[_ChatAttempt] = deque()
+        if lead:
+            first, rest = _provider_first_wave(lead)
+            pending.extend(_ChatAttempt(t, allow_defer=True) for t in first)
+            pending.extend(_ChatAttempt(t) for t in rest)
+        first, rest = _provider_first_wave([t for t in sequence if t not in lead])
+        pending.extend(_ChatAttempt(t, allow_defer=True) for t in first)
+        return pending, deque(_ChatAttempt(t) for t in rest)
 
     def _order(
         self,
@@ -1191,39 +1245,11 @@ class Pool:
             routing=eff,
             task=resolved_task,
         )
-        targets = self._prefer_verified(targets, features, exact_pin=exact_pin)
         if not targets:
             raise NoProvidersConfigured("no candidate (provider, model) matched the given filters")
-
-        # Providers recently rate-limited (429) are tried last, not skipped — so
-        # a transient cooldown never makes a request fail outright. Read each
-        # target's cooldown state exactly once so a concurrent 429 can't place the
-        # same target in both buckets.
-        now = self._clock()
-        deadline = now + max(0.0, timeout)
-        states = [
-            (
-                t,
-                self._cooled(t.provider.id, now)
-                or self._account_backed_off(t.provider.id, now),
-            )
-            for t in targets
-        ]
-        sequence = [t for t, c in states if not c] + [t for t, c in states if c]
-
-        usable_provider_ids = {
-            target.provider.id
-            for target in sequence
-            if target.provider.keyless or target.provider.api_key(self.env) is not None
-        }
-        diversity_retry = not exact_pin and len(usable_provider_ids) > 1
-        if diversity_retry:
-            first_wave, later_targets = _provider_first_wave(sequence)
-            pending = deque(_ChatAttempt(target, allow_defer=True) for target in first_wave)
-            fallback = deque(_ChatAttempt(target) for target in later_targets)
-        else:
-            pending = deque(_ChatAttempt(target) for target in sequence)
-            fallback = deque()
+        verified = self._verified_set(targets, features, exact_pin=exact_pin)
+        deadline = self._clock() + max(0.0, timeout)
+        pending, fallback = self._attempt_queues(targets, verified, exact_pin=exact_pin)
         deferred: deque[_ChatAttempt] = deque()
 
         attempts: list[tuple[str, str]] = []

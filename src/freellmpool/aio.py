@@ -45,7 +45,6 @@ from .router import (
     _ChatAttempt,
     _is_account_quota_exhaustion,
     _is_health_failure,
-    _provider_first_wave,
     _reply_problem,
 )
 from .routing_modes import normalize_routing_mode
@@ -486,36 +485,13 @@ class AsyncPool:
             eff,
             resolved_task,
         )
-        targets = await asyncio.to_thread(
-            p._prefer_verified, targets, features, exact_pin=exact_pin
-        )
         if not targets:
             raise NoProvidersConfigured("no candidate (provider, model) matched the given filters")
-
-        now = p._clock()
-        deadline = now + max(0.0, timeout)
-        states = [
-            (
-                t,
-                p._cooled(t.provider.id, now)
-                or p._account_backed_off(t.provider.id, now),
-            )
-            for t in targets
-        ]
-        sequence = [t for t, c in states if not c] + [t for t, c in states if c]
-        usable_provider_ids = {
-            target.provider.id
-            for target in sequence
-            if target.provider.keyless or target.provider.api_key(self.env) is not None
-        }
-        diversity_retry = not exact_pin and len(usable_provider_ids) > 1
-        if diversity_retry:
-            first_wave, later_targets = _provider_first_wave(sequence)
-            pending = deque(_ChatAttempt(target, allow_defer=True) for target in first_wave)
-            fallback = deque(_ChatAttempt(target) for target in later_targets)
-        else:
-            pending = deque(_ChatAttempt(target) for target in sequence)
-            fallback = deque()
+        verified = await asyncio.to_thread(
+            p._verified_set, targets, features, exact_pin=exact_pin
+        )
+        deadline = p._clock() + max(0.0, timeout)
+        pending, fallback = p._attempt_queues(targets, verified, exact_pin=exact_pin)
         deferred: deque[_ChatAttempt] = deque()
         attempts: list[tuple[str, str]] = []
         unavailable_providers: set[str] = set()
