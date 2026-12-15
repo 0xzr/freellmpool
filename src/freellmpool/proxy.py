@@ -2217,115 +2217,6 @@ def _to_openai_response(reply: Any) -> dict[str, Any]:
     }
 
 
-def _dashboard_html(pool: Any) -> str:
-    """A self-contained dashboard page (no JS framework, auto-refreshing)."""
-    import html as _html
-
-    from . import __version__
-    from .capacity import build_capacity_report
-    from .key_inventory import load_inventory
-    from .savings import usd_saved
-
-    s = pool.stats_snapshot()
-    saved = usd_saved(s.get("prompt_tokens"), s.get("completion_tokens"))
-    snap = pool.quota.snapshot()
-    by_provider: dict[str, int] = {}
-    for key, count in snap.items():
-        pid = key.split("::", 1)[0]
-        by_provider[pid] = by_provider.get(pid, 0) + count
-
-    configured = {p.id for p in pool.providers}
-    rows = []
-    for p in pool.providers:
-        used = by_provider.get(p.id, 0)
-        keyless = " · keyless" if p.keyless else ""
-        rows.append(
-            f"<tr><td>{_html.escape(p.id)}{keyless}</td>"
-            f"<td>{len(p.models)}</td><td class=num>{used}</td></tr>"
-        )
-    other = sorted(pid for pid in by_provider if pid not in configured)
-    for pid in other:
-        rows.append(
-            f"<tr><td>{_html.escape(pid)}</td><td>-</td><td class=num>{by_provider[pid]}</td></tr>"
-        )
-    provider_rows = "\n".join(rows) or "<tr><td colspan=3>no providers configured</td></tr>"
-
-    capacity = build_capacity_report(env=pool.env, quota=pool.quota, inventory=load_inventory())
-    capacity_rows = []
-    for item in capacity.providers:
-        if item.status == "missing":
-            continue
-        quota = "?" if item.quota_hint <= 0 else str(item.quota_hint)
-        capacity_rows.append(
-            f"<tr><td>{_html.escape(item.provider_id)}</td>"
-            f"<td>{_html.escape(item.status)}</td>"
-            f"<td class=num>{item.used_today}/{quota}</td>"
-            f"<td>{_html.escape(item.reason)}</td></tr>"
-        )
-    capacity_table_rows = "\n".join(capacity_rows) or "<tr><td colspan=4>no capacity data</td></tr>"
-    capacity_table = (
-        "<h2>capacity</h2>"
-        "<table><tr><th>provider</th><th>status</th><th class=num>usage</th><th>reason</th></tr>"
-        f"{capacity_table_rows}</table>"
-    )
-
-    # Measured latency / success, if any calls have been timed this run.
-    metrics_snap = pool.metrics.snapshot() if getattr(pool, "metrics", None) else {}
-    measured = sorted(
-        ((k, v) for k, v in metrics_snap.items() if v.ewma_ms is not None),
-        key=lambda kv: kv[1].ewma_ms,
-    )[:8]
-    if measured:
-        mrows = "\n".join(
-            f"<tr><td>{_html.escape(k)}</td>"
-            f"<td class=num>{v.ewma_ms:,.0f} ms</td>"
-            f"<td class=num>{v.success_rate * 100:.0f}%</td></tr>"
-            for k, v in measured
-        )
-        metrics_table = (
-            "<h2 style='font-size:14px;color:#8a93a2;margin:24px 0 8px'>measured latency "
-            "(fastest first)</h2>"
-            "<table><tr><th>provider/model</th><th class=num>latency</th>"
-            f"<th class=num>success</th></tr>{mrows}</table>"
-        )
-    else:
-        metrics_table = ""
-
-    cards = [
-        ("requests served", str(s.get("requests", 0))),
-        ("cache hits", str(s.get("cache_hits", 0))),
-        ("healthy providers", f"{capacity.healthy_count}/{capacity.target}"),
-        ("estimated not spent (Claude Opus 4.8)", f"${saved:,.2f}"),
-    ]
-    card_html = "\n".join(
-        f"<div class=card><div class=big>{v}</div><div class=lbl>{k}</div></div>" for k, v in cards
-    )
-    return f"""<!doctype html><html><head><meta charset=utf-8>
-<meta http-equiv=refresh content=5><title>freellmpool</title>
-<style>
- body{{font-family:ui-sans-serif,system-ui,sans-serif;margin:0;background:#0b0e14;color:#e6e6e6}}
- .wrap{{max-width:760px;margin:0 auto;padding:32px 20px}}
- h1{{font-size:22px;margin:0 0 2px}} h2{{font-size:14px;color:#8a93a2;margin:24px 0 8px}}
- .sub{{color:#8a93a2;font-size:13px;margin-bottom:24px}}
- .cards{{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:28px}}
- .card{{background:#141925;border:1px solid #232a39;border-radius:10px;padding:16px;text-align:center}}
- .big{{font-size:26px;font-weight:700}} .lbl{{color:#8a93a2;font-size:11px;margin-top:4px}}
- table{{width:100%;border-collapse:collapse;background:#141925;border:1px solid #232a39;border-radius:10px;overflow:hidden}}
- th,td{{padding:9px 14px;text-align:left;border-bottom:1px solid #232a39;font-size:14px}}
- th{{color:#8a93a2;font-weight:600;font-size:12px}} .num{{text-align:right;font-variant-numeric:tabular-nums}}
- a{{color:#6ea8ff}}
-</style></head><body><div class=wrap>
-<h1>freellmpool <span style="color:#8a93a2;font-weight:400;font-size:14px">v{__version__}</span></h1>
-<div class=sub>{len(pool.providers)} providers configured · today's usage (UTC) · auto-refreshes every 5s</div>
-<div class=cards>{card_html}</div>
-<table><tr><th>provider</th><th>models</th><th class=num>requests today</th></tr>
-{provider_rows}</table>
-{capacity_table}
-{metrics_table}
-	<p class=sub style="margin-top:20px">OpenAI endpoint: <code>/v1</code> · <a href="https://github.com/0xzr/freellmpool">github.com/0xzr/freellmpool</a></p>
-	</div></body></html>"""
-
-
 _BROWSER_SHELL_STYLE = """
 :root{color-scheme:dark;font-family:ui-sans-serif,system-ui,sans-serif;background:#0b0e14;color:#e8eaf0}
 *{box-sizing:border-box}body{margin:0}.wrap{max-width:980px;margin:0 auto;padding:28px 18px 48px}
@@ -2685,11 +2576,6 @@ def _browser_shell_html() -> str:
 <textarea id="prompt" placeholder="Ask a question to compare across free models"></textarea>
 <section id="out" class="grid" aria-live="polite"></section></section>
 </section></main><script>{_BROWSER_SHELL_SCRIPT}</script></body></html>"""
-
-
-def _playground_html() -> str:
-    """Compatibility renderer for the unified self-contained browser shell."""
-    return _browser_shell_html()
 
 
 def _chunk_block(

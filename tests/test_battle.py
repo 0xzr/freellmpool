@@ -10,7 +10,7 @@ from helpers import make_post, openai_body
 from freellmpool.artifacts import RunRecordStore
 from freellmpool.battle import render_battle_markdown, run_battle, write_battle_record
 from freellmpool.models import Model, Provider
-from freellmpool.proxy import _playground_html, serve
+from freellmpool.proxy import _browser_shell_html, serve
 from freellmpool.router import Pool
 
 
@@ -124,7 +124,7 @@ def test_cli_battle_prints_markdown_and_warnings(providers, env, quota, monkeypa
 
 
 def test_playground_html_is_unified_data_free_shell_with_protected_fetches():
-    html = _playground_html()
+    html = _browser_shell_html()
 
     assert "<title>freellmpool</title>" in html
     assert 'id="dashboard-panel"' in html

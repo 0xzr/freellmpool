@@ -1279,23 +1279,14 @@ def test_cli_providers_health_smoke(monkeypatch, capsys):
     assert "health smoke" in capsys.readouterr().out
 
 
-def test_dashboard_contains_capacity(monkeypatch):
-    from freellmpool.models import Model, Provider
-    from freellmpool.proxy import _dashboard_html
-    from freellmpool.router import Pool
+def test_dashboard_contains_capacity():
+    """The unified shell renders capacity from the authenticated inventory."""
+    from freellmpool.proxy import _browser_shell_html
 
-    provider = Provider(
-        id="demo",
-        label="Demo",
-        adapter="openai",
-        base_url="https://example.test/v1",
-        auth="none",
-        models=(Model("model"),),
-    )
-    html = _dashboard_html(Pool([provider]))
+    html = _browser_shell_html()
     assert "healthy providers" in html
-    assert "capacity" in html
-    assert "demo" in html
+    assert "Provider capacity" in html
+    assert "protectedFetch('/v1/providers'" in html
 
 
 # -- WU-001 tailnet CLI ---------------------------------------------------
