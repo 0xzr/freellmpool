@@ -118,7 +118,7 @@ Dependabot kept the workflow actions and dev tools current (#148, #154).
   replaces both files atomically at mode 0600, and never drops existing
   inventory records; provider add refuses a catalog it would make invalid.
 
-The fixes below came from three rounds of independent audit of this release
+The fixes below came from four rounds of independent audit of this release
 by GPT-6.3 Astra.
 
 - Answers cut off at the token limit or by a content filter are reported as
@@ -214,6 +214,33 @@ by GPT-6.3 Astra.
   be read yet. `local import` never writes a
   catalog it cannot parse back, and route health and conformance never save
   over state they failed to read.
+- Two `keys add` runs at once no longer lose a key, and a `keys` entry that is
+  not a table gets the "add it by hand" message instead of a traceback.
+  `doctor` reports a user provider catalog that is not valid TOML or UTF-8.
+- `providers health` without `-m` never spends a pin-only model (such as a
+  trial credit), and a run record appended after a cut-off line is kept.
+- Queued recipe jobs read relative `--input` and `--path` files from the
+  directory they were queued in, and queued ask jobs use their whole role
+  (tokens, routing, temperature, task); an unknown role, or the
+  `second-opinion` panel role, is refused when queued.
+- Wise mode treats `--model auto` (and aliases for it) as unpinned, so its
+  shared-allowance checks apply. A provider-only alias (`quick = "llm7"`)
+  means any model on that provider in the CLI and MCP, as in the proxy.
+- `init` and `profile install --base-url` carry a custom port or address into
+  every setup snippet, and name `FREELLMPOOL_PROXY_KEY` when the proxy needs
+  a key; the Codex profile check accepts its probe's expected 400 with a key.
+- Cached answers are keyed by the endpoint actually called (two Cloudflare
+  accounts no longer share answers), and plugin adapters are not cached.
+- Tool calls get unique ids, non-function tools are refused (400) and never
+  authorize a call, and `parallel_tool_calls: false` (or Anthropic
+  `disable_parallel_tool_use`) keeps one call. The Responses bridge returns a
+  400 for inputs it cannot carry (`previous_response_id`, item references,
+  files, audio) instead of dropping them.
+- NVIDIA's own `nvidia/...` model names work as bare model ids. Embedding
+  vectors must be finite numbers of one length or the provider fails over;
+  `encoding_format: base64` is supported, and `dimensions` gets a 400. A
+  truncated-JSON or HTML "success" from a transcription provider fails over
+  instead of becoming the transcript.
 
 ## [0.13.0] — 2026-08-29
 
