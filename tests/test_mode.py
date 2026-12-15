@@ -399,3 +399,44 @@ def test_wise_tokenmax_noninteractive_expensive_fanout_fails(
 
     assert post.calls == []
     assert "wise mode refuses tokenmax fan-out" in capsys.readouterr().err
+
+
+def test_wise_tokenmax_draws_down_a_shared_provider_allowance(quota, monkeypatch, capsys):
+    """With 1 of a shared 50/day left, wise mode picks one model there, then moves on."""
+    from helpers import make_post
+
+    from freellmpool.cli import main
+    from freellmpool.models import Model, Provider
+    from freellmpool.router import Pool
+
+    providers = [
+        Provider(
+            id="shared",
+            label="Shared",
+            adapter="openai",
+            base_url="https://shared.test/v1",
+            auth="none",
+            models=tuple(Model(f"s{i}", rpd=50) for i in range(3)),
+            rpd=50,
+        ),
+        Provider(
+            id="other",
+            label="Other",
+            adapter="openai",
+            base_url="https://other.test/v1",
+            auth="none",
+            models=(Model("o1", rpd=10),),
+        ),
+    ]
+    quota.record("shared", "s0", 49)
+    post = make_post({})
+    pool = Pool(providers, quota=quota, env={"FREELLMPOOL_MODE": "wise"}, post=post)
+    monkeypatch.setenv("FREELLMPOOL_MODE", "wise")
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    assert main(["tokenmax", "hello", "--max-models", "3", "--no-synthesize"]) == 0
+
+    hosts = [call["url"].split("/")[2] for call in post.calls]
+    assert sorted(hosts) == ["other.test", "shared.test"]  # not 2-3 calls to "shared"
+    assert sum(quota.snapshot().get(f"shared::s{i}", 0) for i in range(3)) == 50

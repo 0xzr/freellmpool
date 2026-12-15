@@ -48,6 +48,7 @@ from .mode import (
     declared_quota_exhausted,
     declared_targets,
     is_wise_enabled,
+    provider_used,
     render_quota_wise_status,
     targets_with_declared_headroom,
 )
@@ -298,7 +299,21 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
         if headroom_targets:
             candidates = headroom_targets
         limit = WISE_TOKENMAX_DEFAULT_MODELS if max_models is None else max_models
-        picks = candidates[:limit]
+        # Every pick spends one request, so a provider-wide allowance (OpenRouter's
+        # shared 50/day) is drawn down as models are picked, not checked per model.
+        shared_left: dict[str, int] = {}
+        picks: list[Any] = []
+        for target in candidates:
+            if len(picks) >= limit:
+                break
+            provider = target.provider
+            shared = int(getattr(provider, "rpd", 0) or 0)
+            if shared > 0:
+                left = shared_left.get(provider.id, shared - provider_used(snapshot, provider.id))
+                if left <= 0:
+                    continue
+                shared_left[provider.id] = left - 1
+            picks.append(target)
         n_providers = len({target.provider.id for target in picks})
     else:
         if routing_for_mode is None:
