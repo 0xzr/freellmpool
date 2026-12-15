@@ -1078,11 +1078,13 @@ def _multipart_once(
         response_headers = dict(getattr(resp, "headers", {}) or {})
         ctype = _header(response_headers, "content-type") or ""
     # Only a parsed JSON object, or plain text when a text format was asked for,
-    # can carry a transcript. Anything else (truncated JSON, an HTML page) has no
-    # "text", so transcribe() treats it as a failed provider and fails over.
+    # can carry a transcript. Anything else (truncated JSON, an HTML page, an
+    # RFC 9457 problem report even with a "text" member) has no "text", so
+    # transcribe() treats it as a failed provider and fails over.
     body: Any = {}
     media_type = ctype.split(";", 1)[0].strip().lower()
-    if media_type == "application/json" or media_type.endswith("+json"):
+    is_json = media_type == "application/json" or media_type.endswith("+json")
+    if is_json and media_type != "application/problem+json":
         try:
             body = json.loads(raw) if raw else {}
         except (json.JSONDecodeError, ValueError):

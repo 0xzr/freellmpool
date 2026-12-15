@@ -258,6 +258,9 @@ def _mock_multipart(monkeypatch, status, content_type, raw):
         ("text/plain", b"hello", "json"),  # plain text when JSON was asked for
         ("text/html", b"<html>sign in</html>", "text"),  # HTML is never a transcript
         ("application/problem+json", b'{"title":"quota"}', "text"),  # an error object
+        # a problem report is an error even when it carries a "text" member
+        ("application/problem+json", b'{"status":429,"title":"Quota exceeded","text":"Try again"}', "json"),
+        ("application/problem+json; charset=utf-8", b'{"text":"Try again"}', "verbose_json"),
         ("application/octet-stream", b"\xff\xfe\x00", "text"),  # binary, not text
         ("Application/JSON; charset=utf-8", b'{"error":"x"}', "text"),  # JSON, no text
     ],
