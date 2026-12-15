@@ -162,6 +162,18 @@ def test_chat_tools_must_be_named_function_tools(providers, env, quota):
             {"input": [_call("a", "f"), {"type": "function_call_output", "call_id": "a", "output": {"x": 1}}]},
             "must be a string",
         ),
+        ({"conversation": "conv_1", "input": "continue"}, "conversation"),
+        (
+            {"input": [{"role": "user", "content": "go"}, {"type": "function_call_output", "output": "42"}]},
+            "need a 'call_id'",
+        ),
+        (
+            {"input": [{"type": "function_call", "call_id": "a", "arguments": "{}"}]},
+            "function_call items need",
+        ),
+        ({"input": [{"type": "web_search_call", "id": "ws_1"}]}, "'web_search_call'"),
+        ({"input": ["just a string"]}, "must be objects"),
+        ({"input": [{"role": "tool", "content": "x"}]}, "message role"),
     ],
 )
 def test_inputs_the_pool_cannot_carry_are_refused(req, message):
@@ -174,3 +186,19 @@ def test_replayed_refusal_stays_in_the_history():
         {"input": [{"role": "assistant", "content": [{"type": "refusal", "refusal": "I can't help"}]}]}
     )
     assert messages == [{"role": "assistant", "content": [{"type": "text", "text": "I can't help"}]}]
+
+
+def test_reasoning_items_are_skipped_and_developer_becomes_system():
+    messages = _responses_input_to_messages(
+        {
+            "input": [
+                {"role": "developer", "content": "be brief"},
+                {"type": "reasoning", "id": "rs_1", "summary": []},
+                {"role": "user", "content": "hi"},
+            ]
+        }
+    )
+    assert messages == [
+        {"role": "system", "content": "be brief"},
+        {"role": "user", "content": "hi"},
+    ]

@@ -2729,20 +2729,26 @@ def _sse_chunks(reply: Any) -> Iterator[Any]:
 # ---- OpenAI Responses API (/v1/responses) shim — for Codex CLI & agents ------
 
 
+_RESPONSES_ROLES = ("user", "assistant", "system", "developer")
+
+
 def _responses_input_to_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
     """Convert a Responses request (`instructions` + `input`) to chat messages.
 
     `input` may be a plain string or a list of items, each with a `role` and
     `content` that is a string or a list of typed parts ({type, text}).
-    Anything the pool cannot pass on (a stored-response reference, a file, an
-    image given only by file id) raises ``ValueError`` (a 400) instead of being
-    dropped, so the model never answers without part of the request.
+    Anything the pool cannot pass on (a stored response or conversation, a
+    file, an image given only by file id, a hosted-tool call, a malformed
+    function call or output) raises ``ValueError`` (a 400) instead of being
+    dropped, so the model never answers without part of the request. Only
+    ``reasoning`` items, which chat models cannot take back, are skipped.
     """
-    if req.get("previous_response_id") is not None:
-        raise ValueError(
-            "previous_response_id is not supported (responses are not stored); "
-            "send the full conversation in 'input'"
-        )
+    for stored in ("previous_response_id", "conversation"):
+        if req.get(stored) is not None:
+            raise ValueError(
+                f"{stored} is not supported (responses are not stored); "
+                "send the full conversation in 'input'"
+            )
     messages: list[dict[str, Any]] = []
     instructions = req.get("instructions")
     if isinstance(instructions, str) and instructions:
@@ -2754,37 +2760,38 @@ def _responses_input_to_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
     elif isinstance(data, list):
         for item in data:
             if not isinstance(item, dict):
-                continue
+                raise ValueError("'input' items must be objects")
             kind = item.get("type")
             if kind == "function_call":
                 call_id = item.get("call_id")
                 name = item.get("name")
                 arguments = item.get("arguments")
-                if (
+                if not (
                     isinstance(call_id, str)
                     and call_id
                     and isinstance(name, str)
                     and name
                     and isinstance(arguments, str)
                 ):
-                    call = {
-                        "id": call_id,
-                        "type": "function",
-                        "function": {"name": name, "arguments": arguments},
-                    }
-                    previous = messages[-1] if messages else None
-                    if (
-                        previous is not None
-                        and previous.get("role") == "assistant"
-                        and isinstance(previous.get("tool_calls"), list)
-                    ):
-                        # Parallel calls are one assistant turn: chat providers
-                        # expect every call before the first tool result.
-                        previous["tool_calls"].append(call)
-                    else:
-                        messages.append(
-                            {"role": "assistant", "content": "", "tool_calls": [call]}
-                        )
+                    raise ValueError(
+                        "function_call items need a 'call_id', a 'name' and string 'arguments'"
+                    )
+                call = {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                }
+                previous = messages[-1] if messages else None
+                if (
+                    previous is not None
+                    and previous.get("role") == "assistant"
+                    and isinstance(previous.get("tool_calls"), list)
+                ):
+                    # Parallel calls are one assistant turn: chat providers
+                    # expect every call before the first tool result.
+                    previous["tool_calls"].append(call)
+                else:
+                    messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
                 continue
             if kind == "function_call_output":
                 call_id = item.get("call_id")
@@ -2806,23 +2813,27 @@ def _responses_input_to_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
                     output = "".join(part["text"] for part in output)
                 if not isinstance(output, str):
                     raise ValueError("function_call_output 'output' must be a string or text parts")
-                if isinstance(call_id, str) and call_id and isinstance(output, str):
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "content": output,
-                            "tool_call_id": call_id,
-                        }
-                    )
+                if not (isinstance(call_id, str) and call_id):
+                    raise ValueError("function_call_output items need a 'call_id'")
+                messages.append({"role": "tool", "content": output, "tool_call_id": call_id})
                 continue
             if kind == "item_reference":
                 raise ValueError(
                     "item_reference is not supported (responses are not stored); "
                     "send the referenced items in 'input'"
                 )
+            if kind == "reasoning":
+                continue  # the model's own reasoning: chat providers cannot take it back
             if kind not in (None, "message"):
-                continue  # reasoning and hosted-tool calls: no chat equivalent
-            role = str(item.get("role", "user"))
+                raise ValueError(
+                    f"input items of type {kind!r} are not supported; "
+                    "send messages, function_call and function_call_output items"
+                )
+            role = item.get("role", "user")
+            if role not in _RESPONSES_ROLES:
+                raise ValueError(f"message role must be one of {', '.join(_RESPONSES_ROLES)}")
+            # Chat providers know "system", not OpenAI's newer "developer".
+            role = "system" if role == "developer" else role
             content = item.get("content", "")
             if isinstance(content, list):
                 parts: list[dict[str, Any]] = []
