@@ -1504,11 +1504,21 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                     task=task,
                 )
                 meta = next(gen)  # provider/model chosen, or raises before any bytes
-            except (NoProvidersConfigured, AllProvidersExhausted, StopIteration):
-                # Nothing is sent yet, so fall back to a buffered completion, as
-                # Messages and Responses do. It also tries routes that cannot
-                # stream (Gemini, plugins, larger contexts) and reports its own
-                # 503, 413 or client error when none can serve the request.
+            except (NoProvidersConfigured, AllProvidersExhausted, StopIteration) as exc:
+                client_status = getattr(exc, "client_status", None)
+                if isinstance(client_status, int) and 400 <= client_status < 500:
+                    # The provider rejected the request itself: return that
+                    # error rather than sending the same request again buffered.
+                    self._error(
+                        client_status,
+                        getattr(exc, "client_message", None) or str(exc),
+                        "invalid_request_error",
+                    )
+                    return
+                # Otherwise nothing is sent yet, so fall back to a buffered
+                # completion, as Messages and Responses do. It also tries routes
+                # that cannot stream (Gemini, plugins, larger contexts) and
+                # reports its own 503 or 413 when none can serve the request.
                 reply = self._resolve(
                     req,
                     norm,
