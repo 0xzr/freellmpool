@@ -266,6 +266,36 @@ def test_async_custom_adapter_runs_via_thread(quota):
         plugins._reset_for_tests()
 
 
+@pytest.mark.parametrize("builtin", ["openai", "gemini"])
+def test_async_honors_a_plugin_that_replaces_a_builtin_adapter(quota, builtin):
+    """The registry lets a plugin replace a built-in adapter; the async pool
+    must call it just as the sync pool does, not the native transport."""
+    from freellmpool import plugins
+    from freellmpool.models import Model, Provider, Reply
+
+    plugins._reset_for_tests()
+    try:
+
+        def override(provider, model, messages, **kw):
+            return Reply(text="from-override", provider_id=provider.id, model=model, raw={})
+
+        plugins.register_adapter(builtin, override)
+        prov = Provider(
+            id="o",
+            label="O",
+            adapter=builtin,
+            base_url="https://o.test/v1",
+            auth="none",
+            models=(Model("o-1"),),
+        )
+        sync_pool = Pool([prov], quota=quota, env={})
+        assert sync_pool.ask("hi").text == "from-override"
+        pool = AsyncPool(Pool([prov], quota=quota, env={}), apost=_async_post({}))
+        assert asyncio.run(pool.aask("hi")).text == "from-override"
+    finally:
+        plugins._reset_for_tests()
+
+
 class _AsyncResp:
     def __init__(self, chunks, *, status=200, headers=None):
         self._chunks = chunks

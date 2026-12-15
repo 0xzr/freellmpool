@@ -241,6 +241,32 @@ class AsyncPool:
         if _is_thinking(model) and max_tokens < _THINKING_FLOOR:
             max_tokens = _THINKING_FLOOR
         api_key = provider.api_key(self.env)
+        from .plugins import registered_adapters
+
+        if provider.adapter in registered_adapters():
+            # A plugin-registered (sync) adapter, including one that replaces a
+            # built-in name: run it off the event loop exactly as the sync Pool
+            # would. Unknown names fall through to the native async openai shape
+            # (matching client._resolve_adapter).
+            return await asyncio.to_thread(
+                _client.call,
+                provider,
+                model,
+                messages,
+                api_key=api_key,
+                env=self.env,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                timeout=timeout,
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
+                post=(
+                    self._pool._chat_post_once
+                    if max_transport_attempts == 1
+                    else self._pool._post
+                ),
+            )
         if provider.adapter == "gemini":
             if tools:
                 raise ProviderHTTPError(
@@ -262,32 +288,6 @@ class AsyncPool:
                 timeout=timeout,
                 max_transport_attempts=max_transport_attempts,
             )
-        if provider.adapter not in ("openai", "cloudflare"):
-            # A plugin-registered (sync) adapter — run it off the event loop so it
-            # behaves identically to the sync Pool. Unknown names fall through to
-            # the native async openai shape (matching client._resolve_adapter).
-            from .plugins import registered_adapters
-
-            if provider.adapter in registered_adapters():
-                return await asyncio.to_thread(
-                    _client.call,
-                    provider,
-                    model,
-                    messages,
-                    api_key=api_key,
-                    env=self.env,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    timeout=timeout,
-                    tools=tools,
-                    tool_choice=tool_choice,
-                    response_format=response_format,
-                    post=(
-                        self._pool._chat_post_once
-                        if max_transport_attempts == 1
-                        else self._pool._post
-                    ),
-                )
         return await self._acall_openai(
             provider,
             model,
