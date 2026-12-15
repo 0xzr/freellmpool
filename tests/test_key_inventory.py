@@ -327,7 +327,7 @@ def test_single_file_key_writers_wait_for_the_shared_lock(tmp_path, monkeypatch)
             args=(KeyRecord(provider="groq", env_var="GROQ_API_KEY"), inventory),
         ),
     ]
-    with key_inventory._keys_lock(config):
+    with key_inventory._keys_lock(config, inventory):
         for writer in writers:
             writer.start()
         for writer in writers:
@@ -338,4 +338,70 @@ def test_single_file_key_writers_wait_for_the_shared_lock(tmp_path, monkeypatch)
         writer.join(10)
 
     assert 'GROQ_API_KEY = "g"' in config.read_text(encoding="utf-8")
+    assert [record.provider for record in load_inventory(inventory)] == ["groq"]
+
+
+def test_writers_with_different_configs_share_the_inventory_lock(tmp_path, monkeypatch):
+    """Two saves to different config files but one keys.toml must not lose a record."""
+    import threading
+    import tomllib
+
+    from freellmpool import key_inventory
+
+    pytest.importorskip("fcntl")
+    inventory = tmp_path / "keys.toml"
+    first_config, second_config = tmp_path / "a" / "config.toml", tmp_path / "b" / "config.toml"
+    real_write = key_inventory._write_private
+    second: list[threading.Thread] = []
+    second_done = threading.Event()
+
+    def save_second() -> None:
+        key_inventory.save_key(
+            {"MISTRAL_API_KEY": "m"},
+            KeyRecord(provider="mistral", env_var="MISTRAL_API_KEY"),
+            config_path=second_config,
+            inventory_path=inventory,
+        )
+        second_done.set()
+
+    def write_after_second_save(path, text):
+        if not second:
+            second.append(threading.Thread(target=save_second))
+            second[0].start()
+            second_done.wait(0.5)
+        real_write(path, text)
+
+    monkeypatch.setattr(key_inventory, "_write_private", write_after_second_save)
+    key_inventory.save_key(
+        {"GROQ_API_KEY": "g"},
+        KeyRecord(provider="groq", env_var="GROQ_API_KEY"),
+        config_path=first_config,
+        inventory_path=inventory,
+    )
+    second[0].join(10)
+
+    assert not second[0].is_alive()
+    assert tomllib.loads(first_config.read_text(encoding="utf-8"))["keys"] == {"GROQ_API_KEY": "g"}
+    assert tomllib.loads(second_config.read_text(encoding="utf-8"))["keys"] == {"MISTRAL_API_KEY": "m"}
+    assert sorted(record.provider for record in load_inventory(inventory)) == ["groq", "mistral"]
+
+
+def test_inventory_append_locks_the_inventory_it_writes(tmp_path, monkeypatch):
+    import threading
+
+    from freellmpool import key_inventory
+
+    pytest.importorskip("fcntl")
+    inventory = tmp_path / "keys.toml"
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(tmp_path / "elsewhere" / "config.toml"))
+    writer = threading.Thread(
+        target=append_inventory_record,
+        args=(KeyRecord(provider="groq", env_var="GROQ_API_KEY"), inventory),
+    )
+    with key_inventory._keys_lock(inventory):
+        writer.start()
+        writer.join(0.3)
+        assert not inventory.exists()
+    writer.join(10)
+
     assert [record.provider for record in load_inventory(inventory)] == ["groq"]
