@@ -116,10 +116,53 @@ def test_failure_classification_recognizes_retired_models() -> None:
     vetter = _load_vetter()
 
     assert vetter._classify(410, "model reached end of life") == "dead"
-    assert vetter._classify(400, "Model 'old' is currently unavailable") == "dead"
+    assert vetter._classify(400, "The model `old` has been decommissioned") == "dead"
     assert vetter._classify(400, "Unsupported model (model=old)") == "dead"
     assert vetter._classify(400, "Unknown model: old") == "dead"
     assert vetter._classify(402, "payment method required") == "other"
+
+
+def test_failure_classification_keeps_account_parameter_and_transient_failures_unconfirmed():
+    vetter = _load_vetter()
+
+    assert vetter._classify(429, "model not found") == "rate_limited"
+    assert vetter._classify(402, "This model is no longer included in your plan") == "other"
+    assert vetter._classify(400, "temperature is not supported for this model") == "other"
+    assert vetter._classify(400, "Model 'old' is currently unavailable") == "other"
+    assert vetter._classify(503, "model not found") == "server_error"
+
+
+def test_unlisted_model_is_confirmed_gone_only_on_removal_evidence():
+    vetter = _load_vetter()
+
+    def failed(status, error, classification):
+        return {
+            "ok": False,
+            "was_enabled": True,
+            "status": status,
+            "error": error,
+            "classification": classification,
+        }
+
+    report = {
+        "providers": {
+            "p": {
+                "live_count": 1,
+                "new_models": [],
+                "removed_models": ["gone", "limited"],
+                "models": {
+                    "gone": failed(404, "model not found", "dead"),
+                    "limited": failed(429, "slow down", "rate_limited"),
+                },
+            }
+        }
+    }
+
+    text = vetter.summarize(report)
+
+    assert "p/gone  (confirmed gone [dead])" in text
+    assert "p/limited  (unconfirmed [rate_limited]" in text
+    assert "confirmed gone [rate_limited]" not in text
 
 
 def test_non_chat_detection_catches_safety_and_reward_models() -> None:

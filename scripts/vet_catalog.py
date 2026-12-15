@@ -100,6 +100,21 @@ _NON_CHAT_HINTS = (
 
 _PING_MESSAGES = [{"role": "user", "content": "Reply with the single word: pong"}]
 _RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504, 520, 522, 524}
+# Wording that names the model itself as unknown or removed. Messages that only
+# say this account or request cannot use it ("no longer included in your plan",
+# "temperature is not supported for this model") are not retirement evidence.
+_MODEL_GONE_PHRASES = (
+    "model not found",
+    "model_not_found",
+    "does not exist",
+    "unknown model",
+    "unsupported model",
+    "invalid model",
+    "not a valid model",
+    "decommission",
+    "end of life",
+    "retired",
+)
 
 
 def _looks_chat(model_id: str) -> bool:
@@ -253,34 +268,20 @@ def ping_model(provider: Provider, model_name: str, env: dict, timeout: float) -
 
 
 def _classify(status: int | None, err: str) -> str:
-    """Bucket a failure so the caller can decide enable/disable safely."""
+    """Bucket a failure so the caller can decide enable/disable safely.
+
+    Only explicit model-removal evidence is "dead"; account, plan, parameter,
+    rate-limit and transient failures stay unconfirmed (docs/CATALOG_SENTINEL.md).
+    """
     low = err.lower()
     if status in (401, 403):
         return "auth"  # provider-level, not the model's fault
     if status == 429:
         return "rate_limited"  # transient — do NOT disable
-    if (
-        status in (404, 410)
-        or "not found" in low
-        or "does not exist" in low
-        or "decommission" in low
-        or "end of life" in low
-        or "retired" in low
-        or "not a valid model" in low
-        or "no longer" in low
+    if status in (404, 410) or (
+        status in (400, 422) and any(phrase in low for phrase in _MODEL_GONE_PHRASES)
     ):
         return "dead"  # model gone — disable
-    if status == 400 and (
-        "model" in low
-        and (
-            "not" in low
-            or "invalid" in low
-            or "support" in low
-            or "unavailable" in low
-            or "unknown" in low
-        )
-    ):
-        return "dead"
     if status == 200 and "empty completion" in low:
         return "empty"
     if status is None:
@@ -410,8 +411,10 @@ def summarize(report: dict) -> str:
                 note = "?"
             elif pr["ok"]:
                 note = "still answers — keep"
+            elif pr.get("classification") == "dead":
+                note = "confirmed gone [dead]"
             else:
-                note = f"confirmed gone [{pr.get('classification', '?')}]"
+                note = f"unconfirmed [{pr.get('classification', '?')}] — re-ping before removing"
             removed.append(f"{pid}/{r}  ({note})")
 
     out = ["", "=== per-provider ===", *lines]
