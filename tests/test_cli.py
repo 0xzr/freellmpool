@@ -1845,3 +1845,51 @@ def test_cli_conformance_run_reports_an_unsaveable_store_without_a_traceback(
     err = capsys.readouterr().err
     assert "could not save conformance evidence" in err
     assert "Permission denied" in err
+
+
+def test_cli_keys_add_refuses_a_provider_catalog_it_cannot_append_to(
+    tmp_path, monkeypatch, capsys
+):
+    from freellmpool.cli import main
+
+    user_catalog = tmp_path / "providers.toml"
+    user_catalog.write_text("provider = []\n", encoding="utf-8")
+    config = tmp_path / "config.toml"
+    inventory = tmp_path / "keys.toml"
+    monkeypatch.setenv("FREELLMPOOL_CONFIG", str(user_catalog))
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(config))
+    monkeypatch.setenv("FREELLMPOOL_KEYS_PATH", str(inventory))
+    monkeypatch.setattr("freellmpool.cli._load_or_sync_external_catalog", lambda: [])
+    args = ["keys", "add", "Example", "--value", "secret", "--yes"]
+    args += ["--base-url", "https://api.example.test/v1", "--model", "m"]
+
+    assert main(args) == 3
+
+    assert user_catalog.read_text(encoding="utf-8") == "provider = []\n"
+    assert not config.exists()
+    assert not inventory.exists()
+    assert "Could not create provider" in capsys.readouterr().err
+
+
+def test_cli_keys_add_reports_an_external_import_it_cannot_write(
+    tmp_path, monkeypatch, capsys
+):
+    from freellmpool.cli import main
+
+    cache = tmp_path / "provider_catalog.json"
+    cache.write_text(
+        '{"providers":[{"name":"Hyperbolic","baseUrl":"https://api.hyperbolic.xyz/v1",'
+        '"models":[{"id":"m","modality":"Text","rateLimit":"100 RPD"}]}]}',
+        encoding="utf-8",
+    )
+    user_catalog = tmp_path / "providers.toml"
+    user_catalog.write_text("provider = []\n", encoding="utf-8")
+    monkeypatch.setenv("FREELLMPOOL_EXTERNAL_CATALOG_PATH", str(cache))
+    monkeypatch.setenv("FREELLMPOOL_CONFIG", str(user_catalog))
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("FREELLMPOOL_KEYS_PATH", str(tmp_path / "keys.toml"))
+
+    assert main(["keys", "add", "Hyperbolic", "--value", "secret", "--yes"]) == 3
+
+    assert user_catalog.read_text(encoding="utf-8") == "provider = []\n"
+    assert "Could not import provider" in capsys.readouterr().err

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .local_runtime import append_provider
 from .toml_utils import toml_escape
 
 DEFAULT_SOURCE_URL = "https://raw.githubusercontent.com/mnfst/awesome-free-llm-apis/main/data.json"
@@ -385,23 +386,19 @@ def import_external_provider_to_user_catalog(query: str) -> str:
         models.append((model_id, rpd))
     if not models:
         raise ValueError(f"external provider has no usable text models: {query}")
-    path = _user_provider_catalog_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    if f'id = "{provider_id}"' not in existing:
-        with path.open("a", encoding="utf-8") as fh:
-            if existing and not existing.endswith("\n"):
-                fh.write("\n")
-            fh.write("\n[[provider]]\n")
-            fh.write(f'id = "{provider_id}"\n')
-            fh.write(f'label = "{toml_escape(str(match.get("name") or query))}"\n')
-            fh.write('adapter = "openai"\n')
-            fh.write(f'base_url = "{toml_escape(base_url)}"\n')
-            fh.write(f'key_env = "{key_env}"\n')
-            fh.write("models = [\n")
-            for model_id, rpd in models:
-                fh.write(f'    {{ name = "{toml_escape(model_id)}", rpd = {rpd} }},\n')
-            fh.write("]\n")
+    lines = [
+        "[[provider]]",
+        f'id = "{provider_id}"',
+        f'label = "{toml_escape(str(match.get("name") or query))}"',
+        'adapter = "openai"',
+        f'base_url = "{toml_escape(base_url)}"',
+        f'key_env = "{key_env}"',
+        "models = [",
+        *(f'    {{ name = "{toml_escape(model_id)}", rpd = {rpd} }},' for model_id, rpd in models),
+        "]",
+        "",
+    ]
+    append_provider(provider_id, "\n".join(lines))  # the user providers.toml
     return provider_id
 
 
@@ -423,23 +420,19 @@ def create_user_provider_stub(
     if not model:
         raise ValueError("model is required")
     key_env = key_env or provider_id.upper() + "_API_KEY"
-
-    path = _user_provider_catalog_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    if f'id = "{provider_id}"' not in existing:
-        with path.open("a", encoding="utf-8") as fh:
-            if existing and not existing.endswith("\n"):
-                fh.write("\n")
-            fh.write("\n[[provider]]\n")
-            fh.write(f'id = "{provider_id}"\n')
-            fh.write(f'label = "{toml_escape(name)}"\n')
-            fh.write('adapter = "openai"\n')
-            fh.write(f'base_url = "{toml_escape(base_url)}"\n')
-            fh.write(f'key_env = "{toml_escape(key_env)}"\n')
-            fh.write("models = [\n")
-            fh.write(f'    {{ name = "{toml_escape(model)}" }},\n')
-            fh.write("]\n")
+    lines = [
+        "[[provider]]",
+        f'id = "{provider_id}"',
+        f'label = "{toml_escape(name)}"',
+        'adapter = "openai"',
+        f'base_url = "{toml_escape(base_url)}"',
+        f'key_env = "{toml_escape(key_env)}"',
+        "models = [",
+        f'    {{ name = "{toml_escape(model)}" }},',
+        "]",
+        "",
+    ]
+    append_provider(provider_id, "\n".join(lines))  # the user providers.toml
     return provider_id
 
 
@@ -529,11 +522,3 @@ def _levenshtein(left: str, right: str) -> int:
             )
         previous = current
     return previous[-1]
-
-
-def _user_provider_catalog_path() -> Path:
-    """Return the providers.toml path used for user provider definitions."""
-    override = os.environ.get("FREELLMPOOL_CONFIG")
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".config" / "freellmpool" / "providers.toml"

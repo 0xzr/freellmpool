@@ -701,7 +701,11 @@ def _import_or_create_provider(provider_name: str, args: argparse.Namespace) -> 
                 )
             )
         ):
-            local_id = import_external_provider_to_user_catalog(suggestion.provider.name)
+            try:
+                local_id = import_external_provider_to_user_catalog(suggestion.provider.name)
+            except ValueError as exc:
+                print(f"Could not import provider: {exc}", file=sys.stderr)
+                return None
             print(
                 f"Imported external provider '{suggestion.provider.name}' as local provider '{local_id}'."
             )
