@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from freellmpool import client as C
@@ -302,3 +304,21 @@ def test_real_transcription_responses_are_accepted(
         response_format=response_format,
     )
     assert reply.text.startswith(expected) if expected else reply.text == ""
+
+
+def test_an_error_problem_report_keeps_its_structured_message(monkeypatch):
+    """Only a 200 problem report is kept from becoming a transcript; an error
+    status still reads its JSON so the message and type survive in full."""
+    from freellmpool.errors import ProviderHTTPError
+
+    message = "x" * 300 + " daily quota exhausted"
+    raw = json.dumps(
+        {"title": "Payment required", "error": {"message": message, "type": "insufficient_quota"}}
+    ).encode()
+    _mock_multipart(monkeypatch, 402, "application/problem+json", raw)
+    t = _transcriber("groq", "GROQ_API_KEY")
+    with pytest.raises(ProviderHTTPError) as exc_info:
+        C.transcribe(t, "whisper-large-v3", b"A", "a.wav", api_key="k", env={}, response_format="json")
+    assert exc_info.value.status == 402
+    assert message in str(exc_info.value)
+    assert exc_info.value.error_type == "insufficient_quota"
