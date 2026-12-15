@@ -1932,13 +1932,12 @@ def _parse_model(requested: object, providers: Iterable[Provider]) -> Any:
     """
     if not isinstance(requested, str) or not requested or requested == "auto":
         return None, None
-    models = {p.id: {m.name for m in p.models} for p in providers}
-    pinned, model = split_provider_model(requested, set(models))
+    providers = list(providers)
+    ids = {p.id for p in providers}
+    pinned, model = split_provider_model(requested, ids, providers)
     if pinned is not None:
-        if model not in models[pinned[0]] and any(requested in names for names in models.values()):
-            return None, requested
         return pinned, model
-    if requested in models:
+    if requested in ids:
         return [requested], None
     return None, requested
 

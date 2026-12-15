@@ -21,6 +21,7 @@ import os
 import re
 import socket
 import tomllib
+from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -196,15 +197,23 @@ def resolve_alias(name: str, env: dict[str, str] | None = None) -> str:
 
 
 def split_provider_model(
-    requested: str, provider_ids: set[str] | None
+    requested: str, provider_ids: set[str] | None, catalog: Iterable[Provider] = ()
 ) -> tuple[list[str] | None, str | None]:
     """Split ``provider/model`` into ``([provider], model)`` — but ONLY when the prefix is a
     real provider id. Otherwise the whole string is a model name that legitimately contains a
     slash (OpenRouter / Hugging Face / Kilo ids like ``Qwen/Qwen3-Coder`` or
-    ``deepseek-ai/DeepSeek-R1``), so it must not be mis-split into provider ``Qwen``."""
+    ``deepseek-ai/DeepSeek-R1``), so it must not be mis-split into provider ``Qwen``.
+
+    ``catalog`` (the providers in play) lets a real model name win over a split that
+    names no model: NVIDIA calls its own models ``nvidia/...``, so
+    ``nvidia/llama-nemotron-embed-vl-1b-v2`` is that model, not a model called
+    ``llama-nemotron-embed-vl-1b-v2`` on NVIDIA."""
     if requested and provider_ids and "/" in requested:
         prov, _, mdl = requested.partition("/")
         if prov in provider_ids:
+            names = {p.id: {m.name for m in p.models} for p in catalog}
+            if mdl not in names.get(prov, (mdl,)) and any(requested in n for n in names.values()):
+                return None, requested
             return [prov], mdl
     return None, requested
 
@@ -214,6 +223,7 @@ def resolve_model_selection(
     providers: list[str] | None,
     provider_ids: set[str] | None,
     env: dict[str, str] | None = None,
+    catalog: Iterable[Provider] = (),
 ) -> tuple[list[str] | None, str | None]:
     """Resolve a caller's provider and model choice to ``(providers, model)`` filters.
 
@@ -224,12 +234,14 @@ def resolve_model_selection(
     (``groq/llama-3.3-70b``) or be a well-known alias (``gpt-4o-mini``) resolved to a
     free target. An alias target (or a model) that is a provider id means any model
     on that provider, as in the proxy. No model, or ``auto``, means any model.
+    ``catalog`` is passed to :func:`split_provider_model`.
     """
     if not model or model == "auto":
         return providers, None
     if providers:
         return providers, model
-    prov, mdl = split_provider_model(model, provider_ids)
+    catalog = list(catalog)
+    prov, mdl = split_provider_model(model, provider_ids, catalog)
     if prov is not None:
         return prov, mdl
     model = resolve_alias(model, env)
@@ -237,7 +249,7 @@ def resolve_model_selection(
         return None, None
     if provider_ids and model in provider_ids:
         return [model], None
-    return split_provider_model(model, provider_ids)
+    return split_provider_model(model, provider_ids, catalog)
 
 
 def known_aliases(env: dict[str, str] | None = None) -> list[str]:

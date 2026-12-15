@@ -731,7 +731,7 @@ def test_cli_ask_role_with_explicit_model_keeps_verbose_provenance(monkeypatch, 
     captured = {}
 
     class FakePool:
-        providers = [SimpleNamespace(id="alpha")]
+        providers = [SimpleNamespace(id="alpha", models=())]
 
         def ask(self, prompt, **kwargs):
             captured.update(kwargs)

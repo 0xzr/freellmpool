@@ -910,6 +910,46 @@ def test_resolve_model_selection_keeps_a_model_literal_on_a_named_provider():
     assert resolve_model_selection(None, None, pids, {}) == (None, None)
 
 
+def test_resolve_model_selection_keeps_a_model_name_that_starts_with_its_provider_id():
+    """NVIDIA names its own models ``nvidia/...``; given the catalog, the bare
+    name selects that model instead of a model called ``llama-...`` on NVIDIA."""
+    from freellmpool.config import resolve_model_selection
+    from freellmpool.models import Model, Provider
+
+    def provider(pid, *names):
+        return Provider(
+            id=pid,
+            label=pid,
+            adapter="openai",
+            base_url=f"https://{pid}.test/v1",
+            auth="none",
+            models=tuple(Model(n) for n in names),
+        )
+
+    catalog = [
+        provider("nvidia", "nvidia/llama-3.1-nemotron-nano-8b-v1", "meta/llama-3.3-70b-instruct"),
+        provider("groq", "llama-3.1-8b-instant"),
+    ]
+    pids = {p.id for p in catalog}
+    bare = "nvidia/llama-3.1-nemotron-nano-8b-v1"
+    assert resolve_model_selection(bare, None, pids, {}, catalog=catalog) == (None, bare)
+    assert resolve_model_selection(f"nvidia/{bare}", None, pids, {}, catalog=catalog) == (
+        ["nvidia"],
+        bare,
+    )
+    assert resolve_model_selection(
+        "nvidia/meta/llama-3.3-70b-instruct", None, pids, {}, catalog=catalog
+    ) == (["nvidia"], "meta/llama-3.3-70b-instruct")
+    assert resolve_model_selection(
+        "groq/llama-3.1-8b-instant", None, pids, {}, catalog=catalog
+    ) == (["groq"], "llama-3.1-8b-instant")
+    # without the catalog the old split stays (callers that only know ids)
+    assert resolve_model_selection(bare, None, pids, {}) == (
+        ["nvidia"],
+        "llama-3.1-nemotron-nano-8b-v1",
+    )
+
+
 def test_custom_provider_rejects_unsafe_environment_variable_names():
     from freellmpool.config import _parse_rows
 

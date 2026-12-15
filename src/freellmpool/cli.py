@@ -109,6 +109,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
         args.model or None,
         args.providers.split(",") if args.providers else None,
         {p.id for p in pool.providers} if args.model else None,
+        catalog=pool.providers if args.model else (),
     )
 
     pool_env = cast("dict[str, str]", getattr(pool, "env", os.environ))

@@ -511,6 +511,7 @@ def _tool_ask(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
         [provider] if provider else None,
         {p.id for p in pool.providers},
         pool.env,
+        catalog=pool.providers,
     )
     routing = _routing_arg(args.get("routing"))
     started = time.monotonic()
