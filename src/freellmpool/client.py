@@ -481,12 +481,22 @@ def stream_call(
                 continue
             try:
                 obj = json.loads(line)
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 continue
-            choices = obj.get("choices") or [{}]
-            delta = (choices[0].get("delta") or {}).get("content")
-            if delta:
-                yield delta
+            if not isinstance(obj, dict):
+                continue  # keep-alive or non-object event
+            error = obj.get("error")
+            if error:
+                # Some gateways report a failure as a data event (then [DONE]);
+                # without this a truncated answer would be returned as complete.
+                message = error.get("message") if isinstance(error, dict) else error
+                raise ProviderHTTPError(502, f"upstream stream error: {str(message)[:200]}", retryable=True)
+            choices = obj.get("choices")
+            choice = choices[0] if isinstance(choices, list) and choices else None
+            delta = choice.get("delta") if isinstance(choice, dict) else None
+            content = delta.get("content") if isinstance(delta, dict) else None
+            if isinstance(content, str) and content:
+                yield content
         if not done:
             raise ProviderHTTPError(
                 502,

@@ -195,6 +195,46 @@ def test_stream_rejects_clean_truncation_without_done_marker():
         next(stream)
 
 
+def _stream_lines(*lines):
+    def stream_post(url, headers, body, timeout):
+        return 200, iter(lines)
+
+    return C.stream_call(
+        P,
+        "zai-glm-4.7",
+        [{"role": "user", "content": "hi"}],
+        api_key="k",
+        env={},
+        stream_post=stream_post,
+    )
+
+
+def test_stream_skips_non_object_and_odd_shaped_events():
+    stream = _stream_lines(
+        "data: 1",
+        'data: "keep-alive"',
+        "data: []",
+        'data: {"choices":["x"]}',
+        'data: {"choices":[{"delta":"text"}]}',
+        'data: {"choices":[{"delta":{"content":7}}]}',
+        'data: {"choices":[{"delta":{"content":"ok"}}]}',
+        "data: [DONE]",
+    )
+    assert list(stream) == ["ok"]
+
+
+def test_stream_error_event_is_not_returned_as_a_complete_answer():
+    stream = _stream_lines(
+        'data: {"choices":[{"delta":{"content":"partial"}}]}',
+        'data: {"error":{"message":"provider overloaded","code":502}}',
+        "data: [DONE]",
+    )
+    assert next(stream) == "partial"
+    with pytest.raises(ProviderHTTPError, match="provider overloaded") as exc_info:
+        next(stream)
+    assert exc_info.value.retryable
+
+
 def test_tools_forwarded_and_tool_calls_preserved():
     tc = [{"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]
     seen = {}
