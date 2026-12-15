@@ -250,33 +250,36 @@ by GPT-6.3 Astra.
   messages. Live Responses streams report `parallel_tool_calls` as sent.
 - Anthropic server tools (`web_search_20250305` and similar) are no longer
   offered to pooled models as empty functions; a request with only server
-  tools gets a 400. A `tool_choice` that no offered tool can meet is a 400 on
-  every protocol, streamed or not.
+  tools gets a 400. A `tool_choice` that no offered tool can meet, or a
+  function choice that names no function, is a 400 on every protocol,
+  streamed or not.
 - Reasoning models get the same token headroom whether a request is
   buffered, streamed or async, and the context-window check counts it.
-- Transcription reads the response media type properly (no error objects
-  or binary bodies as transcripts), and `verbose_json` keeps language,
-  duration, segments and words.
+- Transcription reads the response media type properly (no error objects,
+  problem reports or binary bodies as transcripts), and `verbose_json` keeps
+  language, duration, segments and words.
 - Recipe files named with `--input` or `--validation-output-file` (CLI and
   queued jobs) get the same credential deny list and 1 MiB cap as `--path`.
 - `conformance run` without `--model` never spends a pin-only model, counts
-  every canary answer against the daily quota, and skips targets whose
+  every canary answer against the daily quota, and stops a target once its
   allowance is spent. Conformance evidence (and the response cache) follow
   the Cloudflare account in use.
 - Key writers lock both `config.toml` and `keys.toml`, a journal whose last
   line cannot be read still gets a separator before the next record, and
   `doctor` reports a catalog it cannot even inspect. Catalog vetting no
-  longer treats data-policy, plan, access or parameter errors as
-  retirement.
+  longer treats data-policy, plan, account, access or parameter errors, or
+  temporary outages, as retirement.
 - The OpenCode plugin's tools and toast use the configured `freellmpool`
-  provider's address and key, so they reach the same proxy as the chats
-  (builds on #150). `profile install opencode` writes the OpenCode v2
+  provider's address and key (its own `Authorization` header, then its
+  `apiKey`, then `FREELLMPOOL_PROXY_KEY`), so they reach the same proxy as
+  the chats (builds on #150). `profile install opencode` writes the OpenCode v2
   `providers`/`package`/`settings` config the plugin documents and exports
   `FREELLMPOOL_PROXY_URL`; the metaswarm Tailnet snippet follows
-  `--base-url`.
+  `--base-url`, HTTPS included.
 - `ask` says when an answer stopped early, and `ask --json` exits 4 when the
-  answer is not valid JSON; MCP `free_llm_ask` flags a cut-off answer as an
-  error. The MCP server rejects malformed JSON-RPC requests and wrongly typed
+  answer is not standard JSON (NaN and Infinity included); MCP `free_llm_ask`
+  flags a cut-off answer as an error. The MCP server rejects malformed
+  JSON-RPC requests (non-object params or arguments too) and wrongly typed
   model, provider or routing arguments instead of running them, and
   negotiates a protocol version it supports.
 - Docker Compose passes provider keys only when they are set on the host, so
