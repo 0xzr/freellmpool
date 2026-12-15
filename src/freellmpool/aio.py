@@ -484,12 +484,12 @@ class AsyncPool:
             else:
                 attempt = fallback.popleft()
             target = attempt.target
-            is_deferred = attempt.retry_error is not None
+            is_deferred = attempt.retry_at is not None
             if is_deferred and target.provider.id in exhausted_accounts:
                 # The account ran out after this retry was queued; waiting is pointless.
                 attempts.append((target.name, "skipped (provider account exhausted this request)"))
                 continue
-            if is_deferred:
+            if attempt.retry_at is not None:
                 delay = _client._retry_delay_seconds(
                     max(0.0, attempt.retry_at - p._clock()),
                     0,
@@ -587,7 +587,7 @@ class AsyncPool:
                         p._refresh_route_lease, lease
                     )
                     deferred.append(
-                        _ChatAttempt(target, retry_error=exc, lease=retry_lease, retry_at=retry_at)
+                        _ChatAttempt(target, lease=retry_lease, retry_at=retry_at)
                     )
                 emit(p._on_event, "error", target=target.name, reason=str(exc))
                 attempts.append((target.name, str(exc)))
@@ -612,7 +612,7 @@ class AsyncPool:
                 if defer_retry:
                     deferred.append(
                         _ChatAttempt(
-                            target, retry_error=exc, lease=retry_lease, retry_at=p._retry_at(exc)
+                            target, lease=retry_lease, retry_at=p._retry_at(exc)
                         )
                     )
                 emit(p._on_event, "error", target=target.name, reason=f"{type(exc).__name__}")

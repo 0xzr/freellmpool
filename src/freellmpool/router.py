@@ -387,9 +387,9 @@ class Target:
 class _ChatAttempt:
     target: Target
     allow_defer: bool = False
-    retry_error: Exception | None = None
     lease: HealthLease | None = None
-    retry_at: float = 0.0  # clock time a deferred retry becomes eligible
+    # Set only on a deferred retry: the clock time it becomes eligible.
+    retry_at: float | None = None
 
 
 def _provider_first_wave(targets: list[Target]) -> tuple[list[Target], list[Target]]:
@@ -1419,12 +1419,12 @@ class Pool:
             else:
                 attempt = fallback.popleft()
             target = attempt.target
-            is_deferred = attempt.retry_error is not None
+            is_deferred = attempt.retry_at is not None
             if is_deferred and target.provider.id in exhausted_accounts:
                 # The account ran out after this retry was queued; waiting is pointless.
                 attempts.append((target.name, "skipped (provider account exhausted this request)"))
                 continue
-            if is_deferred:
+            if attempt.retry_at is not None:
                 # Only the part of the wait that other attempts have not used up.
                 delay = _client._retry_delay_seconds(
                     max(0.0, attempt.retry_at - self._clock()),
@@ -1532,7 +1532,6 @@ class Pool:
                     deferred.append(
                         _ChatAttempt(
                             target,
-                            retry_error=exc,
                             lease=self._refresh_route_lease(lease),
                             retry_at=self._retry_at(exc),
                         )
@@ -1553,7 +1552,6 @@ class Pool:
                     deferred.append(
                         _ChatAttempt(
                             target,
-                            retry_error=exc,
                             lease=(
                                 None
                                 if local_saturation
