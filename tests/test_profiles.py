@@ -518,3 +518,14 @@ def test_metaswarm_tailnet_snippet_follows_the_requested_base_url(capsys):
     assert 'export OPENAI_API_KEY="${FREELLMPOOL_PROXY_KEY:-anything}"' in snippet
     assert ":8080" not in out
     assert "<" not in snippet and ">" not in snippet  # placeholders are not valid shell
+
+
+def test_metaswarm_tailnet_snippet_keeps_https(capsys):
+    """`tailnet connect` prints http:// setup, so an https proxy gets the
+    exports alone rather than a helper that would drop TLS."""
+    assert main(["profile", "install", "metaswarm", "--base-url", "https://agents.example.test"]) == 0
+    out = capsys.readouterr().out
+    snippet = out.split("--- Tailnet remote agent ---", 1)[1].split("---", 1)[0]
+    assert "tailnet connect" not in snippet
+    assert "export OPENAI_BASE_URL=https://agents.example.test/v1" in snippet
+    assert "http://" not in snippet

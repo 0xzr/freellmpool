@@ -35,12 +35,13 @@ _TAILNET_AGENT = "Tailnet remote agent"
 def _tailnet_agent_snippet(origin: str) -> str:
     """Shell setup that points a remote agent at the Tailnet proxy at ``origin``."""
     parts = urlsplit(origin)
-    port = parts.port or (443 if parts.scheme == "https" else 80)
+    exports = f"export OPENAI_BASE_URL={origin}/v1\nexport OPENAI_API_KEY={_SHELL_PROXY_KEY}"
+    if parts.scheme == "https":  # `tailnet connect` prints http:// URLs only
+        return "# On the agent machine, point at the Tailnet proxy:\n" + exports
     return (
         "# On the agent machine, point at the Tailnet proxy\n"
-        f"# (`freellmpool tailnet connect {parts.hostname} --port {port}` prints the full setup):\n"
-        f"export OPENAI_BASE_URL={origin}/v1\n"
-        f"export OPENAI_API_KEY={_SHELL_PROXY_KEY}"
+        f"# (`freellmpool tailnet connect {parts.hostname} --port {parts.port or 80}`"
+        " prints the full setup):\n" + exports
     )
 
 
