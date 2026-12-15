@@ -112,10 +112,10 @@ OpenCode can point at the local OpenAI-compatible proxy:
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "freellmpool/auto",
-  "provider": {
+  "providers": {
     "freellmpool": {
-      "npm": "@ai-sdk/openai-compatible",
-      "options": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
         "baseURL": "http://localhost:8080/v1",
         "apiKey": "{env:FREELLMPOOL_PROXY_KEY}"
       },
