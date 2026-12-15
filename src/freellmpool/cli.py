@@ -69,12 +69,9 @@ def _read_stdin() -> str:
 def _runtime_catalog() -> Any:
     """Built-in plus registered/entry-point providers, merged by provider id."""
 
-    from .plugins import registered_providers
+    from .plugins import with_registered_providers
 
-    by_id = {provider.id: provider for provider in load_catalog()}
-    for provider in registered_providers():
-        by_id[provider.id] = provider
-    return list(by_id.values())
+    return with_registered_providers(load_catalog())
 
 
 def cmd_ask(args: argparse.Namespace) -> int:

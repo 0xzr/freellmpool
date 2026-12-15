@@ -20,7 +20,7 @@ skipped (logged at debug), never fatal.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from .models import Provider
@@ -60,6 +60,18 @@ def registered_adapters() -> dict[str, Callable[..., Any]]:
 def registered_providers() -> list[Provider]:
     """All plugin providers: explicitly registered ones plus entry points."""
     return list(_PROVIDERS) + _load_entrypoint_providers()
+
+
+def with_registered_providers(catalog: Iterable[Provider]) -> list[Provider]:
+    """``catalog`` plus plugin providers, merged by provider id.
+
+    A plugin reusing an id replaces that provider (as a user-catalog override does),
+    so one id never names two providers, which would split quota/metrics/cooldown.
+    """
+    by_id = {provider.id: provider for provider in catalog}
+    for provider in registered_providers():
+        by_id[provider.id] = provider
+    return list(by_id.values())
 
 
 def _load_entrypoint_providers() -> list[Provider]:

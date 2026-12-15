@@ -731,18 +731,11 @@ class Pool:
         post: PostFn = default_post,
         on_event: EventHook | None = None,
     ) -> Pool:
-        from .plugins import registered_providers  # lazy: avoids import cycle
+        from .plugins import with_registered_providers  # lazy: avoids import cycle
 
         # Merge config.toml [keys] underneath the real environment.
         env = effective_env(env)
-        # Merge plugin providers by id (a plugin reusing a built-in id overrides
-        # it, same as user-catalog overrides) — never two providers with one id,
-        # which would split quota/metrics/cooldown.
-        by_id = {p.id: p for p in load_catalog()}
-        for p in registered_providers():
-            by_id[p.id] = p
-        catalog = list(by_id.values())
-        providers = configured_providers(catalog, env)
+        providers = configured_providers(with_registered_providers(load_catalog()), env)
         embedders = configured_embedders(load_embedders(), env)
         transcribers = configured_transcribers(load_transcribers(), env)
         cfg = settings(env)
