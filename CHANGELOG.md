@@ -6,7 +6,41 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-15
+
+Thank you to everyone who contributed to this release.
+[Marcos Hebestreit](https://github.com/mafph) ported the OpenCode plugins to
+OpenCode v2 (#149, #150). [Sara Salem](https://github.com/SaraSalemAI)
+contributed the Claude Code plugin and marketplace (#151), whole-package strict
+typing, and a container CA fix (#152).
+[@ujjwalD16](https://github.com/ujjwalD16) reported the MCP recipe file-read
+issue and asked the jail password question that led to clearer docs (#155).
+Dependabot kept the workflow actions and dev tools current (#148, #154).
+
+### Security
+- The MCP `free_llm_recipe` tool's `path` glob now only reads inside the project
+  root (`FREELLMPOOL_PROJECT_ROOT`, else the server's working directory), never
+  reads credential files (`.env*`, SSH/GPG/cloud credential directories,
+  `*.pem`/`*.key`, freellmpool's own config directory), and stops at 200 files
+  or 1 MiB. CLI and job recipe paths keep the credential deny list and caps.
+  Reported by @ujjwalD16 (#155).
+- A proxy without a key now refuses requests that other websites make through
+  the browser: cross-site `Origin`s (including `null`), cross-site fetch
+  metadata, and browser requests addressed to a public DNS name (DNS
+  rebinding). Native clients, local pages and link clicks to the dashboard are
+  unaffected; `FREELLMPOOL_ALLOWED_HOSTS` adds host names, and a proxy key keeps
+  the previous behavior.
+- The Docker image pins certifi 2026.10.23, which drops the emSign roots named
+  in GHSA-6q48-6c7w-9gw2. Contributed by Sara Salem (#152).
+- The metaswarm adapter also scrubs literal provider key values from its raw
+  logs, since some providers echo the key in an error body.
+
 ### Added
+- A Claude Code plugin and marketplace: `claude plugin marketplace add
+  0xzr/freellmpool`, then `claude plugin install freellmpool@freellmpool`. It
+  connects the MCP server and adds `/free-ask`, `/second-opinion`,
+  `/free-panel` and `/free-quota`, a usage skill, and a `free-reviewer` agent.
+  Contributed by Sara Salem (#151).
 - Requesty (`REQUESTY_API_KEY`) as a keyed provider limited to its zero-priced
   models. Five routes with repeat non-empty keyed completions are enabled; two
   zero-priced candidates stay disabled and pin-only until their canaries pass.
@@ -14,6 +48,14 @@ All notable changes to this project are documented here. The format is based on
   price.
 
 ### Changed
+- The OpenCode server and TUI plugins target OpenCode v2 (`@opencode/cli`) and
+  are versioned 0.2.0: provider defaults merge instead of overwriting user
+  config, toasts are hardened, and the jailed config follows the v2 layout.
+  Contributed by Marcos Hebestreit (#149, #150). OpenCode v1 users can keep the
+  v0.13.0 plugin.
+- The whole package is type-checked with strict mypy in CI, which also fixed
+  several Optional and narrowing issues in `cli.py` and `proxy.py`. Contributed
+  by Sara Salem (#152).
 - The catalog-sentinel workflow runs keyless public discovery only. Keyed
   completion probes and catalog refreshes run on a maintainer machine with its
   local key configuration, so no provider key is stored in GitHub;
@@ -39,10 +81,35 @@ All notable changes to this project are documented here. The format is based on
   catalog now has 23 providers, 115 enabled chat routes, and 463 cataloged chat
   models. 402 and 403 account-state results (Hugging Face, Ollama, Vercel,
   NVIDIA, Cerebras) were documented, not disabled.
-- The metaswarm adapter's default strong-review panel drops five retired or
-  unavailable routes. The five remaining routes all exist in the 0.13.0
-  catalog; four answered in the refresh, and `mistral-medium-latest` was rate
-  limited (429).
+- The metaswarm adapter's default review panel now spans five providers that
+  answered in the 2026-12-15 refresh (OpenRouter and Kilo nemotron-3-ultra,
+  OVHcloud Qwen3.5-397B, Cohere command-a-plus, Groq gpt-oss-120b), replacing
+  four routes that were retired or no longer free.
+- Workflow actions and dev tooling were updated (#148, #154), including zizmor
+  1.32.0; pin tests now check that every pin is immutable rather than matching
+  exact versions.
+
+### Fixed
+- Requests that need tools, streaming, JSON mode, vision, the Responses API or
+  Anthropic Messages no longer fail with "no candidate (provider, model)
+  matched" on installs that have no recorded conformance results, which
+  affected OpenCode, Claude Code gateway mode and Codex since 0.12.0. A route
+  is skipped only when it was recorded as unsupported, and verified routes are
+  tried first.
+- The metaswarm adapter forwarded only Mistral, NVIDIA and OpenRouter keys to
+  its child process; it now forwards every catalog credential variable, and
+  `health` reports ready only when `review` would run.
+- The OpenAI-style stream parser skips non-object keep-alive events instead of
+  failing mid-stream, and an error event followed by `[DONE]` is reported as a
+  retryable failure instead of a complete answer.
+- The catalog cache notices a same-size config rewrite within one filesystem
+  timestamp tick (it now keys on file content).
+- The Claude Code plugin's reviewer agent uses the plugin-scoped MCP tool names
+  so its tools resolve when the plugin is installed.
+- Proxy `/status` recent-request entries carry timestamps, which the OpenCode
+  dashboard uses (#150).
+- The OpenCode jail docs state that the `--serve` password is readable inside
+  the jail and grants nothing beyond it (#155).
 
 ## [0.13.0] — 2026-08-29
 
