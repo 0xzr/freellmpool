@@ -784,7 +784,10 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             elif is_responses:
                 self._handle_responses(req)
             elif is_count:
-                self._send(200, {"input_tokens": estimate_tokens(req)})
+                try:
+                    self._send(200, {"input_tokens": estimate_tokens(req)})
+                except ValueError as exc:
+                    self._anthropic_error(400, str(exc))
             elif is_messages:
                 self._handle_messages(req)
             elif is_tokenmax:
@@ -900,7 +903,11 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             if not isinstance(req.get("messages"), list) or not req["messages"]:
                 self._anthropic_error(400, "'messages' must be a non-empty array")
                 return
-            chat = request_to_chat(req)
+            try:
+                chat = request_to_chat(req)
+            except ValueError as exc:
+                self._anthropic_error(400, str(exc))
+                return
             if not chat["messages"]:
                 self._anthropic_error(400, "no usable message content in request")
                 return

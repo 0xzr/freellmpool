@@ -685,7 +685,7 @@ def _gemini_image_parts(content: Any) -> list[dict[str, Any]]:
         image = part.get("image_url")
         url = image.get("url") if isinstance(image, dict) else image
         if not isinstance(url, str):
-            continue
+            raise ProviderHTTPError(400, "image part has no usable URL", retryable=False)
         header, sep, data = url.partition(",")
         if url.startswith("data:") and sep and header.endswith(";base64"):
             mime_type = header[len("data:") : -len(";base64")] or "image/png"

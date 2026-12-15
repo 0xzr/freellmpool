@@ -566,6 +566,8 @@ def test_gemini_contents_send_inline_images_and_refuse_remote_ones():
             [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://x/y.png"}}]}]
         )
     assert not exc_info.value.retryable
+    with pytest.raises(ProviderHTTPError):  # an image part with no URL is not skipped
+        C._to_gemini_contents([{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}])
     # Plain text is unchanged, including an empty string.
     assert C._to_gemini_contents([{"role": "user", "content": ""}])[1][0]["parts"] == [{"text": ""}]
 

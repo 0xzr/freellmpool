@@ -84,18 +84,30 @@ def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
                 )
             elif t == "tool_result":
                 rc = b.get("content")
-                rc = _flatten_text(rc) if isinstance(rc, list) else rc
+                result_images: list[dict[str, Any]] = []
+                if isinstance(rc, list):
+                    result_images = [
+                        _image_part(x.get("source"))
+                        for x in rc
+                        if isinstance(x, dict) and x.get("type") == "image"
+                    ]
+                    rc = _flatten_text(rc)
+                result_text = "" if rc is None else str(rc)
+                if result_images:
+                    # Chat tool messages carry text only, so the images ride in
+                    # the user message that follows the tool results.
+                    image_parts.extend(result_images)
+                    note = "[the tool returned an image; it is attached to the next message]"
+                    result_text = f"{result_text}\n{note}" if result_text else note
                 tool_results.append(
                     {
                         "role": "tool",
                         "tool_call_id": b.get("tool_use_id") or "toolu_0",
-                        "content": "" if rc is None else str(rc),
+                        "content": result_text,
                     }
                 )
             elif t == "image":
-                image = _image_part(b.get("source"))
-                if image is not None:
-                    image_parts.append(image)
+                image_parts.append(_image_part(b.get("source")))
         if role == "assistant":
             msg: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts) or None}
             if tool_calls:
@@ -138,17 +150,24 @@ def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _image_part(source: Any) -> dict[str, Any] | None:
-    """An Anthropic image source as an OpenAI ``image_url`` content part."""
-    if not isinstance(source, dict):
-        return None
-    if source.get("type") == "base64":
-        media_type, data = source.get("media_type"), source.get("data")
-        if isinstance(media_type, str) and isinstance(data, str) and data:
-            return {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{data}"}}
-    elif source.get("type") == "url" and isinstance(source.get("url"), str):
-        return {"type": "image_url", "image_url": {"url": source["url"]}}
-    return None
+def _image_part(source: Any) -> dict[str, Any]:
+    """An Anthropic image source as an OpenAI ``image_url`` content part.
+
+    Raises ``ValueError`` (a 400 for the client) for a source the pool cannot
+    pass on, such as a Files API reference, instead of dropping the image."""
+    if isinstance(source, dict):
+        if source.get("type") == "base64":
+            media_type, data = source.get("media_type"), source.get("data")
+            if isinstance(media_type, str) and isinstance(data, str) and data:
+                return {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{data}"}}
+        elif source.get("type") == "url" and isinstance(source.get("url"), str):
+            return {"type": "image_url", "image_url": {"url": source["url"]}}
+    kind = source.get("type") if isinstance(source, dict) else None
+    raise ValueError(
+        f"unsupported image source {kind!r}; send a base64 or url image source"
+        if isinstance(kind, str) and len(kind) <= 40
+        else "unsupported image source; send a base64 or url image source"
+    )
 
 
 def _tool_choice(choice: Any) -> Any:

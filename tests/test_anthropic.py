@@ -307,3 +307,107 @@ def test_image_blocks_are_kept_and_mark_the_request_as_vision():
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
     ]
     assert FEATURE_VISION in required_features(chat["messages"])
+
+
+def test_tool_result_images_are_kept_after_the_tool_results():
+    from freellmpool.anthropic_shim import request_to_chat
+    from freellmpool.conformance import FEATURE_VISION, required_features
+
+    chat = request_to_chat(
+        {
+            "messages": [
+                {"role": "user", "content": "take a screenshot"},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "t1", "name": "shot", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "content": [
+                                {
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "image/png",
+                                        "data": "AAAA",
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                },
+            ]
+        }
+    )
+    roles = [m["role"] for m in chat["messages"]]
+    assert roles == ["user", "assistant", "tool", "user"]
+    tool, follow_up = chat["messages"][2], chat["messages"][3]
+    assert tool["tool_call_id"] == "t1"
+    assert "image" in tool["content"]
+    assert follow_up["content"] == [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    ]
+    assert FEATURE_VISION in required_features(chat["messages"])
+
+
+def test_tool_result_text_is_unchanged_without_images():
+    from freellmpool.anthropic_shim import request_to_chat
+
+    chat = request_to_chat(
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "content": [{"type": "text", "text": "42"}],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    assert chat["messages"] == [{"role": "tool", "tool_call_id": "t1", "content": "42"}]
+
+
+@pytest.mark.parametrize("route", ["/v1/messages", "/v1/messages/count_tokens"])
+def test_unsupported_image_source_is_a_400_not_a_silent_drop(providers, env, quota, route):
+    from freellmpool.proxy import serve
+
+    pool = Pool(
+        providers, quota=quota, env=env, post=make_post({}), stream_post=make_stream_post({})
+    )
+    httpd = serve(pool, host="127.0.0.1", port=0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            _post(
+                base + route,
+                {
+                    "model": "claude-x",
+                    "max_tokens": 20,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image", "source": {"type": "file", "file_id": "file_1"}},
+                                {"type": "text", "text": "what is this?"},
+                            ],
+                        }
+                    ],
+                },
+            )
+        status, body = exc_info.value.code, json.load(exc_info.value)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert status == 400
+    assert body["type"] == "error"
+    assert "image source" in body["error"]["message"]
