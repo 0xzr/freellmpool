@@ -10,6 +10,29 @@ from freellmpool.models import Model, Provider
 from freellmpool.quota import QuotaStore
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _isolated_home(tmp_path_factory):
+    """Run the suite against an empty home directory, as CI does.
+
+    Every default state path (config.toml, keys, quota, stats, route health,
+    cache) lives under ``~/.config/freellmpool``. Without this, a test that
+    builds a Pool without its own store reads the developer's real keys and
+    writes test counters into their real quota file. Tests that need a
+    specific home still set ``HOME`` themselves.
+    """
+    import os
+
+    home = tmp_path_factory.mktemp("home")
+    patch = pytest.MonkeyPatch()
+    patch.setenv("HOME", str(home))
+    patch.delenv("XDG_CONFIG_HOME", raising=False)
+    for name in list(os.environ):
+        if name.startswith("FREELLMPOOL_"):
+            patch.delenv(name)
+    yield home
+    patch.undo()
+
+
 @pytest.fixture
 def providers() -> list[Provider]:
     return [
