@@ -1080,20 +1080,26 @@ def _multipart_once(
     # can carry a transcript. Anything else (truncated JSON, an HTML page) has no
     # "text", so transcribe() treats it as a failed provider and fails over.
     body: Any = {}
-    if "application/json" in ctype:
+    media_type = ctype.split(";", 1)[0].strip().lower()
+    if media_type == "application/json" or media_type.endswith("+json"):
         try:
             body = json.loads(raw) if raw else {}
         except (json.JSONDecodeError, ValueError):
             body = {}
         if not isinstance(body, dict):  # provider returned a JSON list/scalar
             body = {}
-    elif data.get("response_format") in _PLAIN_TRANSCRIPT_FORMATS and "html" not in ctype.lower():
+    elif (
+        data.get("response_format") in _PLAIN_TRANSCRIPT_FORMATS
+        and media_type in _PLAIN_TRANSCRIPT_TYPES
+    ):
         body = {"text": text}
     return HTTPResult(status=status, body=body, text=text, headers=response_headers)
 
 
-# Transcription formats a provider answers with a plain-text body, not JSON.
+# Transcription formats a provider answers with a plain-text body, not JSON,
+# and the media types such a body may come with (none at all from bare servers).
 _PLAIN_TRANSCRIPT_FORMATS = frozenset({"text", "srt", "vtt"})
+_PLAIN_TRANSCRIPT_TYPES = frozenset({"", "text/plain", "text/vtt", "text/srt", "application/x-subrip"})
 
 
 def transcribe(

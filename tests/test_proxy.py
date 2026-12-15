@@ -2920,3 +2920,57 @@ def test_a_catalog_model_named_like_a_frontier_model_is_not_rerouted(quota, path
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_audio_transcription_verbose_json_keeps_the_provider_fields(providers, env, quota):
+    from freellmpool.client import HTTPResult
+    from freellmpool.models import Model, Provider
+
+    verbose = {
+        "task": "transcribe",
+        "language": "english",
+        "duration": 1.5,
+        "text": "hi there",
+        "segments": [{"id": 0, "start": 0.0, "end": 1.5, "text": "hi there"}],
+    }
+
+    def fake_mp(url, headers, files, data, timeout):
+        assert data["response_format"] == "verbose_json"
+        return HTTPResult(status=200, body=verbose, text="")
+
+    tr = Provider(
+        id="groq",
+        label="Groq",
+        adapter="openai",
+        base_url="https://api.groq.com/openai/v1",
+        key_env="GROQ_API_KEY",
+        models=(Model("whisper-large-v3-turbo"),),
+    )
+    pool = Pool(
+        providers,
+        quota=quota,
+        env={**env, "GROQ_API_KEY": "x"},
+        transcribers=[tr],
+        transcribe_post=fake_mp,
+    )
+    httpd, base = _serve(pool)
+    try:
+        body = _multipart_audio("BOUND9", b"RIFF\x00fakeaudio")
+        body = body.replace(
+            b"--BOUND9--",
+            b'--BOUND9\r\nContent-Disposition: form-data; name="response_format"\r\n\r\n'
+            b"verbose_json\r\n--BOUND9--",
+        )
+        req = urllib.request.Request(
+            base + "/v1/audio/transcriptions",
+            data=body,
+            headers={"Content-Type": "multipart/form-data; boundary=BOUND9"},
+        )
+        with urllib.request.urlopen(req) as resp:  # noqa: S310
+            d = json.load(resp)
+        assert d["text"] == "hi there"
+        assert d["language"] == "english" and d["duration"] == 1.5
+        assert d["segments"] == verbose["segments"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

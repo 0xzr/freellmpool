@@ -1242,7 +1242,10 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 self.end_headers()
                 self.wfile.write(payload)
             else:
-                self._send(200, _to_transcription_response(reply))
+                self._send(
+                    200,
+                    _to_transcription_response(reply, verbose=response_format == "verbose_json"),
+                )
 
         def _resolve(
             self,
@@ -2132,11 +2135,26 @@ def _to_embeddings_response(reply: Any, *, encoding_format: str = "float") -> di
     }
 
 
-def _to_transcription_response(reply: Any) -> dict[str, Any]:
-    return {
-        "text": reply.text,
-        "x_freellmpool": {"provider": reply.provider_id, "model": reply.model},
-    }
+def _to_transcription_response(reply: Any, *, verbose: bool = False) -> dict[str, Any]:
+    """OpenAI transcription JSON. ``verbose_json`` keeps the provider's language,
+    duration, segments and words when they have the documented types."""
+    response: dict[str, Any] = {"text": reply.text}
+    raw = reply.raw if verbose and isinstance(reply.raw, dict) else {}
+    for key, kind in _VERBOSE_TRANSCRIPTION_FIELDS.items():
+        value = raw.get(key)
+        if isinstance(value, kind) and not isinstance(value, bool):
+            response[key] = value
+    response["x_freellmpool"] = {"provider": reply.provider_id, "model": reply.model}
+    return response
+
+
+_VERBOSE_TRANSCRIPTION_FIELDS: dict[str, Any] = {
+    "task": str,
+    "language": str,
+    "duration": (int, float),
+    "segments": list,
+    "words": list,
+}
 
 
 def _parse_multipart_form(content_type: str, body: bytes) -> dict[str, Any]:

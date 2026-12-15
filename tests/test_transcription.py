@@ -257,6 +257,9 @@ def _mock_multipart(monkeypatch, status, content_type, raw):
         ("text/html; charset=utf-8", b"<html>sign in</html>", "json"),  # an HTML page
         ("text/plain", b"hello", "json"),  # plain text when JSON was asked for
         ("text/html", b"<html>sign in</html>", "text"),  # HTML is never a transcript
+        ("application/problem+json", b'{"title":"quota"}', "text"),  # an error object
+        ("application/octet-stream", b"\xff\xfe\x00", "text"),  # binary, not text
+        ("Application/JSON; charset=utf-8", b'{"error":"x"}', "text"),  # JSON, no text
     ],
 )
 def test_malformed_transcription_success_is_a_failed_provider(
@@ -282,6 +285,8 @@ def test_malformed_transcription_success_is_a_failed_provider(
         ("text/plain; charset=utf-8", b"hello there\n", "text", "hello there"),
         ("text/vtt", b"WEBVTT\n\n00:00.000 --> 00:01.000\nhi", "vtt", "WEBVTT"),
         ("application/json", b'{"text":"json anyway"}', "text", "json anyway"),
+        ("Application/JSON", b'{"text":"mixed case"}', "json", "mixed case"),
+        ("", b"bare server text", "text", "bare server text"),
     ],
 )
 def test_real_transcription_responses_are_accepted(
