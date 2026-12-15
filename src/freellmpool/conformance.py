@@ -193,19 +193,22 @@ class ConformanceStore:
         self.path = Path(path) if path is not None else default_conformance_path()
         self._lock = threading.Lock()
 
-    def _load(self) -> dict[str, Any]:
+    def _load(self, *, for_write: bool = False) -> dict[str, Any]:
+        """Missing or malformed state reads as empty. A failed read does too,
+        except ``for_write``: then it raises, so a save never replaces
+        evidence that could not be read."""
         try:
             if self.path.stat().st_size > _MAX_BYTES:
                 return _empty_state()
             with self.path.open("r", encoding="utf-8") as handle:
                 return _clean_state(json.load(handle))
-        except (
-            FileNotFoundError,
-            OSError,
-            ValueError,
-            json.JSONDecodeError,
-            RecursionError,
-        ):
+        except FileNotFoundError:
+            return _empty_state()
+        except OSError:
+            if for_write:
+                raise
+            return _empty_state()
+        except (ValueError, RecursionError):  # JSONDecodeError, bad UTF-8
             return _empty_state()
 
     @contextlib.contextmanager
@@ -280,7 +283,7 @@ class ConformanceStore:
             raise ValueError("invalid conformance timestamp")
         key = f"{provider.id}/{model}"
         with self._lock, self._file_lock():
-            state = self._load()
+            state = self._load(for_write=True)
             targets = state["targets"]
             raw = targets.get(key)
             fingerprint = target_fingerprint(provider, model)

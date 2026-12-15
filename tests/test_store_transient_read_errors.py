@@ -11,7 +11,10 @@ from pathlib import Path
 
 import pytest
 
+from freellmpool.conformance import ConformanceStore
+from freellmpool.models import Model, Provider
 from freellmpool.quota import QuotaStore
+from freellmpool.route_health import RouteHealthStore
 from freellmpool.stats import StatsStore
 
 _DAY = "2026-06-02"
@@ -131,3 +134,41 @@ def test_malformed_files_are_still_quarantined(tmp_path):
     StatsStore(stats_path, flush_every=1).add(requests=1)
     assert stats_path.with_suffix(".json.corrupt").read_text(encoding="utf-8") == "[1, 2]"
     assert json.loads(stats_path.read_text(encoding="utf-8"))["requests"] == 1
+
+
+def test_route_health_keeps_cooldowns_on_read_error(tmp_path, monkeypatch):
+    path = tmp_path / "route_health.json"
+    first = RouteHealthStore(path=path, clock=lambda: 100.0, failure_threshold=1)
+    first.record_failure("alpha/m", "rate_limit", retry_after=600)
+    assert not first.allow("alpha/m")
+    before = path.read_text(encoding="utf-8")
+
+    second = RouteHealthStore(path=path, clock=lambda: 100.0, failure_threshold=1)
+    with _unreadable(monkeypatch, path):
+        assert second.acquire_many(("beta/m",)) is not None
+
+    assert path.read_text(encoding="utf-8") == before
+    assert not list(tmp_path.glob("*.corrupt"))
+    assert not second.allow("alpha/m")
+
+
+def test_conformance_record_keeps_evidence_on_read_error(tmp_path, monkeypatch):
+    path = tmp_path / "conformance.json"
+    store = ConformanceStore(path)
+    provider = Provider(
+        id="groq",
+        label="groq",
+        adapter="openai",
+        base_url="https://groq.test/v1",
+        auth="none",
+        models=(Model("m1"), Model("m2")),
+    )
+    store.record(provider, "m1", "tools", status="unsupported", classification="no_tools")
+    before = path.read_text(encoding="utf-8")
+
+    with _unreadable(monkeypatch, path), pytest.raises(OSError):
+        store.record(provider, "m2", "chat", status="pass", classification="ok")
+
+    assert path.read_text(encoding="utf-8") == before
+    store.record(provider, "m2", "chat", status="pass", classification="ok")
+    assert set(store.snapshot()["targets"]) == {"groq/m1", "groq/m2"}

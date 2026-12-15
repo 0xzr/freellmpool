@@ -645,7 +645,9 @@ class RouteHealthStore:
             self._future_top_level = {}
             self._quarantine_on_write = False
             return {}
-        except (OSError, ValueError, UnicodeError):
+        # Any other OSError propagates: callers fall back to the last state
+        # they read instead of replacing a file they could not read.
+        except (ValueError, UnicodeError):
             self._quarantine_on_write = self.path.exists()
             return {}
         if not isinstance(data, dict) or data.get("version") != _VERSION:
