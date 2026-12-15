@@ -89,8 +89,9 @@ _EARLY_FINISH = {
 
 
 def _stream_error(event: dict[str, Any], choice: object) -> str | None:
-    """The failure a stream event reports, or None: a top-level or choice-level
-    ``error`` (any non-null value, even ``{}``) or ``finish_reason: "error"``."""
+    """The failure a stream event or completion body reports, or None: a
+    top-level or choice-level ``error`` (any non-null value, even ``{}``) or
+    ``finish_reason: "error"``."""
     choice = choice if isinstance(choice, dict) else {}
     for error in (event.get("error"), choice.get("error")):
         if error is not None and error is not False:
@@ -150,6 +151,10 @@ def _openai_reply(provider: Any, model: str, body: dict[str, Any]) -> Reply:
         raise ProviderHTTPError(502, "no choices in response", retryable=True)
     if not isinstance(choices[0], dict):
         raise ProviderHTTPError(502, "malformed choice in response", retryable=True)
+    error = _stream_error(body, choices[0])
+    if error is not None:
+        # Same rule as streams: an explicit error means the content is partial.
+        raise ProviderHTTPError(502, f"upstream error: {error[:200]}", retryable=True)
     message = choices[0].get("message") or {}
     if not isinstance(message, dict):
         raise ProviderHTTPError(502, "malformed message in response", retryable=True)

@@ -588,3 +588,28 @@ def test_stream_error_events_fail_even_when_empty_or_choice_level(event):
 @pytest.mark.parametrize("raw", ["²", "9" * 4301, "12a", " 42 "])
 def test_token_count_never_raises_on_digit_like_strings(raw):
     assert C._token_count(raw) == (42 if raw == " 42 " else None)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"choices": [{"message": {"content": "partial"}, "finish_reason": "error"}]},
+        {"choices": [{"message": {"content": "partial"}, "error": {"message": "boom"}}]},
+        {"choices": [{"message": {"content": "partial"}}], "error": {"message": "boom"}},
+    ],
+)
+def test_buffered_reply_with_an_explicit_error_is_a_retryable_failure(body):
+    provider = Provider(
+        id="p", label="P", adapter="openai", base_url="https://p.test/v1", auth="none", models=()
+    )
+    with pytest.raises(ProviderHTTPError) as exc_info:
+        C._openai_reply(provider, "m", body)
+    assert exc_info.value.retryable
+
+
+def test_buffered_reply_with_a_null_error_field_is_fine():
+    provider = Provider(
+        id="p", label="P", adapter="openai", base_url="https://p.test/v1", auth="none", models=()
+    )
+    body = {"choices": [{"message": {"content": "ok"}, "error": None}], "error": None}
+    assert C._openai_reply(provider, "m", body).text == "ok"
