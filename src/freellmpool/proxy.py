@@ -972,15 +972,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 self._anthropic_error(413, str(exc), "context_length_exceeded")
                 return
             except AllProvidersExhausted as exc:
-                client_status = getattr(exc, "client_status", None)
-                if isinstance(client_status, int) and 400 <= client_status < 500:
-                    self._anthropic_error(
-                        client_status,
-                        getattr(exc, "client_message", None) or str(exc),
-                        "invalid_request_error",
-                    )
-                else:
-                    self._anthropic_error(502, str(exc), "all_providers_exhausted")
+                self._anthropic_error(*_exhausted_error(exc))
                 return
             choice = req.get("tool_choice")
             if isinstance(choice, dict) and choice.get("disable_parallel_tool_use") is True:
@@ -1183,15 +1175,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 self._error(503, str(exc), "no_providers")
                 return
             except AllProvidersExhausted as exc:
-                client_status = getattr(exc, "client_status", None)
-                if isinstance(client_status, int) and 400 <= client_status < 500:
-                    self._error(
-                        client_status,
-                        getattr(exc, "client_message", None) or str(exc),
-                        "invalid_request_error",
-                    )
-                else:
-                    self._error(502, str(exc), "all_providers_exhausted")
+                self._error(*_exhausted_error(exc))
                 return
             self._send(200, _to_embeddings_response(reply, encoding_format=encoding_format))
 
@@ -1245,15 +1229,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 self._error(503, str(exc), "no_providers")
                 return
             except AllProvidersExhausted as exc:
-                client_status = getattr(exc, "client_status", None)
-                if isinstance(client_status, int) and 400 <= client_status < 500:
-                    self._error(
-                        client_status,
-                        getattr(exc, "client_message", None) or str(exc),
-                        "invalid_request_error",
-                    )
-                else:
-                    self._error(502, str(exc), "all_providers_exhausted")
+                self._error(*_exhausted_error(exc))
                 return
             if response_format == "text":
                 payload = reply.text.encode("utf-8")
@@ -1329,18 +1305,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             except ContextWindowExceeded as exc:
                 self._error(413, str(exc), "context_length_exceeded")
             except AllProvidersExhausted as exc:
-                # If the pool failed because the request itself was rejected as a
-                # client error (non-retryable 4xx), surface that real status instead
-                # of a misleading generic 502.
-                cs = getattr(exc, "client_status", None)
-                if isinstance(cs, int) and 400 <= cs < 500:
-                    self._error(
-                        cs,
-                        getattr(exc, "client_message", None) or str(exc),
-                        "invalid_request_error",
-                    )
-                else:
-                    self._error(502, str(exc), "all_providers_exhausted")
+                self._error(*_exhausted_error(exc))
             except FreeLLMPoolError as exc:  # pragma: no cover - defensive
                 self._error(500, str(exc), "freellmpool_error")
             return None
@@ -1537,15 +1502,11 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 )
                 meta = next(gen)  # provider/model chosen, or raises before any bytes
             except (NoProvidersConfigured, AllProvidersExhausted, StopIteration) as exc:
-                client_status = getattr(exc, "client_status", None)
-                if isinstance(client_status, int) and 400 <= client_status < 500:
+                rejection = _client_rejection(exc)
+                if rejection is not None:
                     # The provider rejected the request itself: return that
                     # error rather than sending the same request again buffered.
-                    self._error(
-                        client_status,
-                        getattr(exc, "client_message", None) or str(exc),
-                        "invalid_request_error",
-                    )
+                    self._error(*rejection, "invalid_request_error")
                     return
                 # Otherwise nothing is sent yet, so fall back to a buffered
                 # completion, as Messages and Responses do. It also tries routes
@@ -1920,9 +1881,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                     self.wfile.write(block.encode())
                 self.wfile.flush()
                 return True
-            except (BrokenPipeError, ConnectionResetError):  # pragma: no cover
-                return False
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - a client hang-up, or a generator error
                 # Headers (200 event-stream) are already sent. A generator error must
                 # NOT bubble to do_POST, which would write an HTTP status line into the
                 # middle of the open stream. Stop writing and let the (Connection:
@@ -1931,6 +1890,23 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 return False
 
     return Handler
+
+
+def _client_rejection(exc: BaseException) -> tuple[int, str] | None:
+    """Status and message when the pool failed because a provider rejected the
+    request itself (a non-retryable 4xx): that error is the honest answer."""
+    status = getattr(exc, "client_status", None)
+    if isinstance(status, int) and 400 <= status < 500:
+        return status, getattr(exc, "client_message", None) or str(exc)
+    return None
+
+
+def _exhausted_error(exc: AllProvidersExhausted) -> tuple[int, str, str]:
+    """HTTP status, message and error type for a pool that could not answer."""
+    rejection = _client_rejection(exc)
+    if rejection is not None:
+        return (*rejection, "invalid_request_error")
+    return 502, str(exc), "all_providers_exhausted"
 
 
 def _parse_model(requested: object, providers: Iterable[Provider]) -> Any:
