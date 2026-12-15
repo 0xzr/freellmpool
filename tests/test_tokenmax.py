@@ -73,3 +73,14 @@ def test_rainbow_throb_non_tty_is_plain(capsys):
     err = capsys.readouterr().err
     assert "X" in err
     assert "\033[" not in err  # no ANSI color codes when piped
+
+
+def test_select_targets_rejects_invalid_max_models(providers, env, quota):
+    """A supplied but invalid limit must never widen the swarm to the whole pool."""
+    import pytest
+
+    pool = _pool(providers, env, quota)
+    for bad in ("two", "3", True, 0, -1, 2.5, float("nan"), [2]):
+        with pytest.raises(ValueError, match="max_models must be a positive integer"):
+            tokenmax.select_targets(pool, MSGS, max_models=bad)
+    assert len(tokenmax.select_targets(pool, MSGS, max_models=2.0)[0]) == 2

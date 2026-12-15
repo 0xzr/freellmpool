@@ -458,6 +458,23 @@ def test_cli_tokenmax_synthesizes_by_default(providers, env, quota, monkeypatch,
     assert "SYNTHESIS" in out  # the verdict is produced unless --no-synthesize
 
 
+def test_cli_tokenmax_rejects_nonpositive_max_models(providers, env, quota, monkeypatch, capsys):
+    from helpers import make_post
+
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    post = make_post({})
+    pool = Pool(providers, quota=quota, env=env, post=post)
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    for bad in ("0", "-1"):
+        assert main(["tokenmax", "hi", "--no-synthesize", "--max-models", bad]) == 3
+        assert "--max-models must be a positive integer" in capsys.readouterr().err
+    assert post.calls == []
+
+
 def test_cli_ask_passes_timeout(monkeypatch, capsys):
     from freellmpool.cli import main
     from freellmpool.router import Pool

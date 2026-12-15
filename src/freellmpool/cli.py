@@ -237,8 +237,16 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
     swarm. By default its returned answers are synthesized into one answer. The
     genuine rainbow animation runs on a real terminal.
     """
-    from .tokenmax import HARD_CAP, RAINBOW_BANNER, RainbowThrob, fan_out, select_targets
+    from .tokenmax import RAINBOW_BANNER, RainbowThrob, fan_out, parse_max_models, select_targets
 
+    try:
+        max_models = parse_max_models(args.max_models)
+    except ValueError:
+        print(
+            f"freellmpool: --max-models must be a positive integer, got {args.max_models}",
+            file=sys.stderr,
+        )
+        return 3
     stdin = _read_stdin()
     prompt = args.prompt or ""
     if stdin:
@@ -289,17 +297,14 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
         headroom_targets = targets_with_declared_headroom(candidates, snapshot)
         if headroom_targets:
             candidates = headroom_targets
-        max_models = args.max_models
-        if max_models is None:
-            max_models = WISE_TOKENMAX_DEFAULT_MODELS
-        limit = max(1, min(HARD_CAP, int(max_models)))
+        limit = WISE_TOKENMAX_DEFAULT_MODELS if max_models is None else max_models
         picks = candidates[:limit]
         n_providers = len({target.provider.id for target in picks})
     else:
         if routing_for_mode is None:
-            picks, n_providers = select_targets(pool, msgs, args.max_models)
+            picks, n_providers = select_targets(pool, msgs, max_models)
         else:
-            picks, n_providers = select_targets(pool, msgs, args.max_models, routing=routing_for_mode)
+            picks, n_providers = select_targets(pool, msgs, max_models, routing=routing_for_mode)
     if not picks:
         print("freellmpool: no models available to blast", file=sys.stderr)
         return 3

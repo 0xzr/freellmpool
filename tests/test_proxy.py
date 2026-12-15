@@ -861,6 +861,15 @@ def test_tokenmax_requires_prompt(server):
     assert exc.value.code == 400
 
 
+def test_tokenmax_rejects_invalid_max_models(server):
+    """A typo'd limit is a 400, never a silent fan-out to every eligible target."""
+    for bad in ("two", True, 0, -1):
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            _post_json(server + "/tokenmax", {"prompt": "hi", "max_models": bad})
+        assert exc.value.code == 400
+        assert b"max_models must be a positive integer" in exc.value.read()
+
+
 def test_status_has_tokenmax_field_idle(server):
     with urllib.request.urlopen(server + "/status") as resp:  # noqa: S310
         s = json.load(resp)

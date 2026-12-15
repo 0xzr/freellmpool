@@ -979,3 +979,21 @@ def test_tools_call_recipe_path_outside_project_root_is_rejected(
     assert resp["result"]["isError"] is False
     assert any("INSIDE_MARKER" in str(body) for body in sent)
     assert not any("OUTSIDE_MARKER" in str(body) for body in sent)
+
+
+@pytest.mark.parametrize("bad", ["two", True, 0, -1])
+def test_tokenmax_rejects_invalid_max_models(providers, env, quota, bad):
+    post = make_post({})
+    pool = _pool(providers, env, quota, post=post)
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {"name": "tokenmax", "arguments": {"prompt": "hi", "max_models": bad}},
+        },
+    )
+    assert resp["result"]["isError"] is True
+    assert "max_models must be a positive integer" in resp["result"]["content"][0]["text"]
+    assert post.calls == []  # nothing was sent to any provider

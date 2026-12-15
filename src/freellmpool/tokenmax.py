@@ -81,6 +81,21 @@ class RainbowThrob:
             sys.stderr.flush()
 
 
+def parse_max_models(value: Any) -> int | None:
+    """Validate a caller-supplied fan-out limit; ``None`` (omitted) means "use the default".
+
+    Raises ``ValueError`` for anything that is not a positive whole number, so a typo
+    such as ``"two"`` or ``0`` can never widen the swarm to the whole eligible pool.
+    """
+    if value is None:
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"max_models must be a positive integer, got {value!r}")
+    return min(HARD_CAP, value)
+
+
 def select_targets(
     pool: Pool,
     messages: list[dict[str, Any]],
@@ -96,20 +111,15 @@ def select_targets(
     CLI wise mode can narrow it further.
 
     Returns ``(picks, n_providers)``. ``max_models`` can only lower the count; the
-    automatically eligible set is always capped at :data:`HARD_CAP` (256).
+    automatically eligible set is always capped at :data:`HARD_CAP` (256). An invalid
+    ``max_models`` raises ``ValueError`` (see :func:`parse_max_models`).
     """
+    requested = parse_max_models(max_models)
     by_provider: dict[str, list[Any]] = {}
     for t in pool.rank_targets(messages, routing=routing):
         by_provider.setdefault(t.provider.id, []).append(t)
     interleaved = [t for tier in itertools.zip_longest(*by_provider.values()) for t in tier if t]
-    default_limit = min(len(interleaved), HARD_CAP)
-    if max_models is None:
-        limit = default_limit
-    else:
-        try:
-            limit = max(1, min(HARD_CAP, int(max_models)))
-        except (TypeError, ValueError):
-            limit = default_limit
+    limit = min(len(interleaved), HARD_CAP) if requested is None else requested
     picks = interleaved[:limit]
     n_providers = len({t.provider.id for t in picks})
     return picks, n_providers

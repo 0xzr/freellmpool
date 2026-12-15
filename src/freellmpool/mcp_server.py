@@ -773,7 +773,10 @@ def _tool_tokenmax(pool: Pool, args: dict[str, Any], notify: Any = None) -> dict
         return _text("'prompt' is required", is_error=True)
     max_tokens = _max_tokens(args.get("max_tokens"), 350)
     msgs = _messages(args.get("system"), prompt)
-    picks, n_providers = select_targets(pool, msgs, args.get("max_models"))
+    try:
+        picks, n_providers = select_targets(pool, msgs, args.get("max_models"))
+    except ValueError as exc:
+        return _text(str(exc), is_error=True)
     if not picks:
         return _text("no providers configured", is_error=True)
 

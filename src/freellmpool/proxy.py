@@ -851,7 +851,11 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             except (TypeError, ValueError):
                 max_tokens = 350
 
-            picks, n_providers = _tm.select_targets(pool, msgs, req.get("max_models"))
+            try:
+                picks, n_providers = _tm.select_targets(pool, msgs, req.get("max_models"))
+            except ValueError as exc:
+                self._error(400, str(exc), "invalid_request_error")
+                return
             if not picks:
                 self._error(503, "no providers configured", "no_providers")
                 return
