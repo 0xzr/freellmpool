@@ -1142,3 +1142,27 @@ def test_a_run_stops_once_the_shared_daily_allowance_is_used_up(tmp_path):
     assert calls == ["model-1:free"]
     assert list(results) == [FEATURE_CHAT]
     assert quota.used("openrouter", "model-1:free") == 1
+
+
+def test_a_pool_reads_an_env_less_store_under_its_own_account(tmp_path):
+    """A store passed to Pool without an environment reads evidence recorded for
+    the pool's Cloudflare account, and stays unbound for other pools."""
+    from freellmpool.router import Target
+
+    provider = _cloudflare_provider()
+    target = Target(provider, "m", 0)
+    path = tmp_path / "conformance.json"
+    ConformanceStore(path, env={"CLOUDFLARE_ACCOUNT_ID": "acct-1"}).record(
+        provider, "m", FEATURE_TOOLS, status=STATUS_UNSUPPORTED, classification="unsupported"
+    )
+    shared = ConformanceStore(path)
+
+    same = Pool([provider], env={"CLOUDFLARE_ACCOUNT_ID": "acct-1"}, conformance=shared)
+    other = Pool([provider], env={"CLOUDFLARE_ACCOUNT_ID": "acct-2"}, conformance=shared)
+
+    assert same.conformance is not None and other.conformance is not None
+    assert same.conformance.eligible_targets([target], {FEATURE_TOOLS}) == []
+    assert other.conformance.eligible_targets([target], {FEATURE_TOOLS}) == [target]
+    assert shared.env is None
+    bound = ConformanceStore(path, env={"CLOUDFLARE_ACCOUNT_ID": "acct-1"})
+    assert Pool([provider], env={}, conformance=bound).conformance is bound

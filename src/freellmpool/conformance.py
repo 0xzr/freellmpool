@@ -8,6 +8,7 @@ never persisted.
 from __future__ import annotations
 
 import contextlib
+import copy
 import functools
 import hashlib
 import json
@@ -209,6 +210,18 @@ class ConformanceStore:
         self.path = Path(path) if path is not None else default_conformance_path(env)
         self.env = env
         self._lock = threading.Lock()
+
+    def bound_to(self, env: dict[str, str]) -> ConformanceStore:
+        """This store reading and recording under ``env``'s endpoints.
+
+        A store made without ``env`` comes back as a copy sharing its file and
+        lock, so binding it for one pool leaves it unchanged for any other.
+        """
+        if self.env is not None:
+            return self
+        bound = copy.copy(self)
+        bound.env = env
+        return bound
 
     def _load(self, *, for_write: bool = False) -> dict[str, Any]:
         """Missing or malformed state reads as empty. A failed read does too,

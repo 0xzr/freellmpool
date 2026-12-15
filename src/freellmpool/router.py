@@ -469,7 +469,9 @@ class Pool:
         self._clock = clock or time.monotonic
         self.metrics = metrics or Metrics()
         self.route_health = route_health
-        self.conformance = conformance
+        # Evidence is per endpoint (a Cloudflare account id is part of one), so a
+        # store passed in without an environment reads under this pool's.
+        self.conformance = conformance.bound_to(self.env) if conformance is not None else None
         # "fair"   — least-used provider first, then least-used model in provider.
         # "fast"   — lowest measured provider latency / failure penalty first.
         # "quality"— match prompt difficulty to model capability (benchmark-scored),
