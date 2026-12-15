@@ -269,7 +269,10 @@ def run_recipe(
     )
 
 
-def write_recipe_record(run: RecipeRun, *, store: Any = None) -> Any:
+def write_recipe_record(
+    run: RecipeRun, *, store: Any = None, metadata: dict[str, Any] | None = None
+) -> Any:
+    """Append the run record; ``metadata`` adds fields such as the job id and attempt."""
     from .artifacts import RunRecordStore
 
     store = store or RunRecordStore()
@@ -286,6 +289,7 @@ def write_recipe_record(run: RecipeRun, *, store: Any = None) -> Any:
             "recipe_version": run.recipe.version,
             "input_mode": run.recipe.input_mode,
             "output_mode": run.recipe.output_mode,
+            **(metadata or {}),
         },
     )
 

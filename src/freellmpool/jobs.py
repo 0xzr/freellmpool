@@ -743,6 +743,32 @@ def _execute_job(
     }
     if is_resumed:
         attempt_metadata["previous_event_seq"] = job.events[-1].seq
+        saved = (
+            _saved_run_record(record_store, job.job_id, job.attempt)
+            if job.kind == JOB_KIND_RECIPE
+            else None
+        )
+        if saved is not None:
+            # The crashed runner saved this attempt's result but died before
+            # journaling it: finish from the record instead of calling again.
+            try:
+                write_report(saved, "md", store=record_store)
+            except Exception:  # noqa: BLE001 - report is best-effort
+                pass
+            store._append_event_locked(
+                job_id=job.job_id,
+                event_type=JOB_EVENT_COMPLETED,
+                status=JOB_STATUS_COMPLETED,
+                spec=job.spec,
+                attempt=job.attempt,
+                attempt_metadata=job.attempt_metadata,
+                unless_terminal=True,
+                run_id=saved.run_id,
+                output=saved.output,
+                provider_id=saved.provider_id,
+                model=saved.model,
+            )
+            return JOB_STATUS_COMPLETED
     store._append_event_locked(
         job_id=job.job_id,
         event_type=JOB_EVENT_STARTED,
@@ -773,7 +799,11 @@ def _execute_job(
             refreshed_after = store.get(job.job_id)
             if refreshed_after is not None and refreshed_after.is_terminal:
                 return refreshed_after.status
-            record = recipes_module.write_recipe_record(result, store=record_store)
+            record = recipes_module.write_recipe_record(
+                result,
+                store=record_store,
+                metadata={"job_id": job.job_id, "job_attempt": attempt},
+            )
             try:
                 write_report(record, "md", store=record_store)
             except Exception:  # noqa: BLE001 - report is best-effort
@@ -829,6 +859,18 @@ def _execute_job(
         )
         return JOB_STATUS_FAILED
     return None  # pragma: no cover - defensive
+
+
+def _saved_run_record(record_store: Any, job_id: str, attempt: int) -> Any | None:
+    """The completed run record saved for this job attempt, if there is one."""
+    for record in reversed(record_store.records()):
+        if (
+            record.status == "completed"
+            and record.metadata.get("job_id") == job_id
+            and record.metadata.get("job_attempt") == attempt
+        ):
+            return record
+    return None
 
 
 def _execute_recipe_job(

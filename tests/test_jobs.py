@@ -108,7 +108,7 @@ def _fake_recipes_module(behaviour: Callable[[Job], _FakeRecipeRun] | None = Non
                 return behaviour(recipe)
             return _FakeRecipeRun(output=f"ran:{recipe.name}:{input_text}")
 
-        def write_recipe_record(self, run, *, store=None):
+        def write_recipe_record(self, run, *, store=None, metadata=None):
             s = store or RunRecordStore()
             return s.append_new(
                 kind="recipe",
@@ -413,7 +413,7 @@ def test_failed_jobs_preserve_error_and_do_not_block_others(tmp_path):
         return _FakeRecipeRun(output=f"ok:{recipe.name}:{input_text}")
 
     recipes.run_recipe = boom_recipe  # type: ignore[assignment]
-    recipes.write_recipe_record = lambda run, *, store=None: store.append_new(  # type: ignore[assignment]
+    recipes.write_recipe_record = lambda run, *, store=None, metadata=None: store.append_new(  # type: ignore[assignment]
         kind="recipe", title="t", prompt=run.prompt, output=run.output, recipe="pr-review"
     )
 
@@ -537,7 +537,7 @@ def test_max_failures_halts_after_n_consecutive(tmp_path):
 
     recipes = _fake_recipes_module()
     recipes.run_recipe = always_fail  # type: ignore[assignment]
-    recipes.write_recipe_record = lambda run, *, store=None: store.append_new(  # type: ignore[assignment]
+    recipes.write_recipe_record = lambda run, *, store=None, metadata=None: store.append_new(  # type: ignore[assignment]
         kind="recipe", title="t", prompt=run.prompt, output="unused", recipe="pr-review"
     )
 
@@ -587,7 +587,7 @@ def test_max_failures_one_aborts_immediately(tmp_path):
 
     recipes = _fake_recipes_module()
     recipes.run_recipe = always_fail  # type: ignore[assignment]
-    recipes.write_recipe_record = lambda run, *, store=None: store.append_new(  # type: ignore[assignment]
+    recipes.write_recipe_record = lambda run, *, store=None, metadata=None: store.append_new(  # type: ignore[assignment]
         kind="recipe", title="t", prompt=run.prompt, output="unused", recipe="pr-review"
     )
 
@@ -629,7 +629,7 @@ def test_max_failures_resets_after_success(tmp_path):
 
     recipes = _fake_recipes_module()
     recipes.run_recipe = maybe_fail  # type: ignore[assignment]
-    recipes.write_recipe_record = lambda run, *, store=None: store.append_new(  # type: ignore[assignment]
+    recipes.write_recipe_record = lambda run, *, store=None, metadata=None: store.append_new(  # type: ignore[assignment]
         kind="recipe", title="t", prompt=run.prompt, output=run.output, recipe="pr-review"
     )
 
@@ -908,7 +908,7 @@ def test_cli_jobs_run_returns_5_when_halted_by_max_failures(
 
     recipes = _fake_recipes_module()
     recipes.run_recipe = always_fail  # type: ignore[assignment]
-    recipes.write_recipe_record = lambda run, *, store=None: store.append_new(  # type: ignore[assignment]
+    recipes.write_recipe_record = lambda run, *, store=None, metadata=None: store.append_new(  # type: ignore[assignment]
         kind="recipe", title="t", prompt=run.prompt, output="unused", recipe="pr-review"
     )
 
@@ -1665,7 +1665,7 @@ def test_recipe_job_cancelled_during_execution_does_not_complete(tmp_path):
             store.cancel(job.job_id)
             return _FakeRecipeRun(output="ran-after-cancel")
 
-        def write_recipe_record(self, run, *, store=None):
+        def write_recipe_record(self, run, *, store=None, metadata=None):
             s = store or RunRecordStore()
             return s.append_new(
                 kind="recipe",
@@ -1723,7 +1723,7 @@ def test_recipe_job_cancelled_before_exception_does_not_fail(tmp_path):
             store.cancel(job.job_id)
             raise RuntimeError("provider exploded after cancel")
 
-        def write_recipe_record(self, run, *, store=None):
+        def write_recipe_record(self, run, *, store=None, metadata=None):
             s = store or RunRecordStore()
             return s.append_new(
                 kind="recipe",

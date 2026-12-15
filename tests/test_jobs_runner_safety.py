@@ -11,10 +11,12 @@ from freellmpool import jobs, recipes
 from freellmpool.artifacts import RunRecordStore
 from freellmpool.jobs import (
     JOB_EVENT_CANCELLED,
+    JOB_EVENT_COMPLETED,
     JOB_EVENT_QUEUED,
     JOB_EVENT_STARTED,
     JOB_KIND_ASK,
     JOB_KIND_RECIPE,
+    JOB_STATUS_COMPLETED,
     JOB_STATUS_PENDING,
     JobError,
     JobSpec,
@@ -180,3 +182,96 @@ def test_cancel_before_a_failure_is_recorded_is_counted_as_cancelled(tmp_path, m
         JOB_EVENT_STARTED,
         JOB_EVENT_CANCELLED,
     ]
+
+
+# ---- crash between saving a recipe record and journaling it ------------
+
+
+class _Crash(BaseException):
+    """Stands in for the runner process dying."""
+
+
+def test_recovery_completes_from_the_saved_run_record_without_calling_again(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "jobs.jsonl"
+    job_id = _add_recipe_job(path)
+    record_store = _record_store(tmp_path)
+    module = _RecipeModule()
+
+    def crash(*args: Any, **kwargs: Any) -> None:
+        raise _Crash
+
+    # The runner dies while writing the report, after the run record is saved.
+    monkeypatch.setattr(jobs, "write_report", crash)
+    with pytest.raises(_Crash):
+        run_pending_jobs(
+            JobStore(path),
+            pool_factory=object,
+            recipes_module=module,
+            record_store=record_store,
+        )
+    assert [event.event for event in JobStore(path).events()] == [
+        JOB_EVENT_QUEUED,
+        JOB_EVENT_STARTED,
+    ]
+    [saved] = record_store.records()
+
+    reports: list[str] = []
+    monkeypatch.setattr(
+        jobs, "write_report", lambda record, fmt, *, store: reports.append(record.run_id)
+    )
+    outcome = run_pending_jobs(
+        JobStore(path),
+        pool_factory=object,
+        recipes_module=module,
+        record_store=record_store,
+    )
+
+    assert module.calls == 1
+    assert [record.run_id for record in record_store.records()] == [saved.run_id]
+    assert [job.job_id for job in outcome.completed] == [job_id]
+    assert [event.event for event in JobStore(path).events()] == [
+        JOB_EVENT_QUEUED,
+        JOB_EVENT_STARTED,
+        JOB_EVENT_COMPLETED,
+    ]
+    final = JobStore(path).get(job_id)
+    assert final is not None
+    assert final.status == JOB_STATUS_COMPLETED
+    assert (final.run_id, final.output, final.attempt) == (saved.run_id, "answer", 1)
+    assert reports == [saved.run_id]
+    assert saved.metadata["job_id"] == job_id
+    assert saved.metadata["job_attempt"] == 1
+
+
+def test_a_saved_record_for_another_attempt_does_not_complete_the_job(tmp_path):
+    path = tmp_path / "jobs.jsonl"
+    job_id = _add_recipe_job(path)
+    store = JobStore(path)
+    job = store.get(job_id)
+    assert job is not None
+    record_store = _record_store(tmp_path)
+    run = recipes.RecipeRun(recipe=recipes.get_recipe("pr-review"), output="old")
+    recipes.write_recipe_record(
+        run, store=record_store, metadata={"job_id": job_id, "job_attempt": 1}
+    )
+    # Attempt 2 was started and stranded before it saved anything.
+    for attempt in (1, 2):
+        store._append_event_locked(
+            job_id=job_id,
+            event_type=JOB_EVENT_STARTED,
+            status="running",
+            spec=job.spec,
+            attempt=attempt,
+        )
+    module = _RecipeModule()
+
+    outcome = run_pending_jobs(
+        store, pool_factory=object, recipes_module=module, record_store=record_store
+    )
+
+    assert module.calls == 1
+    assert [done.job_id for done in outcome.completed] == [job_id]
+    final = store.get(job_id)
+    assert final is not None and final.output == "answer" and final.attempt == 3
