@@ -349,7 +349,6 @@ def audit(
 
     done = 0
     total = len(tasks)
-    lock = threading.Lock()
 
     def _run(p: Provider, name: str, was_enabled: bool):
         with sems[p.id]:
@@ -362,10 +361,9 @@ def audit(
         for fut in as_completed(futs):
             pid, name, res = fut.result()
             report["providers"][pid]["models"][name] = res
-            with lock:
-                done += 1
-                if done % 20 == 0 or done == total:
-                    print(f"  pinged {done}/{total} models...", file=sys.stderr)
+            done += 1  # only this coordinating thread counts
+            if done % 20 == 0 or done == total:
+                print(f"  pinged {done}/{total} models...", file=sys.stderr)
 
     return report
 
@@ -391,9 +389,7 @@ def summarize(report: dict) -> str:
             tag = f"{pid}/{name}"
             if m["was_enabled"] and not m["ok"]:
                 cls = m.get("classification", "?")
-                if cls in ("dead",):
-                    flips_disable.append(f"{tag}  [{cls} {m['status']}] {m['error'][:80]}")
-                elif cls == "rate_limited":
+                if cls == "rate_limited":
                     rate_limited.append(tag)
                 else:
                     flips_disable.append(f"{tag}  [{cls} {m['status']}] {m['error'][:80]}")
