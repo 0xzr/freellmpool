@@ -1368,6 +1368,7 @@ class Pool:
 
         attempts: list[tuple[str, str]] = []
         unavailable_providers: set[str] = set()  # provider-wide quota failures this request
+        exhausted_accounts: set[str] = set()  # account-wide exhaustion this request
         client_error: ProviderHTTPError | None = None  # first non-retryable 4xx seen
         # Context-window awareness: estimate the request size once, skip models we
         # already know are too small, and fail loudly if nothing fits.
@@ -1384,6 +1385,10 @@ class Pool:
                 attempt = fallback.popleft()
             target = attempt.target
             is_deferred = attempt.retry_error is not None
+            if is_deferred and target.provider.id in exhausted_accounts:
+                # The account ran out after this retry was queued; waiting is pointless.
+                attempts.append((target.name, "skipped (provider account exhausted this request)"))
+                continue
             if is_deferred:
                 # Only the part of the wait that other attempts have not used up.
                 delay = _client._retry_delay_seconds(
@@ -1472,6 +1477,7 @@ class Pool:
                 if account_exhausted:
                     self._mark_account_backoff(target.provider.id, self._clock())
                     unavailable_providers.add(target.provider.id)
+                    exhausted_accounts.add(target.provider.id)
                 # Any non-context failure (incl. a rate-limit, which might have fit)
                 # means "too long" isn't provably the whole story — stay generic.
                 non_ctx_failure = True

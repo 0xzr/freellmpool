@@ -469,6 +469,7 @@ class AsyncPool:
         deferred: deque[_ChatAttempt] = deque()
         attempts: list[tuple[str, str]] = []
         unavailable_providers: set[str] = set()
+        exhausted_accounts: set[str] = set()
         client_error: ProviderHTTPError | None = None
         est_tokens = estimate_input_tokens(messages, tools)
         needed = est_tokens + max_tokens
@@ -483,6 +484,10 @@ class AsyncPool:
                 attempt = fallback.popleft()
             target = attempt.target
             is_deferred = attempt.retry_error is not None
+            if is_deferred and target.provider.id in exhausted_accounts:
+                # The account ran out after this retry was queued; waiting is pointless.
+                attempts.append((target.name, "skipped (provider account exhausted this request)"))
+                continue
             if is_deferred:
                 delay = _client._retry_delay_seconds(
                     max(0.0, attempt.retry_at - p._clock()),
@@ -566,6 +571,7 @@ class AsyncPool:
                 if account_exhausted:
                     p._mark_account_backoff(target.provider.id, p._clock())
                     unavailable_providers.add(target.provider.id)
+                    exhausted_accounts.add(target.provider.id)
                 # Any non-context failure (incl. a rate-limit, which might have fit)
                 # means "too long" isn't provably the whole story — stay generic.
                 non_ctx_failure = True
