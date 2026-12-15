@@ -314,12 +314,13 @@ tool at it. On loopback, any placeholder API key works unless you configured
 `FREELLMPOOL_PROXY_KEY` or passed `--api-key`; Tailnet/LAN serving requires a
 real proxy bearer token by default.
 
-A proxy without a key refuses requests that come from other websites in your
-browser: a cross-site `Origin`, or a public DNS name in `Host` (how DNS
-rebinding reaches `127.0.0.1`). Command-line tools, SDKs and agents send
-neither, so they are unaffected, and localhost, private IPs and `.local`/`.lan`
-names work as usual. If you reach a keyless proxy through another hostname,
-list it in `FREELLMPOOL_ALLOWED_HOSTS` (comma-separated), or set a proxy key.
+A proxy without a key refuses requests that other websites make through your
+browser: a cross-site `Origin`, or a browser request addressed to a public DNS
+name (how DNS rebinding reaches `127.0.0.1`). Command-line tools, SDKs and
+agents are unaffected whatever host name they use, and browsers work as usual
+on localhost, private IPs and `.local`/`.lan` names. To open a keyless proxy in
+a browser through another hostname, list it in `FREELLMPOOL_ALLOWED_HOSTS`
+(comma-separated), or set a proxy key.
 
 ```bash
 freellmpool proxy

@@ -111,20 +111,27 @@ def _cross_site_reason(headers: Any, *, navigation_ok: bool = False) -> str | No
 
     Without a proxy key, any web page could otherwise spend the user's provider
     quota (a simple ``text/plain`` POST needs no CORS preflight) or, through DNS
-    rebinding, read every response. Native clients send neither ``Origin`` nor a
-    public DNS name as ``Host``, so they are unaffected. ``navigation_ok`` lets a
+    rebinding, read every response. Only a browser can be driven that way, so the
+    ``Host`` check applies to requests that identify as one (fetch metadata, an
+    ``Origin``, or a ``Mozilla/`` user agent); native clients may use any host
+    name (Kubernetes services, MagicDNS, reverse proxies). ``navigation_ok`` lets a
     GET opened as a top-level page (a link click) through: the page renders in
     the user's own tab, where the linking site cannot read it.
     """
     allowed = _allowed_hosts()
     if "*" in allowed:
         return None
+    origin = headers.get("Origin")
+    browser = (
+        origin is not None
+        or bool(headers.get("Sec-Fetch-Site"))
+        or (headers.get("User-Agent") or "").startswith("Mozilla/")
+    )
     host_header = headers.get("Host")
-    if host_header:
+    if browser and host_header:
         host = _hostname(host_header)
         if host is None or not _is_local_name(host, allowed, public_ip_ok=True):
             return f"Host {host_header!r} is not a local name"
-    origin = headers.get("Origin")
     if origin is not None:
         host = _hostname(origin) if origin.strip().lower() != "null" else None
         if host is None or not _is_local_name(host, allowed, public_ip_ok=False):

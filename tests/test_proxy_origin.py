@@ -55,10 +55,23 @@ def test_native_clients_on_loopback_are_unaffected(keyless):
     assert status == 200
 
 
+BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
+
+
 def test_dns_rebinding_host_is_blocked(keyless):
-    status, data = _request(keyless, "GET", "/status", {"Host": f"rebind.attacker.example:{keyless}"})
-    assert status == 403
-    assert b"forbidden_origin" in data
+    # A rebound page fetches same-origin, so it carries no Origin on GET; the
+    # browser still identifies itself through fetch metadata or its user agent.
+    for marker in ({"User-Agent": BROWSER_UA}, {"Sec-Fetch-Site": "same-origin"}):
+        headers = {"Host": f"rebind.attacker.example:{keyless}", **marker}
+        status, data = _request(keyless, "GET", "/status", headers)
+        assert status == 403, marker
+        assert b"forbidden_origin" in data
+
+
+def test_native_client_may_use_a_dotted_host_name(keyless):
+    for host in ("freellmpool.ai.svc", "box.tail1234.ts.net", "llm.internal.example.com"):
+        headers = {"Host": f"{host}:{keyless}", "User-Agent": "OpenAI/Python 2.8.0"}
+        assert _request(keyless, "GET", "/v1/models", headers)[0] == 200, host
 
 
 def test_cross_site_simple_post_is_blocked(keyless):
@@ -88,8 +101,10 @@ def test_local_browser_pages_are_allowed(keyless):
 
 def test_allowed_hosts_env_opt_in(keyless, monkeypatch):
     monkeypatch.setenv("FREELLMPOOL_ALLOWED_HOSTS", "llm.example.org")
-    status, _ = _request(keyless, "GET", "/v1/models", {"Host": "llm.example.org"})
-    assert status == 200
+    headers = {"Host": "llm.example.org", "User-Agent": BROWSER_UA}
+    assert _request(keyless, "GET", "/v1/models", headers)[0] == 200
+    headers["Host"] = "other.example.org"
+    assert _request(keyless, "GET", "/v1/models", headers)[0] == 403
 
 
 def test_proxy_key_keeps_existing_behavior(providers, env, quota, monkeypatch):
@@ -112,7 +127,9 @@ def test_proxy_key_keeps_existing_behavior(providers, env, quota, monkeypatch):
         ({"Host": "[::1]:8080"}, False),
         ({"Host": "203.0.113.7:8080"}, False),  # an IP literal cannot be rebound
         ({"Host": "printer.local"}, False),
-        ({"Host": "evil.example.com"}, True),
+        ({"Host": "evil.example.com", "Sec-Fetch-Site": "same-origin"}, True),
+        ({"Host": "evil.example.com", "User-Agent": "Mozilla/5.0"}, True),
+        ({"Host": "evil.example.com"}, False),  # native client, not a browser
         ({"Host": "127.0.0.1", "Origin": "http://93.184.215.14"}, True),  # public page
         ({"Host": "127.0.0.1", "Origin": "vscode-webview://abc123"}, False),
     ],
