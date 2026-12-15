@@ -303,8 +303,11 @@ case "$MODE" in
     exec ${LIMIT[@]+"${LIMIT[@]}"} "${BWRAP[@]}" --new-session -- opencode run "${RUN_ARGS[@]}"
     ;;
   serve)
-    # Keep the server password in the HOST-only base — never in model-writable state, so a
-    # planted symlink can't read-through it.
+    # Store the server password in the HOST-only base, never in model-writable state, so a
+    # planted symlink can't redirect or replace it. It protects `opencode serve` from OTHER
+    # host processes on loopback. It is not hidden from the agent: the server and the agent's
+    # tools run as the same uid in this sandbox, so the agent can read /run/oc_pw (or the
+    # server's environment). That grants nothing beyond what its allow-all bash already has.
     PW_FILE="$HOSTBASE/server.password"
     [ -L "$PW_FILE" ] && rm -f "$PW_FILE"
     [ -f "$PW_FILE" ] || (umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+= ' > "$PW_FILE")

@@ -46,6 +46,11 @@ stream is not mistaken for a dead session.
 - **Network egress is open.** Free models + webfetch need the internet, and `--unshare-net` would
   also cut off the host proxy on `127.0.0.1`. Containment here is filesystem + secret-hiding, not
   network (there are no on-disk secrets to exfiltrate).
+- **The `--serve` password is readable inside the jail.** It is stored on the host and bound
+  read-only at `/run/oc_pw` for `opencode serve`. It keeps other host processes off the loopback
+  serve port, but the agent runs as the same uid in the same sandbox as the server, so it can read
+  the password. That gives the agent nothing it does not already have: the server it would
+  control is inside the same jail with the same permissions. (Question raised by @ujjwalD16 in #155.)
 - **`/etc` is bound read-only** for a convincing, functional box.
 - **No writable `/usr`** (this bubblewrap build lacks overlay), so a *system* `apt install` fails;
   project-local pip/npm works.
