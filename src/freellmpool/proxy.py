@@ -38,7 +38,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -51,7 +51,7 @@ from .anthropic_shim import (
     reply_to_sse,
     request_to_chat,
 )
-from .config import known_aliases, resolve_alias
+from .config import known_aliases, resolve_alias, split_provider_model
 from .errors import (
     AllProvidersExhausted,
     ContextWindowExceeded,
@@ -59,6 +59,7 @@ from .errors import (
     NoProvidersConfigured,
 )
 from .mode import provider_headroom_rows
+from .models import Provider
 from .readiness import ReadinessSnapshot, readiness_snapshot
 from .router import Pool
 from .routing_modes import PUBLIC_ROUTING_ALIASES, routing_override
@@ -938,7 +939,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                     return
             routing_override, model_str = _routing_and_model(self.headers, str(chat["model"]))
             resolved = resolve_alias(model_str, pool.env)
-            provider_filter, model_filter = _parse_model(resolved, {p.id for p in pool.providers})
+            provider_filter, model_filter = _parse_model(resolved, pool.providers)
             try:
                 task = task_resolution(
                     chat["messages"], _task_hint(self.headers, req)
@@ -1158,7 +1159,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             provider_filter = None
             model = None
             if isinstance(requested, str) and requested not in ("", "auto"):
-                provider_filter, model = _parse_model(requested, {p.id for p in pool.embedders})
+                provider_filter, model = _parse_model(requested, pool.embedders)
             try:
                 reply = pool.embed(inputs, model=model, providers=provider_filter)
             except NoProvidersConfigured as exc:
@@ -1213,7 +1214,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             provider_filter = None
             model = None
             if requested and requested not in ("", "auto"):
-                provider_filter, model = _parse_model(requested, {p.id for p in pool.transcribers})
+                provider_filter, model = _parse_model(requested, pool.transcribers)
             try:
                 reply = pool.transcribe(
                     audio,
@@ -1266,7 +1267,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 return None
             routing_override, requested = _routing_and_model(self.headers, requested)
             requested = resolve_alias(requested, pool.env)  # gpt-4o-mini → free target
-            provider_filter, model_filter = _parse_model(requested, {p.id for p in pool.providers})
+            provider_filter, model_filter = _parse_model(requested, pool.providers)
             try:
                 max_tokens = int(_max_tokens_value(req, 1024))
                 temp_raw = req.get("temperature")
@@ -1348,9 +1349,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 raise ValueError("'model' must be a string")
             routing_override, requested = _routing_and_model(self.headers, requested)
             requested = resolve_alias(requested, pool.env)
-            provider_filter, model_filter = _parse_model(
-                requested, {provider.id for provider in pool.providers}
-            )
+            provider_filter, model_filter = _parse_model(requested, pool.providers)
             max_tokens_value = (
                 int(_max_tokens_value(req, 1024))
                 if max_tokens is None
@@ -1487,7 +1486,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 return
             routing_override, requested = _routing_and_model(self.headers, requested)
             provider_filter, model_filter = _parse_model(
-                resolve_alias(requested, pool.env), {p.id for p in pool.providers}
+                resolve_alias(requested, pool.env), pool.providers
             )
             try:
                 max_tokens = int(_max_tokens_value(req, 1024))
@@ -1917,7 +1916,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
     return Handler
 
 
-def _parse_model(requested: object, provider_ids: set[str]) -> Any:
+def _parse_model(requested: object, providers: Iterable[Provider]) -> Any:
     """Map an OpenAI 'model' field to (provider_filter, model_filter).
 
     "auto"                  -> (None, None)        any provider/model
@@ -1925,17 +1924,21 @@ def _parse_model(requested: object, provider_ids: set[str]) -> Any:
     "groq/llama-3.1-8b"     -> (["groq"], "llama-3.1-8b")
     "openai/gpt-oss-120b"   -> (None, "openai/gpt-oss-120b")  (openai isn't a provider id;
                                it's a catalog model name that happens to contain '/')
+    "nvidia/llama-nemotron-embed-vl-1b-v2"
+                            -> (None, "nvidia/...")  NVIDIA's own model name: the prefix
+                               is a provider id, but no NVIDIA model is called
+                               "llama-nemotron-embed-vl-1b-v2" and the whole name exists
     "llama-3.3-70b"         -> (None, "llama-3.3-70b")  model on any provider
     """
     if not isinstance(requested, str) or not requested or requested == "auto":
         return None, None
-    if "/" in requested:
-        provider, _, model = requested.partition("/")
-        # Only treat as provider/model when the prefix is a real provider id —
-        # otherwise it's a bare model name that contains a slash.
-        if provider in provider_ids:
-            return [provider], model
-    if requested in provider_ids:
+    models = {p.id: {m.name for m in p.models} for p in providers}
+    pinned, model = split_provider_model(requested, set(models))
+    if pinned is not None:
+        if model not in models[pinned[0]] and any(requested in names for names in models.values()):
+            return None, requested
+        return pinned, model
+    if requested in models:
         return [requested], None
     return None, requested
 

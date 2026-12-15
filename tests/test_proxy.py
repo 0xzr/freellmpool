@@ -2084,8 +2084,24 @@ def test_gemini_adapter_via_proxy(providers, env, quota):
         httpd.server_close()
 
 
+def _catalog(**models):
+    from freellmpool.models import Model, Provider
+
+    return [
+        Provider(
+            id=pid,
+            label=pid,
+            adapter="openai",
+            base_url=f"https://{pid}.test/v1",
+            auth="none",
+            models=tuple(Model(name) for name in names),
+        )
+        for pid, names in models.items()
+    ]
+
+
 def test_parse_model():
-    ids = {"groq", "cerebras"}
+    ids = _catalog(groq=["llama-3.1-8b"], cerebras=[])
     assert _parse_model("auto", ids) == (None, None)
     assert _parse_model("", ids) == (None, None)
     assert _parse_model("groq", ids) == (["groq"], None)
@@ -2094,6 +2110,56 @@ def test_parse_model():
     # catalog model names with '/' whose prefix isn't a provider id stay whole
     assert _parse_model("openai/gpt-oss-120b", ids) == (None, "openai/gpt-oss-120b")
     assert _parse_model("qwen/qwen3-coder:free", ids) == (None, "qwen/qwen3-coder:free")
+
+
+def test_parse_model_keeps_a_model_name_that_starts_with_its_provider_id():
+    """NVIDIA names its own models ``nvidia/...``: the bare catalog name must
+    select that model instead of being split into provider + remainder."""
+    catalog = _catalog(
+        nvidia=["nvidia/llama-nemotron-embed-vl-1b-v2", "meta/llama-3.3-70b-instruct"],
+        openrouter=["nvidia/nemotron-nano-9b-v2:free"],
+    )
+    bare = "nvidia/llama-nemotron-embed-vl-1b-v2"
+    assert _parse_model(bare, catalog) == (None, bare)
+    assert _parse_model(f"nvidia/{bare}", catalog) == (["nvidia"], bare)
+    assert _parse_model("nvidia/meta/llama-3.3-70b-instruct", catalog) == (
+        ["nvidia"],
+        "meta/llama-3.3-70b-instruct",
+    )
+    # another provider's model that happens to start with "nvidia/"
+    assert _parse_model("nvidia/nemotron-nano-9b-v2:free", catalog) == (
+        None,
+        "nvidia/nemotron-nano-9b-v2:free",
+    )
+    # an unknown model under a provider prefix is still a pin (the router says why)
+    assert _parse_model("nvidia/not-a-model", catalog) == (["nvidia"], "not-a-model")
+
+
+def test_embeddings_accept_the_bare_nvidia_model_name(quota):
+    from freellmpool.models import Model, Provider
+
+    nvidia = Provider(
+        id="nvidia",
+        label="NVIDIA",
+        adapter="openai",
+        base_url="https://nvidia.test/v1",
+        auth="none",
+        models=(Model("nvidia/llama-nemotron-embed-vl-1b-v2"),),
+    )
+    post = make_post({"nvidia.test": (200, {"data": [{"index": 0, "embedding": [0.5, 0.25]}]})})
+    pool = Pool([], quota=quota, env={}, post=post, embedders=[nvidia])
+    httpd, base = _serve(pool)
+    try:
+        status, body = _post_json(
+            base + "/v1/embeddings",
+            {"model": "nvidia/llama-nemotron-embed-vl-1b-v2", "input": "hi"},
+        )
+        assert status == 200
+        assert body["data"][0]["embedding"] == [0.5, 0.25]
+        assert post.calls[0]["body"]["model"] == "nvidia/llama-nemotron-embed-vl-1b-v2"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 def test_data_routes_stay_gated_while_secret_free_shell_is_public(providers, env, quota):
@@ -2668,7 +2734,7 @@ def test_max_completion_tokens_reaches_battle_and_tokenmax(providers, env, quota
 
 @pytest.mark.parametrize("requested", [{"bad": "model"}, ["bad"], 123, None])
 def test_parse_model_rejects_non_string_input(requested):
-    assert _parse_model(requested, {"groq"}) == (None, None)
+    assert _parse_model(requested, _catalog(groq=[])) == (None, None)
 
 
 def test_live_stream_records_real_failover_attempts(providers, env, quota):
