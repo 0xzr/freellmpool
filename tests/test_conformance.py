@@ -1071,19 +1071,22 @@ def test_evidence_is_bound_to_the_effective_endpoint(tmp_path):
     assert target_fingerprint(plain, "model-1", env={}) == target_fingerprint(plain, "model-1")
 
 
-def test_streaming_canary_sends_its_exact_budget_to_a_reasoning_model():
+def test_streaming_canary_sends_its_exact_budget_to_a_reasoning_model(monkeypatch):
     """The streamed canary keeps max_tokens at 16 like the buffered ones; the
     reasoning floor is for routed requests, not for evidence probes."""
-    import functools
+    import httpx
 
     from freellmpool import client
 
     sent: list[dict] = []
 
-    def stream_post(url, headers, json_body, timeout):
-        sent.append(json_body)
-        return 200, iter(['data: {"choices":[{"delta":{"content":"OK"}}]}', "data: [DONE]"])
+    def handler(request):
+        sent.append(json.loads(request.content))
+        sse = b'data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n'
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
 
+    transport = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(client, "_client", lambda: transport)
     provider = Provider(
         id="groq",
         label="groq",
@@ -1097,11 +1100,33 @@ def test_streaming_canary_sends_its_exact_budget_to_a_reasoning_model():
         "openai/gpt-oss-120b",
         env={},
         features=(FEATURE_STREAMING,),
-        stream_fn=functools.partial(client.stream_call, stream_post=stream_post),
+        call_fn=lambda *args, **kwargs: None,  # unused; the stream is the default one
     )
 
     assert results[FEATURE_STREAMING]["status"] == STATUS_PASS
     assert [body["max_tokens"] for body in sent] == [16]
+
+
+def test_an_injected_stream_callable_keeps_its_signature():
+    """A stream callable written against stream_call's earlier signature (no
+    enforce_thinking_floor) still runs."""
+    seen: list[int] = []
+
+    def stream_fn(provider, model, messages, *, api_key, env, max_tokens, temperature, timeout):
+        seen.append(max_tokens)
+        yield "OK"
+
+    results = run_target_canaries(
+        _provider("alpha"),
+        "model-1",
+        env={},
+        features=(FEATURE_STREAMING,),
+        call_fn=lambda *args, **kwargs: None,
+        stream_fn=stream_fn,
+    )
+
+    assert results[FEATURE_STREAMING]["status"] == STATUS_PASS
+    assert seen == [16]
 
 
 def test_a_run_stops_once_the_shared_daily_allowance_is_used_up(tmp_path):

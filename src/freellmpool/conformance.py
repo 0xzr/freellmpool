@@ -578,7 +578,9 @@ def run_target_canaries(
         # The default transport retries a 503; keep the one-request-per-feature
         # bound. Injected callables keep their own transport.
         call_fn = call_fn or functools.partial(client.call, post=_single_attempt_post)
-        stream_fn = stream_fn or client.stream_call
+        # A canary's budget stays exact (no reasoning floor) on the built-in
+        # stream; an injected stream callable keeps its own signature.
+        stream_fn = stream_fn or functools.partial(client.stream_call, enforce_thinking_floor=False)
     api_key = provider.api_key(env)
     target = None
     if quota is not None:
@@ -608,7 +610,6 @@ def run_target_canaries(
                         max_tokens=_CANARY_MAX_TOKENS,
                         temperature=0.0,
                         timeout=bounded_timeout,
-                        enforce_thinking_floor=False,
                     )
                 )
                 answered = True

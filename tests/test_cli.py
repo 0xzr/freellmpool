@@ -1970,7 +1970,8 @@ def test_cli_conformance_records_quota_and_skips_exhausted_targets(
     monkeypatch, capsys, tmp_path
 ):
     """A default run skips a target whose declared daily allowance is used up and
-    hands the quota store to the canaries; a named --model is still probed."""
+    hands the quota store to the canaries; a named --model reaches the runner,
+    which sends nothing while that allowance is used up and says so."""
     from freellmpool.cli import main
     from freellmpool.conformance import ConformanceStore
     from freellmpool.quota import QuotaStore
@@ -2013,8 +2014,26 @@ def test_cli_conformance_records_quota_and_skips_exhausted_targets(
     assert "skipped 2 model(s) whose declared daily quota is used up" in capsys.readouterr().err
     assert QuotaStore(quota_path).used("fresh", "c") == 1
 
+    import httpx
+
+    from freellmpool import client
+    from freellmpool.conformance import run_target_canaries
+
+    sent = []
+
+    def handler(request):
+        sent.append(request)
+        return httpx.Response(500)
+
+    transport = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(client, "_client", lambda: transport)
+    monkeypatch.setattr("freellmpool.cli.run_target_canaries", run_target_canaries)
+
     assert main(["conformance", "run", "--features", "chat", "--model", "b"]) == 0
-    assert probed[-1] == ("spent", "b")
+    assert sent == []
+    assert QuotaStore(quota_path).used("spent", "b") == 0
+    err = capsys.readouterr().err
+    assert "spent/b: stopped after 0 of 1 canaries; its daily quota is used up" in err
 
 
 def test_cli_conformance_evidence_follows_the_cloudflare_account(monkeypatch, capsys, tmp_path):
