@@ -819,3 +819,33 @@ def test_deferred_retry_waits_only_the_unused_part_of_retry_after(providers, env
     reply = pool.chat([{"role": "user", "content": "hi"}], timeout=10.0)
     assert reply.text == "from alpha"
     assert calls[0] == "alpha.test" and calls[-1] == "alpha.test"
+
+
+def test_interrupted_stream_records_one_failure_and_no_success(providers, env, quota):
+    def stream_post(url, headers, body, timeout):
+        # One delta, then the connection ends without [DONE].
+        return 200, iter(['data: {"choices":[{"delta":{"content":"partial"}}]}'])
+
+    pool = Pool(providers[:1], quota=quota, env=env, stream_post=stream_post)
+    gen = pool.stream_chat([{"role": "user", "content": "hi"}])
+    meta = next(gen)
+    with pytest.raises(Exception):
+        list(gen)
+    stat = pool.metrics.get(f"{meta['provider']}/{meta['model']}")
+    assert (stat.ok, stat.fail) == (0, 1)
+
+
+def test_stream_local_pool_timeout_is_not_a_provider_failure(providers, env, quota):
+    import httpx
+
+    def stream_post(url, headers, body, timeout):
+        if "alpha.test" in url:
+            raise httpx.PoolTimeout("all local connections busy")
+        return 200, iter(['data: {"choices":[{"delta":{"content":"ok"}}]}', "data: [DONE]"])
+
+    pool = Pool(providers[:2], quota=quota, env=env, stream_post=stream_post)
+    chunks = list(pool.stream_chat([{"role": "user", "content": "hi"}], providers=["alpha", "beta"]))
+    assert chunks[0]["provider"] == "beta"
+    for key, stat in pool.metrics.snapshot().items():
+        if key.startswith("alpha/"):
+            assert stat.fail == 0

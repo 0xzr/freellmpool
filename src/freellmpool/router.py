@@ -483,6 +483,16 @@ class Pool:
                 (f"{target.provider.id}/*", target.name), lease=lease
             )
 
+    def _record_dispatch_failure(
+        self, target: Target, exc: Exception, lease: HealthLease
+    ) -> None:
+        """Record a failed dispatch, unless our own connection pool was saturated
+        and the request never reached the provider."""
+        if _client._is_local_pool_timeout(exc):
+            self._release_local_saturation(target, lease)
+        else:
+            self._record_route_failure(target, exc, lease)
+
     def rank_targets(
         self,
         messages: list[dict[str, Any]],
@@ -680,7 +690,7 @@ class Pool:
                     )
                 except Exception as exc:  # noqa: BLE001 — try the next embedder
                     attempts.append((target.name, f"{type(exc).__name__}: {exc}"))
-                    self._record_route_failure(target, exc, lease)
+                    self._record_dispatch_failure(target, exc, lease)
                     if (
                         isinstance(exc, ProviderHTTPError)
                         and not exc.retryable
@@ -758,7 +768,7 @@ class Pool:
                     )
                 except Exception as exc:  # noqa: BLE001 — try the next transcriber
                     attempts.append((target.name, f"{type(exc).__name__}: {exc}"))
-                    self._record_route_failure(target, exc, lease)
+                    self._record_dispatch_failure(target, exc, lease)
                     if (
                         isinstance(exc, ProviderHTTPError)
                         and not exc.retryable
@@ -1618,15 +1628,16 @@ class Pool:
                 continue
             except Exception as exc:  # noqa: BLE001
                 non_ctx_failure = True
-                self.metrics.record_failure(target.name, f"{type(exc).__name__}: {exc}")
-                self._record_route_failure(target, exc, lease)
+                if not _client._is_local_pool_timeout(exc):
+                    self.metrics.record_failure(target.name, f"{type(exc).__name__}: {exc}")
+                self._record_dispatch_failure(target, exc, lease)
                 emit(self._on_event, "error", target=target.name, reason=f"{type(exc).__name__}")
                 attempts.append((target.name, f"{type(exc).__name__}: {exc}"))
                 continue
 
-            # First byte arrived — count it a success (latency to first token).
+            # First byte arrived. Quota is spent now; the health outcome (with this
+            # time-to-first-token latency) is recorded once, when the stream ends.
             latency_ms = max(0.0, (self._clock() - started) * 1000.0)
-            self.metrics.record_success(target.name, latency_ms)
             emit(
                 self._on_event,
                 "success",
@@ -1669,6 +1680,7 @@ class Pool:
                 raise
             else:
                 drained = True
+                self.metrics.record_success(target.name, latency_ms)
                 self._record_route_success(target, latency_ms, lease)
             finally:
                 # The manual loop (vs `yield from`) doesn't auto-delegate close(), so on an

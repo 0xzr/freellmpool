@@ -1531,15 +1531,13 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):  # pragma: no cover
                 pass  # client disconnected
-            except Exception as exc:  # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 # Upstream failed AFTER the first token. Do NOT emit finish="stop" +
                 # [DONE] — that would make a truncated answer look complete to the
                 # client and hide the failure. Emit an SSE error event instead (the
                 # recognized streaming-error convention) and record the truncation.
                 # Headers are already sent, so an HTTP error status isn't possible.
-                pool.metrics.record_failure(
-                    f"{provider_id}/{model_name}", f"stream truncated: {exc}"
-                )
+                # Pool.stream_chat already recorded this attempt's failure.
                 try:
                     err = json.dumps(
                         {
