@@ -478,10 +478,8 @@ def _call_tool(pool: Pool, params: dict[str, Any], notify: Any = None) -> dict[s
             return _text(f"'{key}' must be a string", is_error=True)
     if name == "free_llm_ask":
         return _tool_ask(pool, args)
-    if name == "free_llm_panel":
+    if name in ("free_llm_panel", "free_llm_second_opinion"):  # second opinion = the panel
         return _tool_panel(pool, args)
-    if name == "free_llm_second_opinion":
-        return _tool_second_opinion(pool, args)
     if name == "free_llm_battle":
         return _tool_battle(pool, args)
     if name == "free_llm_recipe":
@@ -561,14 +559,6 @@ def _tool_panel(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
         return _text("no providers configured", is_error=True)
     # Every model failing is an error; the rendered per-model failures stay visible.
     return _text(render_panel_markdown(result), is_error=not result.successful_answers)
-
-
-# `_tool_second_opinion` is the same callable as `_tool_panel` so the
-# "free_llm_second_opinion just runs the panel" contract is enforced by
-# Python identity, not just by convention — any future change to the panel
-# behavior automatically reaches both tools, and dispatch in `_call_tool`
-# routes the second-opinion tool name straight to the panel handler.
-_tool_second_opinion = _tool_panel
 
 
 def _tool_battle(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:

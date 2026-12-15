@@ -691,12 +691,27 @@ def test_tools_call_second_opinion_clamps_count(providers, env, quota):
     assert text.count("###") == 5
 
 
-def test_tools_call_second_opinion_reuses_panel_helper(providers, env, quota):
+def test_tools_call_second_opinion_reuses_panel_helper(providers, env, quota, monkeypatch):
     """Second-opinion must reuse the panel behavior, not duplicate it."""
     import freellmpool.mcp_server as mcp
 
-    # After import, the second_opinion handler is the same function object as panel.
-    assert mcp._tool_second_opinion is mcp._tool_panel
+    pool = _pool(providers, env, quota)
+    seen = []
+    monkeypatch.setattr(
+        mcp, "_tool_panel", lambda _pool, args: seen.append(args) or mcp._text("panel")
+    )
+    for name in ("free_llm_panel", "free_llm_second_opinion"):
+        resp = handle_message(
+            pool,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": {"prompt": "hi"}},
+            },
+        )
+        assert resp["result"]["content"][0]["text"] == "panel"
+    assert seen == [{"prompt": "hi"}, {"prompt": "hi"}]
 
 
 def test_tools_call_second_opinion_missing_prompt_is_tool_error(providers, env, quota):
