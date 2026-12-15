@@ -1853,9 +1853,7 @@ def cmd_playground(args: argparse.Namespace) -> int:
     import urllib.error
     import urllib.request
 
-    class _NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req: Any, fp: Any, code: Any, msg: Any, headers: Any, newurl: Any) -> Any:
-            return None
+    from .profiles import _NoRedirect
 
     base = f"http://127.0.0.1:{args.port}"
     try:
