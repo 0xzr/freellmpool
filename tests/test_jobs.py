@@ -44,6 +44,19 @@ from freellmpool.jobs import (
 )
 from freellmpool.models import Reply
 
+
+@pytest.fixture(autouse=True)
+def _restore_jobs_module():
+    """Several tests below replace jobs-module hooks directly; put them back so
+    they cannot leak into later tests (other files run recipe jobs for real)."""
+    saved = {name: getattr(jobs, name) for name in _JOBS_HOOKS}
+    yield
+    for name, value in saved.items():
+        setattr(jobs, name, value)
+
+
+_JOBS_HOOKS = ("write_report", "_default_pool_factory", "_import_recipes")
+
 # ---- helpers --------------------------------------------------------
 
 
