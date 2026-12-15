@@ -118,3 +118,38 @@ def test_chat_stream_falls_back_to_buffered_when_nothing_can_stream(providers, e
     assert status == 200
     assert "buffered hello" in body
     assert body.rstrip().endswith("data: [DONE]")
+
+
+@pytest.mark.parametrize("adapter", ["openai", "custom-shape"])
+def test_plugin_adapters_are_never_streamed_natively(providers, env, quota, adapter):
+    """A registered adapter (even one replacing "openai") has no native stream:
+    the streaming planner leaves it to the buffered path instead of sending
+    OpenAI SSE requests to its endpoint."""
+    import dataclasses
+
+    from freellmpool import plugins
+    from freellmpool.errors import NoProvidersConfigured
+    from freellmpool.models import Reply
+
+    native_calls = []
+
+    def stream_post(url, headers, body, timeout):
+        native_calls.append(url)
+        return 200, iter(['data: {"choices":[{"delta":{"content":"native"}}]}', "data: [DONE]"])
+
+    plugins._reset_for_tests()
+    try:
+        plugins.register_adapter(
+            adapter,
+            lambda provider, model, messages, **kw: Reply(
+                text="from-plugin", provider_id=provider.id, model=model, raw={}
+            ),
+        )
+        plugged = dataclasses.replace(providers[0], adapter=adapter)
+        pool = Pool([plugged], quota=quota, env=env, stream_post=stream_post)
+        with pytest.raises(NoProvidersConfigured):
+            next(pool.stream_chat([{"role": "user", "content": "hi"}]))
+        assert native_calls == []
+        assert pool.chat([{"role": "user", "content": "hi"}]).text == "from-plugin"
+    finally:
+        plugins._reset_for_tests()

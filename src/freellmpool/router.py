@@ -1635,7 +1635,15 @@ class Pool:
             task=resolved_task,
         )
         targets = self._prefer_verified(targets, stream_features, exact_pin=stream_pin)
-        targets = [t for t in targets if t.provider.adapter != "gemini"]
+        # Native streaming speaks the OpenAI SSE shape only. Gemini and any
+        # plugin adapter (including one registered over "openai") answer
+        # through the buffered path instead.
+        from .plugins import registered_adapters  # lazy: avoids import cycle
+
+        custom = registered_adapters()
+        targets = [
+            t for t in targets if t.provider.adapter != "gemini" and t.provider.adapter not in custom
+        ]
         if not targets:
             raise NoProvidersConfigured("no streamable (provider, model) matched the filters")
 
