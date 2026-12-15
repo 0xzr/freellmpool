@@ -250,7 +250,7 @@ def ping_model(provider: Provider, model_name: str, env: dict, timeout: float) -
             last_err = str(exc)[:200]
             if exc.status not in _RETRYABLE_STATUS:
                 break
-        except (httpx.HTTPError, Exception) as exc:  # noqa: BLE001 — record + retry
+        except Exception as exc:  # noqa: BLE001 — record + retry
             last_status = None
             last_err = f"{type(exc).__name__}: {exc}"[:200]
         time.sleep(1.5 * (attempt + 1))
