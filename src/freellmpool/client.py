@@ -728,37 +728,6 @@ def _gemini_generation_config(model: str, max_tokens: int, temperature: float) -
     return config
 
 
-def _adapter_openai(
-    provider: Any,
-    model: Any,
-    messages: Any,
-    *,
-    api_key: Any,
-    env: Any,
-    max_tokens: Any,
-    temperature: Any,
-    timeout: Any,
-    tools: Any,
-    tool_choice: Any,
-    response_format: Any,
-    post: Any,
-) -> Reply:
-    return _call_openai(
-        provider,
-        model,
-        messages,
-        api_key=api_key,
-        env=env,
-        max_tokens=max_tokens,
-        temperature=temperature,
-        timeout=timeout,
-        tools=tools,
-        tool_choice=tool_choice,
-        response_format=response_format,
-        post=post,
-    )
-
-
 def _adapter_gemini(
     provider: Any,
     model: Any,
@@ -796,22 +765,13 @@ def _adapter_gemini(
     )
 
 
-# Built-in request/response shapes. Plugins can register more via
-# freellmpool.plugins.register_adapter; an unknown adapter name falls back to openai.
-_BUILTIN_ADAPTERS = {
-    "openai": _adapter_openai,
-    "cloudflare": _adapter_openai,  # OpenAI-compatible once {account_id} is filled
-    "gemini": _adapter_gemini,
-}
-
-
 def _resolve_adapter(name: str) -> Any:
     from .plugins import registered_adapters  # lazy: avoids import cycle
 
     custom = registered_adapters()
     if name in custom:
         return custom[name]
-    return _BUILTIN_ADAPTERS.get(name, _adapter_openai)
+    return _BUILTIN_ADAPTERS.get(name, _call_openai)
 
 
 def call(
@@ -936,6 +896,15 @@ def _call_openai(
     if result.status != 200:
         raise _provider_http_error(result)
     return _openai_reply(provider, model, result.body)
+
+
+# Built-in request/response shapes. Plugins can register more via
+# freellmpool.plugins.register_adapter; an unknown adapter name falls back to openai.
+_BUILTIN_ADAPTERS = {
+    "openai": _call_openai,
+    "cloudflare": _call_openai,  # OpenAI-compatible once {account_id} is filled
+    "gemini": _adapter_gemini,
+}
 
 
 def embed(

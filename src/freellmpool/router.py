@@ -1745,13 +1745,13 @@ class Pool:
             # session + lifetime token / savings totals — and the dashboard's tok/s — never
             # move for streaming clients (e.g. OpenCode). chars/4 ≈ tokens, matching
             # estimate_tokens; prompt size reuses est_tokens computed above.
-            streamed: list[str] = [first] if isinstance(first, str) else []
+            streamed_chars = len(first) if isinstance(first, str) else 0
             drained = False
             try:
                 yield first
                 for chunk in gen:
                     if isinstance(chunk, str):
-                        streamed.append(chunk)
+                        streamed_chars += len(chunk)
                     yield chunk
             except Exception as exc:
                 self.metrics.record_failure(
@@ -1791,7 +1791,7 @@ class Pool:
                 if drained:
                     self._bump_stats(
                         prompt_tokens=max(0, est_tokens),
-                        completion_tokens=max(0, sum(len(s) for s in streamed) // 4),
+                        completion_tokens=streamed_chars // 4,
                     )
             return
 

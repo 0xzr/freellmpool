@@ -55,8 +55,7 @@ class Cache:
         # so every call must also close() it (via contextlib.closing) or it leaks a
         # file handle until GC. `, con` keeps the transaction-commit behavior.
         with closing(self._conn()) as con, con:
-            con.execute("PRAGMA journal_mode=WAL")
-            con.execute("PRAGMA busy_timeout=5000")
+            con.execute("PRAGMA journal_mode=WAL")  # _conn() sets busy_timeout
             con.execute(
                 "CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT, created REAL)"
             )

@@ -2989,34 +2989,13 @@ def _to_responses_object(reply: Any) -> dict[str, Any]:
     rid = f"resp-freellmpool-{reply.provider_id}"
     incomplete = _responses_incomplete(getattr(reply, "finish_reason", None))
     status = "incomplete" if incomplete else "completed"
-    output = []
-    if reply.text:
-        output.append(
-            {
-                "type": "message",
-                "id": f"msg-{reply.provider_id}",
-                "status": status,
-                "role": "assistant",
-                "content": [
-                    {
-                        "type": "output_text",
-                        "text": reply.text,
-                        "annotations": [],
-                    }
-                ],
-            }
-        )
-    output.extend(_responses_function_call_items(reply))
-    if not output:
-        output.append(
-            {
-                "type": "message",
-                "id": f"msg-{reply.provider_id}",
-                "status": status,
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": "", "annotations": []}],
-            }
-        )
+    calls = _responses_function_call_items(reply)
+    # Text first, then calls; with neither, one empty text message keeps
+    # ``output`` non-empty for clients that read output[0].
+    output = [] if calls and not reply.text else [
+        _responses_text_item(f"msg-{reply.provider_id}", reply.text or "", status)
+    ]
+    output.extend(calls)
     return {
         "id": rid,
         "object": "response",
