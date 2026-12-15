@@ -179,6 +179,18 @@ CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1 \
 claude
 ```
 
+To keep Claude as your main model and hand side tasks to free ones instead,
+install the **Claude Code plugin** contributed by Sara Salem. It adds the
+freellmpool MCP tools, `/free-ask`, `/second-opinion`, `/free-panel` and
+`/free-quota` commands, and a `free-reviewer` agent that checks free-model
+feedback before acting on it
+([integrations/claude-code](integrations/claude-code)):
+
+```bash
+claude plugin marketplace add 0xzr/freellmpool
+claude plugin install freellmpool@freellmpool
+```
+
 Existing OpenAI-compatible apps work the same way: set
 `OPENAI_BASE_URL=http://localhost:8080/v1` and keep your code unchanged.
 Anthropic-compatible tools can use the experimental bridge with
@@ -196,9 +208,11 @@ estimated savings, tokens served free, provider race, latency), per-request
 **agent routing** via the model picker (`freellmpool/agent|spread|auto|fast|quality|fair`), and `freellmpool_status`
 / `freellmpool_models` tools — see [integrations/opencode-tui](integrations/opencode-tui)
 and the [guide](https://0xzr.github.io/freellmpool/run-opencode-on-free-models.html).
-The plugin registers its routing aliases automatically on supported OpenCode
-versions without rewriting user configuration. Restart OpenCode and check
-`opencode models freellmpool`.
+The plugin registers its routing aliases automatically without rewriting user
+configuration. Restart OpenCode and check `opencode models freellmpool`. Since
+0.14.0 the plugins target OpenCode v2 (`@opencode/cli`), thanks to a port by
+Marcos Hebestreit; OpenCode v1 users can keep the
+[v0.13.0 plugin](https://github.com/0xzr/freellmpool/tree/v0.13.0/integrations/opencode).
 The package tarballs are validated in CI, but npm publication remains pending;
 the linked local-file instructions remain the working install path.
 
@@ -299,6 +313,13 @@ Run a local server that speaks the OpenAI API, then point any OpenAI-compatible
 tool at it. On loopback, any placeholder API key works unless you configured
 `FREELLMPOOL_PROXY_KEY` or passed `--api-key`; Tailnet/LAN serving requires a
 real proxy bearer token by default.
+
+A proxy without a key refuses requests that come from other websites in your
+browser: a cross-site `Origin`, or a public DNS name in `Host` (how DNS
+rebinding reaches `127.0.0.1`). Command-line tools, SDKs and agents send
+neither, so they are unaffected, and localhost, private IPs and `.local`/`.lan`
+names work as usual. If you reach a keyless proxy through another hostname,
+list it in `FREELLMPOOL_ALLOWED_HOSTS` (comma-separated), or set a proxy key.
 
 ```bash
 freellmpool proxy
@@ -528,7 +549,10 @@ the same recipe or role while a job is still pending.
 JSON-RPC stdio, so Claude Desktop, Claude Code, or Cursor can hand subtasks to
 free models. It exposes ask, panel/second-opinion, battle, recipe, roles,
 Tailnet-info, quota-wise, route-preview, models, quota, stats, and `tokenmax`
-tools. See [docs/MCP.md](docs/MCP.md). A [`server.json`](server.json) is included
+tools. The recipe tool's `path` argument only reads files inside the project
+root (`FREELLMPOOL_PROJECT_ROOT`, or the directory the server was started in)
+and never reads credential files such as `.env`, SSH keys or freellmpool's own
+config. See [docs/MCP.md](docs/MCP.md). A [`server.json`](server.json) is included
 for the [MCP registry](https://registry.modelcontextprotocol.io/).
 
 ## In Simon Willison's `llm` CLI
