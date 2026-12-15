@@ -70,6 +70,22 @@ def test_store_is_append_only_and_last_uses_append_order(tmp_path):
     )
 
 
+def test_append_after_an_unterminated_last_record_keeps_both_records(tmp_path):
+    from freellmpool.jobs import _saved_run_record
+
+    store = _store(tmp_path)
+    first = store.append_new(kind="ask", title="first", output="one")
+    # A valid last record whose newline never reached the disk.
+    store.path.write_text(store.path.read_text(encoding="utf-8").rstrip("\n"), encoding="utf-8")
+
+    second = store.append_new(
+        kind="recipe", title="second", output="two", metadata={"job_id": "j", "job_attempt": 1}
+    )
+
+    assert store.records(strict=True) == [first, second]
+    assert _saved_run_record(store, "j", 1) == second  # job recovery still finds it
+
+
 def test_markdown_preserves_prose_but_redacts_obvious_secrets():
     secret_shapes = (
         "sk-abcdefghijklmnopqrstuvwxyz",

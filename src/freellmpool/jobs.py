@@ -34,6 +34,7 @@ try:
 except ImportError:  # pragma: no cover - POSIX
     msvcrt = None  # type: ignore[assignment]
 
+from .artifacts import lacks_final_newline
 from .models import Reply
 from .reports import write_report  # re-exported at module level for tests/CLI  # noqa: E402
 
@@ -489,26 +490,9 @@ class JobStore:
     def _append_locked(self, event: JobEvent) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as fh:
-            # WU-009 append-safety: if the file already ends with a
-            # malformed partial line that has no trailing newline (e.g. a
-            # truncated write from a previous process), emitting the next
-            # JSON object immediately after that fragment would create one
-            # combined line that ``json.loads`` rejects as a single unit.
-            # The replay path would then drop the combined malformed line
-            # *and* the newly appended event, silently losing the new
-            # event. Insert a newline before the next event so the new
-            # event always starts on its own JSONL line. The malformed
-            # fragment is left untouched (append-only) and continues to be
-            # skipped on replay.
-            if self.path.exists():
-                try:
-                    with self.path.open("rb") as tail:
-                        tail.seek(-1, os.SEEK_END)
-                        last_byte = tail.read(1)
-                except OSError:
-                    last_byte = b""
-                if last_byte and last_byte != b"\n":
-                    fh.write("\n")
+            # WU-009 append-safety: never join a truncated last line.
+            if lacks_final_newline(self.path):
+                fh.write("\n")
             json.dump(event.to_dict(), fh, sort_keys=True)
             fh.write("\n")
 

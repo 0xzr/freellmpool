@@ -224,6 +224,8 @@ class RunRecordStore:
     def _append_locked(self, record: RunRecord) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as fh:
+            if lacks_final_newline(self.path):
+                fh.write("\n")
             json.dump(record.to_dict(), fh, sort_keys=True)
             fh.write("\n")
 
@@ -293,6 +295,23 @@ def _suffix_for_format(fmt: str) -> str:
     if normalized in {"html", "htm"}:
         return "html"
     raise RunRecordError(f"unsupported report format: {fmt!r}")
+
+
+def lacks_final_newline(path: Path) -> bool:
+    """True when the non-empty JSONL file at ``path`` ends mid-line.
+
+    A write cut short (a crash, a full disk) leaves a last line with no
+    newline. An object appended straight after it would join that line, and
+    readers would drop both as one malformed line, so appenders start a new
+    line first. The fragment itself stays (the file is append-only) and is
+    skipped on read.
+    """
+    try:
+        with path.open("rb") as tail:
+            tail.seek(-1, os.SEEK_END)
+            return tail.read(1) != b"\n"
+    except OSError:  # missing, unreadable, or empty (cannot seek before the start)
+        return False
 
 
 def _read_jsonl_dicts(path: Path, *, strict: bool = False) -> list[dict[str, Any]]:
