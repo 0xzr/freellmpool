@@ -93,16 +93,24 @@ def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
                     ]
                     rc = _flatten_text(rc)
                 result_text = "" if rc is None else str(rc)
+                call_id = b.get("tool_use_id") or "toolu_0"
                 if result_images:
                     # Chat tool messages carry text only, so the images ride in
-                    # the user message that follows the tool results.
+                    # the user message that follows the tool results, each group
+                    # labelled with the call it belongs to.
+                    image_parts.append(
+                        {"type": "text", "text": f"Images returned by tool call {call_id}:"}
+                    )
                     image_parts.extend(result_images)
-                    note = "[the tool returned an image; it is attached to the next message]"
+                    note = (
+                        f"[the tool returned {len(result_images)} image(s); they are "
+                        f"attached to the next message under tool call {call_id}]"
+                    )
                     result_text = f"{result_text}\n{note}" if result_text else note
                 tool_results.append(
                     {
                         "role": "tool",
-                        "tool_call_id": b.get("tool_use_id") or "toolu_0",
+                        "tool_call_id": call_id,
                         "content": result_text,
                     }
                 )

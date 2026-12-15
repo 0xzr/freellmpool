@@ -349,7 +349,8 @@ def test_tool_result_images_are_kept_after_the_tool_results():
     assert tool["tool_call_id"] == "t1"
     assert "image" in tool["content"]
     assert follow_up["content"] == [
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        {"type": "text", "text": "Images returned by tool call t1:"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
     ]
     assert FEATURE_VISION in required_features(chat["messages"])
 
@@ -411,3 +412,34 @@ def test_unsupported_image_source_is_a_400_not_a_silent_drop(providers, env, quo
     assert status == 400
     assert body["type"] == "error"
     assert "image source" in body["error"]["message"]
+
+
+def _image_block(data):
+    return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}
+
+
+def test_parallel_tool_result_images_keep_their_call():
+    from freellmpool.anthropic_shim import request_to_chat
+
+    def results(a_images, b_images):
+        chat = request_to_chat(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "a", "content": a_images},
+                            {"type": "tool_result", "tool_use_id": "b", "content": b_images},
+                        ],
+                    }
+                ]
+            }
+        )
+        return chat["messages"]
+
+    one_two = results([_image_block("1"), _image_block("2")], [_image_block("3")])
+    one = results([_image_block("1")], [_image_block("2"), _image_block("3")])
+    assert one_two != one
+    labels = [p["text"] for p in one_two[-1]["content"] if p["type"] == "text"]
+    assert labels == ["Images returned by tool call a:", "Images returned by tool call b:"]
+    assert "2 image(s)" in one_two[0]["content"] and "1 image(s)" in one_two[1]["content"]
