@@ -31,6 +31,7 @@ import base64
 import collections
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -70,6 +71,65 @@ _AGENT_UPSTREAM_TIMEOUT = 540.0  # leave one minute for proxy/client handoff
 # endpoints (they'd fail upstream and surface as a confusing 502), so reject them up front.
 _TRANSCRIPTION_FORMATS = ("json", "text", "verbose_json")
 _log = logging.getLogger(__name__)
+
+# Names a public website cannot make a browser send as Host/Origin for a local
+# proxy: single-label hosts and reserved local suffixes (RFC 6761/8375 and common
+# LAN conventions). A dotted public name is how DNS rebinding reaches 127.0.0.1.
+_LOCAL_NAME_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
+
+
+def _allowed_hosts() -> frozenset[str]:
+    """Extra Host/Origin names from ``FREELLMPOOL_ALLOWED_HOSTS`` (comma-separated)."""
+    raw = os.environ.get("FREELLMPOOL_ALLOWED_HOSTS", "")
+    return frozenset(item.strip().lower().rstrip(".") for item in raw.split(",") if item.strip())
+
+
+def _hostname(value: str) -> str | None:
+    try:
+        host = urlsplit(value if "//" in value else f"//{value}").hostname
+    except ValueError:
+        return None
+    return host.rstrip(".").lower() if host else None
+
+
+def _is_local_name(host: str, allowed: frozenset[str], *, public_ip_ok: bool) -> bool:
+    if host in allowed or host == "localhost" or host.endswith(_LOCAL_NAME_SUFFIXES):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "." not in host  # single-label name (container/service/LAN host)
+    if public_ip_ok:
+        return True
+    mapped = getattr(ip, "ipv4_mapped", None)
+    ip = mapped or ip
+    return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
+def _cross_site_reason(headers: Any) -> str | None:
+    """Why a request to a *keyless* proxy looks browser-driven from another site.
+
+    Without a proxy key, any web page could otherwise spend the user's provider
+    quota (a simple ``text/plain`` POST needs no CORS preflight) or, through DNS
+    rebinding, read every response. Native clients send neither ``Origin`` nor a
+    public DNS name as ``Host``, so they are unaffected.
+    """
+    allowed = _allowed_hosts()
+    if "*" in allowed:
+        return None
+    host_header = headers.get("Host")
+    if host_header:
+        host = _hostname(host_header)
+        if host is None or not _is_local_name(host, allowed, public_ip_ok=True):
+            return f"Host {host_header!r} is not a local name"
+    origin = headers.get("Origin")
+    if origin is not None:
+        host = _hostname(origin) if origin.strip().lower() != "null" else None
+        if host is None or not _is_local_name(host, allowed, public_ip_ok=False):
+            return f"Origin {origin!r} is not a local page"
+    elif (headers.get("Sec-Fetch-Site") or "").lower() == "cross-site":
+        return "cross-site browser request"
+    return None
 
 
 def _max_tokens_value(req: dict[str, Any], default: int) -> Any:
@@ -531,7 +591,23 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 else:
                     self._error(500, f"internal error: {type(exc).__name__}", "internal_error")
 
+        def _reject_cross_site(self) -> bool:
+            """Block browser cross-site / DNS-rebinding requests to a keyless proxy."""
+            if api_key:
+                return False  # a proxy key already authenticates every data route
+            reason = _cross_site_reason(self.headers)
+            if reason is None:
+                return False
+            self._error(
+                403,
+                f"blocked {reason}; set FREELLMPOOL_ALLOWED_HOSTS or a proxy key to allow it",
+                "forbidden_origin",
+            )
+            return True
+
         def _do_get(self) -> None:
+            if self._reject_cross_site():
+                return
             path = urlsplit(self.path).path.rstrip("/") or "/"
             # The browser shell itself contains no inventory, usage, provider, or
             # credential data. It stays reachable on a key-locked/Tailnet proxy so
@@ -611,6 +687,8 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             self._error(404, f"unknown route {self.path}", "not_found")
 
         def _do_post(self) -> None:
+            if self._reject_cross_site():
+                return
             route = urlsplit(self.path).path.rstrip("/")
             is_chat = route.endswith("/v1/chat/completions") or route == "/chat/completions"
             is_responses = route.endswith("/v1/responses") or route == "/responses"
