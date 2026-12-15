@@ -35,6 +35,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .quota import _count  # a malformed stored counter reads as 0, never raises
+
 try:
     import fcntl  # POSIX advisory file locks
 except ImportError:  # pragma: no cover - non-POSIX (Windows)
@@ -56,6 +58,21 @@ def _reset_live_stores_after_fork() -> None:
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_live_stores_after_fork)
+
+
+def _flush_live_stores_at_exit() -> None:
+    """Persist every live store's pending batch at interpreter exit.
+
+    One module-level hook instead of an ``atexit`` entry per instance, whose bound
+    ``flush`` kept every store alive for the whole process. A store with a pending
+    batch cannot be collected before it flushes: its flush timer holds it.
+    """
+    for store in tuple(_LIVE_STORES):
+        with contextlib.suppress(Exception):
+            store.flush()
+
+
+atexit.register(_flush_live_stores_at_exit)
 
 
 def default_stats_path() -> Path:
@@ -99,8 +116,6 @@ class StatsStore:
         self._reload_after_fork = False
         self._data: dict[str, Any] = self._load()
         _LIVE_STORES.add(self)
-        if self.flush_every > 1:
-            atexit.register(self.flush)
 
     def _after_fork_child(self) -> None:
         """Drop parent-owned batches and locks in a freshly forked child."""
@@ -131,7 +146,9 @@ class StatsStore:
         """Like _load, but if the file EXISTS yet is corrupt/garbled, quarantine it
         (rename to .corrupt) before returning {} — so the next add() can never
         silently overwrite a present-but-unreadable file and zero the lifetime
-        total. A missing file just starts fresh; a recoverable file loads normally."""
+        total. A missing file just starts fresh; a recoverable file loads normally.
+        A failed read raises ``OSError`` rather than counting as corruption, so a
+        transient I/O error on a valid file never resets the lifetime total."""
         try:
             with self.path.open("r", encoding="utf-8") as fh:
                 data = json.load(fh)
@@ -139,7 +156,7 @@ class StatsStore:
                 return data
         except FileNotFoundError:
             return {}
-        except (json.JSONDecodeError, OSError, ValueError):
+        except ValueError:  # JSONDecodeError, UnicodeDecodeError, int-digit limit
             pass
         # Present but unparseable / not an object: preserve it loudly, don't clobber.
         with contextlib.suppress(OSError):
@@ -190,7 +207,7 @@ class StatsStore:
         with self._lock:
             self._prepare_after_fork_locked()
             for key, value in clean.items():
-                self._data[key] = int(self._data.get(key, 0)) + value
+                self._data[key] = _count(self._data.get(key, 0)) + value
                 self._pending[key] = int(self._pending.get(key, 0)) + value
             if self._pending_first_seen is None:
                 self._pending_first_seen = str(
@@ -217,9 +234,12 @@ class StatsStore:
         if not self._pending:
             return
         with self._file_lock():
-            merged = self._load_for_write()
+            try:
+                merged = self._load_for_write()
+            except OSError:
+                return  # unreadable right now: keep the pending deltas, retry later
             for key, value in self._pending.items():
-                merged[key] = int(merged.get(key, 0)) + value
+                merged[key] = _count(merged.get(key, 0)) + value
             merged.setdefault("first_seen", self._pending_first_seen or self._iso_now())
             merged.setdefault("version", _SCHEMA)
             old_data = self._data
@@ -256,10 +276,13 @@ class StatsStore:
             self._prepare_after_fork_locked()
             loaded = self._load()
             for key, value in self._pending.items():
-                loaded[key] = int(loaded.get(key, 0)) + value
+                loaded[key] = _count(loaded.get(key, 0)) + value
             self._data = loaded
-            out: dict[str, Any] = {k: int(loaded.get(k, 0)) for k in _FIELDS}
-            out["first_seen"] = loaded.get("first_seen") or self._pending_first_seen
+            out: dict[str, Any] = {k: _count(loaded.get(k, 0)) for k in _FIELDS}
+            first_seen = loaded.get("first_seen")
+            if not isinstance(first_seen, str) or not first_seen:
+                first_seen = self._pending_first_seen
+            out["first_seen"] = first_seen
             return out
 
     def _iso_now(self) -> str:

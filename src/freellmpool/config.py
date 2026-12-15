@@ -14,7 +14,7 @@ environment are returned by :func:`configured_providers`.
 from __future__ import annotations
 
 import copy
-import hashlib
+import io
 import ipaddress
 import logging
 import os
@@ -222,25 +222,26 @@ def known_aliases(env: dict[str, str] | None = None) -> list[str]:
 def _alias_cache_key(env: dict[str, str]) -> tuple[Any, ...]:
     """Stable cache key for alias discovery.
 
-    Only alias-related env vars and config-file path metadata affect
-    ``known_aliases``. File mtime/size keep gateway discovery fresh after config
-    edits without re-reading TOML on every `/v1/models` request.
+    Only alias-related env vars and the config file's ``[aliases]`` names affect
+    ``known_aliases``. The names come from the same single-read snapshot of the
+    file that the parse cache is keyed on, so the key always describes the
+    content it was computed from.
     """
-    path = _config_file_path(env)
-    config_sig = _path_signature(path)
+    data, error = _read_toml_cached(_path_signature(_config_file_path(env)))
+    cfg_aliases = data.get("aliases", {}) if error is None else {}
+    config_aliases = (
+        tuple(sorted({str(k) for k in cfg_aliases})) if isinstance(cfg_aliases, dict) else ()
+    )
     env_aliases = tuple(sorted((k, v) for k, v in env.items() if k.startswith(_ALIAS_ENV_PREFIX)))
-    return config_sig, env_aliases
+    return config_aliases, env_aliases
 
 
 # LRU eviction is fine here: a dropped entry recomputes from env/config metadata.
 @lru_cache(maxsize=64)
 def _known_aliases_cached(cache_key: tuple[Any, ...]) -> tuple[str, ...]:
-    config_sig, env_aliases = cache_key
-    path_str = config_sig[0]
+    config_aliases, env_aliases = cache_key
     aliases = set(_DEFAULT_ALIASES)
-    if path_str:
-        cfg = load_config_file({"FREELLMPOOL_CONFIG_FILE": path_str})
-        aliases.update(str(k) for k in cfg.get("aliases", {}))
+    aliases.update(config_aliases)
     aliases.update(k[len(_ALIAS_ENV_PREFIX) :] for k, _ in env_aliases)
     return tuple(sorted(aliases))
 
@@ -261,36 +262,40 @@ def _config_file_path(env: dict[str, str]) -> Path | None:
 
 
 def _path_signature(path: Path | None) -> tuple[Any, ...]:
-    """Cache identity for a config file: its path, existence, mode and content hash.
+    """Cache identity for a config file: its path, existence, mode and content.
 
-    Hashing the content (these files are a few KB) catches every edit, including a
-    same-size rewrite inside one filesystem timestamp tick or one that restores the
-    old mtime, which a stat-only key misses.
+    The content is the file's bytes from one read (these files are a few KB), and
+    the cached parsers parse exactly those bytes instead of reopening the path, so
+    a file replaced between two reads can never cache one version's parse under
+    another version's identity. Keying on the content also catches every edit,
+    including a same-size rewrite inside one filesystem timestamp tick or one that
+    restores the old mtime, which a stat-only key misses.
     """
     if path is None:
-        return ("", False, 0, "")
+        return ("", False, 0, b"")
     normalized = path.expanduser().resolve(strict=False)
     try:
         stat = normalized.stat()
     except OSError:
-        return (str(normalized), False, 0, "")
+        return (str(normalized), False, 0, b"")
+    content: bytes | str
     try:
-        digest = hashlib.sha256(normalized.read_bytes()).hexdigest()
+        content = normalized.read_bytes()
     except OSError as exc:  # present but unreadable: _read_toml_cached reports it
-        digest = f"unreadable:{exc.errno}"
-    return (str(normalized), True, int(stat.st_mode), digest)
+        content = f"unreadable:{exc.errno}"
+    return (str(normalized), True, int(stat.st_mode), content)
 
 
 @lru_cache(maxsize=128)
 def _read_toml_cached(signature: tuple[Any, ...]) -> tuple[dict[str, Any], tuple[Any, ...] | None]:
-    """Parse one immutable path/stat version, retaining sanitized error metadata."""
-    path_str, exists, *_ = signature
+    """Parse one immutable path/content version, retaining sanitized error metadata."""
+    path_str, exists, _mode, content = signature
     if not path_str or not exists:
         return {}, None
-    path = Path(path_str)
+    if not isinstance(content, bytes):
+        return {}, ("config_unreadable", None, None)
     try:
-        with path.open("rb") as handle:
-            data = tomllib.load(handle)
+        data = tomllib.load(io.BytesIO(content))
         return (data if isinstance(data, dict) else {}), None
     except tomllib.TOMLDecodeError as exc:
         message = str(exc)
@@ -299,15 +304,13 @@ def _read_toml_cached(signature: tuple[Any, ...]) -> tuple[dict[str, Any], tuple
         column = int(match.group(2)) if match else None
         if line is None or column is None:
             try:
-                text = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeError):
+                text = content.decode("utf-8")
+            except UnicodeError:
                 text = ""
             lines = text.splitlines() or [""]
             line = len(lines)
             column = len(lines[-1]) + 1
         return {}, ("toml_syntax", line, column)
-    except OSError:
-        return {}, ("config_unreadable", None, None)
 
 
 def load_config_file(env: dict[str, str] | None = None) -> dict[str, Any]:

@@ -8,6 +8,7 @@ never persisted.
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ from .errors import ProviderHTTPError
 from .models import Provider, Reply
 
 if TYPE_CHECKING:
+    from .client import HTTPResult
     from .router import Target
 
 try:  # pragma: no cover - Windows fallback
@@ -120,7 +122,7 @@ def _clean_feature(value: object) -> dict[str, Any] | None:
     classification = value.get("classification")
     verified_at = value.get("verified_at")
     count = value.get("verification_count")
-    if status not in STATUSES:
+    if not isinstance(status, str) or status not in STATUSES:
         return None
     if not isinstance(classification, str) or not _SAFE_CLASSIFICATION.fullmatch(classification):
         return None
@@ -497,6 +499,15 @@ def _canary_status(classification: str) -> str:
     return STATUS_FAIL
 
 
+def _single_attempt_post(
+    url: str, headers: dict[str, Any], json_body: dict[str, Any], timeout: float
+) -> HTTPResult:
+    """The built-in transport without its retry, so a canary is one request."""
+    from .client import default_post
+
+    return default_post(url, headers, json_body, timeout, max_attempts=1)
+
+
 def run_target_canaries(
     provider: Provider,
     model: str,
@@ -526,7 +537,9 @@ def run_target_canaries(
     if call_fn is None or stream_fn is None:
         from . import client
 
-        call_fn = call_fn or client.call
+        # The default transport retries a 503; keep the one-request-per-feature
+        # bound. Injected callables keep their own transport.
+        call_fn = call_fn or functools.partial(client.call, post=_single_attempt_post)
         stream_fn = stream_fn or client.stream_call
     api_key = provider.api_key(env)
     results: dict[str, dict[str, str]] = {}

@@ -11,7 +11,7 @@ import threading
 import time
 import weakref
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -61,6 +61,21 @@ def _reset_path_locks_after_fork() -> None:
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_path_locks_after_fork)
+
+
+def _flush_live_stores_at_exit() -> None:
+    """Persist every live store's pending batch at interpreter exit.
+
+    One module-level hook instead of an ``atexit`` entry per instance, whose bound
+    ``flush`` kept every store alive for the whole process. A store with a pending
+    batch cannot be collected before it flushes: its flush timer holds it.
+    """
+    for store in tuple(_LIVE_STORES):
+        with suppress(Exception):
+            store.flush()
+
+
+atexit.register(_flush_live_stores_at_exit)
 
 
 def default_route_health_path(env: dict[str, str] | None = None) -> Path:
@@ -165,8 +180,6 @@ class RouteHealthStore:
         self._future_top_level: dict[str, Any] = {}
         self._quarantine_on_write = False
         _LIVE_STORES.add(self)
-        if self.success_flush_every > 1:
-            atexit.register(self.flush)
 
     def _after_fork_child(self) -> None:
         """Drop parent-owned success samples and reset child-local locks."""
@@ -657,10 +670,14 @@ class RouteHealthStore:
     ) -> dict[str, dict[str, Any]]:
         if self.stale_after <= 0:
             return routes
+        # An open circuit or half-open probe whose deadline is still ahead is live
+        # state, not a stale sample: a provider's Retry-After can outlast the
+        # retention window, and dropping the row would reopen the route early.
         return {
             key: row
             for key, row in routes.items()
             if now - (_number(row.get("updated_at")) or 0.0) <= self.stale_after
+            or _circuit_deadline(row) > now
         }
 
     def _bound(self, routes: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -753,6 +770,16 @@ def _state(value: object) -> str:
     return value if isinstance(value, str) and value in _VALID_STATES else "closed"
 
 
+def _circuit_deadline(row: dict[str, Any]) -> float:
+    """When an open circuit or half-open probe lease ends; 0.0 for a closed one."""
+    state = _state(row.get("state"))
+    if state == "open":
+        return _number(row.get("open_until")) or 0.0
+    if state == "half_open":
+        return _number(row.get("half_open_until")) or 0.0
+    return 0.0
+
+
 def _record(row: dict[str, Any]) -> HealthRecord:
     failure_class = row.get("failure_class")
     if not isinstance(failure_class, str) or failure_class not in _VALID_FAILURE_CLASSES:
@@ -797,6 +824,4 @@ def _owns_transition(
     )
     if latest > lease.started_at:
         return False
-    if _state(row.get("state")) == "half_open":
-        return lease.generations.get(key) == _integer(row.get("lease_generation"))
     return True

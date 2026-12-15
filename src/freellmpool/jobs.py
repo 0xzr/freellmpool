@@ -18,7 +18,7 @@ import os
 import re
 import threading
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -295,13 +295,6 @@ class JobStore:
                         raise DuplicateJobError(
                             f"job with dedupe_key {dedupe_key!r} is already queued or running"
                         )
-                    if (
-                        job.spec.get("dedupe_key") == dedupe_key
-                        and job.status == JOB_STATUS_PENDING
-                    ):
-                        raise DuplicateJobError(
-                            f"job with dedupe_key {dedupe_key!r} is already queued"
-                        )
             seq = self._next_seq_locked()
             job_id = self._id_factory()
             created_at = self._iso_now()
@@ -523,6 +516,38 @@ class JobStore:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             fh.close()
 
+    @contextlib.contextmanager
+    def _runner_lock(self) -> Iterator[None]:
+        """Cross-process lock a runner holds while it selects and executes one job.
+
+        It is separate from the journal lock (``_file_lock``), which guards
+        only appends and replays, so ``add`` and ``cancel`` never wait on a
+        provider call. Because a runner holds this lock from the moment it
+        re-reads a job until that job's terminal event is appended, a
+        ``running`` job seen under the lock is truly stranded: the runner
+        that started it has exited, and the kernel released its flock when
+        the process died, so crash recovery still resumes it. A second
+        runner blocks here until the first finishes its current job.
+        No-op where flock is unavailable.
+        """
+        if fcntl is None:
+            yield
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_suffix(self.path.suffix + ".runner.lock")
+        try:
+            fh = open(lock_path, "w")
+        except OSError:
+            yield
+            return
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            fh.close()
+
     def _iso_now(self) -> str:
         return self._clock().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -576,6 +601,10 @@ def run_pending_jobs(
     event with an incremented attempt before doing the work. Old
     ``started`` records are never mutated — only new events are
     appended.
+
+    Each job is re-read and executed under the store's cross-process
+    runner lock, so a concurrent runner waits for a job that is running
+    instead of mistaking it for a stranded one and executing it twice.
     """
     if max_failures is not None and max_failures < 1:
         raise JobError("--max-failures must be >= 1")
@@ -601,27 +630,28 @@ def run_pending_jobs(
         if dry_run:
             # Dry-run never mutates the queue.
             continue
-        refreshed = store.get(job.job_id)
-        if refreshed is None:
-            continue
-        # Honour cancellation that arrived between snapshot and dispatch
-        # (the materialized view only flips to ``cancelled`` after a
-        # ``cancelled`` tombstone event is appended).
-        if refreshed.is_terminal and refreshed.status != JOB_STATUS_CANCELLED:
-            # Another runner already finished the job (e.g. terminal
-            # ``completed``/``failed`` appeared between snapshot and
-            # dispatch). Skip it without recording it as cancelled.
-            continue
-        if refreshed.status == JOB_STATUS_CANCELLED:
-            cancelled.append(refreshed)
-            continue
-        outcome = _execute_job(
-            refreshed,
-            store=store,
-            pool_factory=pool_factory,
-            record_store=record_store,
-            recipes_module=recipes_module,
-        )
+        with store._runner_lock():
+            refreshed = store.get(job.job_id)
+            if refreshed is None:
+                continue
+            # Honour cancellation that arrived between snapshot and dispatch
+            # (the materialized view only flips to ``cancelled`` after a
+            # ``cancelled`` tombstone event is appended).
+            if refreshed.is_terminal and refreshed.status != JOB_STATUS_CANCELLED:
+                # Another runner already finished the job (e.g. terminal
+                # ``completed``/``failed`` appeared between snapshot and
+                # dispatch). Skip it without recording it as cancelled.
+                continue
+            if refreshed.status == JOB_STATUS_CANCELLED:
+                cancelled.append(refreshed)
+                continue
+            outcome = _execute_job(
+                refreshed,
+                store=store,
+                pool_factory=pool_factory,
+                record_store=record_store,
+                recipes_module=recipes_module,
+            )
         if outcome is None:
             continue
         final = store.get(job.job_id) or refreshed
@@ -843,13 +873,10 @@ def _import_recipes() -> Any:
 def _default_pool_factory(pool_module: Any | None) -> Callable[[], Any]:
     if pool_module is not None:
 
-        def _make_factory() -> Callable[[], Any]:
-            def _factory() -> Any:
-                return pool_module.Pool.from_default_config()
+        def _module_factory() -> Any:
+            return pool_module.Pool.from_default_config()
 
-            return _factory
-
-        return _make_factory()
+        return _module_factory
     from .router import Pool
 
     def _factory() -> Any:
@@ -878,36 +905,6 @@ def _first_event_seq(job: Job) -> int:
     if not job.events:
         return 0
     return min(event.seq for event in job.events)
-
-
-def _is_retryable(job: Job) -> bool:
-    """A job is retryable when it is not yet terminal.
-
-    This covers both newly queued (pending) jobs and jobs whose last
-    event is a stranded ``started``/``running`` event from a crashed
-    previous run. The runner will append a fresh ``started`` event with
-    an incremented attempt before doing the actual work.
-    """
-    return not job.is_terminal
-
-
-def _stranded_jobs(jobs: Iterable[Job]) -> list[Job]:
-    """Return jobs whose last event is a non-terminal ``started``/``running``.
-
-    This is the crash signature: the JSONL ends with ``started`` (or any
-    other non-terminal running-state event) and never reached
-    ``completed``, ``failed``, or ``cancelled``. The runner re-runs these
-    by appending a new ``started`` event with an incremented attempt
-    before doing the real work.
-    """
-    stranded: list[Job] = []
-    for job in jobs:
-        if not job.events:
-            continue
-        last = job.events[-1]
-        if last.event in {JOB_EVENT_STARTED} and not job.is_terminal:
-            stranded.append(job)
-    return stranded
 
 
 def _materialize_event(event: JobEvent, prior: Job | None) -> Job:
