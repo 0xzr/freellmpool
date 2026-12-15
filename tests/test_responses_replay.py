@@ -60,3 +60,41 @@ def test_a_call_after_a_plain_assistant_message_starts_its_own_turn():
     )
     assert [m["role"] for m in messages] == ["user", "assistant", "assistant", "tool"]
     assert "tool_calls" not in messages[1]
+
+
+def test_multipart_function_output_keeps_its_text():
+    messages = _responses_input_to_messages(
+        {
+            "input": [
+                {"role": "user", "content": "go"},
+                _call("a", "first"),
+                _call("b", "second"),
+                {
+                    "type": "function_call_output",
+                    "call_id": "a",
+                    "output": [{"type": "input_text", "text": "res"}, {"type": "input_text", "text": "ult"}],
+                },
+                _output("b", "done"),
+            ]
+        }
+    )
+    tools = [m for m in messages if m["role"] == "tool"]
+    assert [(m["tool_call_id"], m["content"]) for m in tools] == [("a", "result"), ("b", "done")]
+
+
+def test_non_text_function_output_is_refused_not_dropped():
+    import pytest
+
+    with pytest.raises(ValueError, match="must be text"):
+        _responses_input_to_messages(
+            {
+                "input": [
+                    _call("a", "shot"),
+                    {
+                        "type": "function_call_output",
+                        "call_id": "a",
+                        "output": [{"type": "input_image", "image_url": "data:image/png;base64,AA"}],
+                    },
+                ]
+            }
+        )

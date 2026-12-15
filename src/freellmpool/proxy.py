@@ -1605,7 +1605,11 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
         def _handle_responses(self, req: dict[str, Any]) -> None:
             """Minimal OpenAI Responses API (/v1/responses) shim for Codex CLI
             and other Responses-based agents."""
-            messages = _responses_input_to_messages(req)
+            try:
+                messages = _responses_input_to_messages(req)
+            except ValueError as exc:
+                self._error(400, str(exc), "invalid_request_error")
+                return
             if not messages:
                 self._error(400, "'input' is required", "invalid_request_error")
                 return
@@ -2761,6 +2765,21 @@ def _responses_input_to_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
             if kind == "function_call_output":
                 call_id = item.get("call_id")
                 output = item.get("output")
+                if isinstance(output, list):
+                    # Multipart output: its text parts become the tool message.
+                    # Anything else (an image or file) cannot ride in a chat
+                    # tool message, so it is refused rather than dropped.
+                    if not all(
+                        isinstance(part, dict)
+                        and part.get("type") in {"input_text", "output_text", "text"}
+                        and isinstance(part.get("text"), str)
+                        for part in output
+                    ):
+                        raise ValueError(
+                            "function_call_output parts must be text; "
+                            "images and files in tool output are not supported"
+                        )
+                    output = "".join(part["text"] for part in output)
                 if isinstance(call_id, str) and call_id and isinstance(output, str):
                     messages.append(
                         {
