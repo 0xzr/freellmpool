@@ -1213,14 +1213,23 @@ def cmd_conformance_run(args: argparse.Namespace) -> int:
             features=features,
             timeout=args.timeout,
         )
-        for feature, result in results.items():
-            store.record(
-                target_provider,
-                target_model,
-                feature,
-                status=result["status"],
-                classification=result["classification"],
+        try:
+            for feature, result in results.items():
+                store.record(
+                    target_provider,
+                    target_model,
+                    feature,
+                    status=result["status"],
+                    classification=result["classification"],
+                )
+        except OSError as exc:
+            # The store refuses to save over evidence it could not read.
+            print(
+                f"freellmpool: could not save conformance evidence to {store.path} "
+                f"({exc.strerror or type(exc).__name__}); earlier evidence was kept",
+                file=sys.stderr,
             )
+            return 1
         rows.append({"provider": target_provider.id, "model": target_model, "features": results})
     if args.json:
         print(json.dumps(rows, separators=(",", ":"), sort_keys=True))

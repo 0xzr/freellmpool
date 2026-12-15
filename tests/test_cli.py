@@ -1776,3 +1776,36 @@ def test_cli_playground_probe_is_data_free_and_does_not_follow_redirects(
     redirect_handler = captured["handlers"][0]
     assert isinstance(redirect_handler, urllib.request.HTTPRedirectHandler)
     assert redirect_handler.redirect_request(None, None, 302, "", {}, "https://evil.invalid") is None
+
+
+def test_cli_conformance_run_reports_an_unsaveable_store_without_a_traceback(
+    monkeypatch, capsys, tmp_path
+):
+    from freellmpool.cli import main
+    from freellmpool.conformance import ConformanceStore
+
+    provider = Provider(
+        id="ready",
+        label="Ready",
+        adapter="openai",
+        base_url="https://ready.test/v1",
+        auth="none",
+        models=(Model("first"),),
+    )
+    store = ConformanceStore(tmp_path / "conformance.json")
+
+    def unreadable(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(store, "record", unreadable)
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [provider])
+    monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda: store)
+    monkeypatch.setattr(
+        "freellmpool.cli.run_target_canaries",
+        lambda provider, model, **kwargs: {"chat": {"status": "pass", "classification": "verified"}},
+    )
+
+    assert main(["conformance", "run", "--features", "chat"]) == 1
+    err = capsys.readouterr().err
+    assert "could not save conformance evidence" in err
+    assert "Permission denied" in err
