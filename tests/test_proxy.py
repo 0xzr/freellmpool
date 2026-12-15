@@ -547,9 +547,13 @@ const status = {{
   providers: [{{id: 'alpha', models: [{{name: 'small', ewma_ms: 125,
     success_rate: 0.75, circuit_state: 'closed'}}]}}]
 }};
+// Provider totals count a shared cap once: two models' own 50/day hints must
+// not be summed into 100 when the account allows 50 in total.
 const inventory = {{data: [{{id: 'alpha', status: 'ready', ready: true,
-  ready_models: 1, enabled_models: 1, cooldown_remaining_s: 0,
-  models: [{{used_today: 7, daily_limit: 100}}]}}]}};
+  ready_models: 2, enabled_models: 2, cooldown_remaining_s: 0,
+  used_today: 45, daily_limit: 50, remaining: 5,
+  models: [{{used_today: 30, daily_limit: 50, remaining: 5}},
+    {{used_today: 15, daily_limit: 50, remaining: 5}}]}}]}};
 const models = {{data: [{{id: 'alpha/small'}}]}};
 const response = payload => ({{status: 200, ok: true, json: async () => payload}});
 const payloadFor = path => path.startsWith('/v1/status') ? status
@@ -589,7 +593,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
   check(authenticated.every(call => call.authorization === 'Bearer secret'),
     'all dashboard requests must use bearer auth');
   check(elements['provider-rows'].children[0].children.map(cell => cell.textContent).join('|')
-    === 'alpha|ready|1/1|7 / 100|1/1 enabled models ready', 'capacity row missing');
+    === 'alpha|ready|2/2|45 / 50|2/2 enabled models ready', 'capacity row missing');
   check(elements['metrics-rows'].children[0].children.map(cell => cell.textContent).join('|')
     === 'alpha/small|125 ms|75%|closed', 'measured-health row missing');
 
@@ -723,6 +727,9 @@ def test_readyz_and_provider_inventory(server):
         "enabled_models",
         "ready_models",
         "cooldown_remaining_s",
+        "used_today",
+        "daily_limit",
+        "remaining",
         "models",
     }
     assert set(alpha["models"][0]) == {

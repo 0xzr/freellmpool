@@ -118,3 +118,28 @@ def test_mcp_quota_reports_outstanding_allowance(quota):
     lines = resp["result"]["content"][0]["text"].splitlines()
     assert next(line for line in lines if line.startswith("indep")).split() == ["indep", "60", "~120", "60"]
     assert next(line for line in lines if line.startswith("shared")).split() == ["shared", "45", "~50", "5"]
+
+
+def test_readiness_spent_shared_cap_is_not_ready():
+    from freellmpool.readiness import readiness_snapshot
+
+    snapshot = readiness_snapshot(
+        [SHARED], env=ENV, quota={"shared::m1": 25, "shared::m2": 25}, cooldowns={}
+    )
+    provider = snapshot.providers[0]
+    assert (provider.status, provider.ready_models) == ("quota_exhausted", 0)
+    assert {m.name: m.remaining for m in provider.models} == {"m1": 0, "m2": 0, "m3": 0}
+    payload = snapshot.provider_payload()["data"][0]
+    assert (payload["used_today"], payload["daily_limit"], payload["remaining"]) == (50, 50, 0)
+
+
+def test_capacity_counts_the_shared_cap_once():
+    from freellmpool.capacity import build_capacity_report
+
+    class FakeQuota:
+        def snapshot(self):
+            return {"shared::m1": 25, "shared::m2": 25}
+
+    report = build_capacity_report(env=ENV, quota=FakeQuota(), catalog=[SHARED])
+    row = report.providers[0]
+    assert (row.status, row.quota_hint, row.used_today) == ("exhausted", 50, 50)

@@ -137,6 +137,9 @@ When none are ready, `status` is `not_ready` and `reason` is
     "enabled_models": 1,
     "ready_models": 1,
     "cooldown_remaining_s": 0.0,
+    "used_today": 0,
+    "daily_limit": 1000,
+    "remaining": 1000,
     "models": [{
       "id": "provider-id/model-id",
       "name": "model-id",
@@ -154,7 +157,10 @@ Only those fields are emitted. `total_providers` and `data` mean the active
 `Pool` inventory, including an unconfigured provider only when a caller
 explicitly constructed such a Pool. `rpd == 0` means unknown/unmetered;
 `daily_limit` and `remaining` are then `null`, and the model is not
-considered exhausted. Missing credentials make `configured=false` and status
+considered exhausted. The provider-level `used_today` counts every model,
+`daily_limit` is a shared account cap (for example OpenRouter's 50/day) counted
+once or else the sum of the model limits, and a model's `remaining` never
+exceeds what is left of a shared cap. Missing credentials make `configured=false` and status
 `unconfigured`. Disabled models are omitted.
 
 For `/v1/models`, absent `ready` and exactly one `ready=false` or `ready=0`

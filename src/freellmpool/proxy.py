@@ -2360,18 +2360,13 @@ function appendCells(row, values) {
   }
 }
 function quotaSummary(provider) {
+  // Provider totals count every model's usage and a shared account cap once.
   const providerModels = Array.isArray(provider.models) ? provider.models : [];
-  let used = 0;
-  let limitedQuota = 0;
-  let hasUnmeteredModel = false;
-  for (const model of providerModels) {
-    used += Number(model.used_today || 0);
-    if (model.daily_limit === null || model.daily_limit === undefined) {
-      hasUnmeteredModel = true;
-    } else {
-      limitedQuota += Number(model.daily_limit || 0);
-    }
-  }
+  const used = Number(provider.used_today || 0);
+  const limitedQuota = Number(provider.daily_limit || 0);
+  const hasUnmeteredModel = providerModels.some(
+    model => model.remaining === null || model.remaining === undefined
+  );
   let quota = formatNumber(limitedQuota);
   if (hasUnmeteredModel) quota = limitedQuota ? quota + ' + unmetered' : 'unmetered';
   return formatNumber(used) + ' / ' + quota;
