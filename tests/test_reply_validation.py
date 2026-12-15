@@ -141,3 +141,15 @@ def test_anthropic_tool_choice_none_forbids_tool_calls():
         }
     )
     assert chat["tool_choice"] == "none"
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        [{"type": "custom", "function": {"name": "f"}}],
+        [{"type": "function", "function": {"name": ["f"]}}],
+    ],
+)
+def test_tool_calls_need_a_valid_function_definition(providers, env, quota, tools):
+    with pytest.raises(AllProvidersExhausted, match="not offered"):
+        _chat(providers, env, quota, _tool_body("f", "{}"), tools=tools)

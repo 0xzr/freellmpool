@@ -613,3 +613,18 @@ def test_buffered_reply_with_a_null_error_field_is_fine():
     )
     body = {"choices": [{"message": {"content": "ok"}, "error": None}], "error": None}
     assert C._openai_reply(provider, "m", body).text == "ok"
+
+
+def test_tool_call_ids_are_unique_and_types_respected():
+    calls = C._valid_tool_calls(
+        [
+            {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+            {"type": "function", "function": {"name": "g", "arguments": "{}"}},
+            {"id": "call_1", "type": "function", "function": {"name": "h", "arguments": "{}"}},
+            {"id": "x", "type": "custom", "function": {"name": "k", "arguments": "{}"}},
+        ]
+    )
+    assert [c["function"]["name"] for c in calls] == ["f", "g", "h"]
+    ids = [c["id"] for c in calls]
+    assert ids[0] == "call_1"
+    assert len(set(ids)) == 3

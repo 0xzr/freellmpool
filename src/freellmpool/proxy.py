@@ -1434,7 +1434,14 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 self._error(400, "each message must be an object", "invalid_request_error")
                 return
             norm = _normalize_messages(messages)
-            tools = req.get("tools") if isinstance(req.get("tools"), list) else None
+            tools = req.get("tools") or None
+            if tools is not None and not _valid_chat_tools(tools):
+                self._error(
+                    400,
+                    "'tools' must be an array of function tools, each with a non-empty name",
+                    "invalid_request_error",
+                )
+                return
             response_format = req.get("response_format")
             if response_format is not None and not isinstance(response_format, dict):
                 self._error(
@@ -2810,6 +2817,18 @@ def _responses_input_to_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
                 normalized_content = str(content)
             messages.append({"role": role, "content": normalized_content})
     return messages
+
+
+def _valid_chat_tools(tools: object) -> bool:
+    """Chat Completions ``tools``: a list of function tools with string names."""
+    return isinstance(tools, list) and all(
+        isinstance(tool, dict)
+        and tool.get("type", "function") == "function"
+        and isinstance(tool.get("function"), dict)
+        and isinstance(tool["function"].get("name"), str)
+        and bool(tool["function"]["name"])
+        for tool in tools
+    )
 
 
 def _responses_tools_to_chat(req: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, object | None]:

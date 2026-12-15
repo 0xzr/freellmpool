@@ -159,9 +159,12 @@ def _tool_call_problem(
     if finish_reason in ("length", "content_filter"):
         return f"tool call stopped early ({finish_reason})"
     offered = {
-        tool["function"].get("name")
+        tool["function"]["name"]
         for tool in tools
-        if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+        if isinstance(tool, dict)
+        and tool.get("type", "function") == "function"
+        and isinstance(tool.get("function"), dict)
+        and isinstance(tool["function"].get("name"), str)
     }
     forced = None
     if isinstance(tool_choice, dict) and isinstance(tool_choice.get("function"), dict):

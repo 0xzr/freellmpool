@@ -98,3 +98,36 @@ def test_non_text_function_output_is_refused_not_dropped():
                 ]
             }
         )
+
+
+def test_chat_tools_must_be_named_function_tools(providers, env, quota):
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+
+    import pytest
+    from helpers import make_post
+
+    from freellmpool.proxy import serve
+    from freellmpool.router import Pool
+
+    pool = Pool(providers[:1], quota=quota, env=env, post=make_post({}))
+    httpd = serve(pool, host="127.0.0.1", port=0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        for tools in ([{"type": "custom", "function": {"name": "f"}}], [{"type": "function"}], "f"):
+            req = urllib.request.Request(
+                base + "/v1/chat/completions",
+                data=json.dumps(
+                    {"model": "auto", "tools": tools, "messages": [{"role": "user", "content": "hi"}]}
+                ).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req)  # noqa: S310 - local test server
+            assert exc_info.value.code == 400
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

@@ -114,14 +114,18 @@ def _usage_of(body: dict[str, Any], key: str = "usage") -> dict[str, Any]:
 def _valid_tool_calls(raw: object) -> list[dict[str, Any]]:
     """Normalize tool calls to named functions with ids and text arguments.
 
-    Entries that are not a named function (e.g. ``[null]``) are dropped. Object
-    arguments are serialized and missing ones become ``{}``; anything else is
-    kept as sent, so the router can reject a reply whose arguments are not a
-    JSON object instead of the client inventing them.
+    Entries that are not a named function (e.g. ``[null]``, or an explicit
+    non-function ``type``) are dropped. Object arguments are serialized and
+    missing ones become ``{}``; anything else is kept as sent, so the router can
+    reject a reply whose arguments are not a JSON object instead of the client
+    inventing them. Ids are unique: a missing or repeated id gets a fresh one
+    that no other call in the reply uses.
     """
-    calls: list[dict[str, Any]] = []
-    for index, call in enumerate(raw if isinstance(raw, list) else []):
+    valid: list[tuple[dict[str, Any], str, Any]] = []
+    for call in raw if isinstance(raw, list) else []:
         if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+            continue
+        if call.get("type") not in (None, "function"):
             continue
         function: dict[str, Any] = call["function"]
         name = function.get("name")
@@ -132,13 +136,24 @@ def _valid_tool_calls(raw: object) -> list[dict[str, Any]]:
             arguments = json.dumps(arguments)
         elif arguments is None or arguments == "":
             arguments = "{}"
+        valid.append((call, name, arguments))
+    supplied = {c.get("id") for c, _, _ in valid if isinstance(c.get("id"), str) and c.get("id")}
+    used: set[str] = set()
+    calls: list[dict[str, Any]] = []
+    for index, (call, name, arguments) in enumerate(valid):
         call_id = call.get("id")
+        if not (isinstance(call_id, str) and call_id) or call_id in used:
+            n = index
+            while f"call_{n}" in supplied or f"call_{n}" in used:
+                n += 1
+            call_id = f"call_{n}"
+        used.add(call_id)
         calls.append(
             {
                 **call,
-                "id": call_id if isinstance(call_id, str) and call_id else f"call_{index}",
+                "id": call_id,
                 "type": "function",
-                "function": {**function, "name": name, "arguments": arguments},
+                "function": {**call["function"], "name": name, "arguments": arguments},
             }
         )
     return calls
