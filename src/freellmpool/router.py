@@ -1591,15 +1591,11 @@ class Pool:
                 completion_tokens=reply.completion_tokens or 0,
             )
             # A cut-off answer is never cached: a hit would replay it as complete.
-            entry = _cache_entry(reply, target, self.env)
-            if (
-                self._cache is not None
-                and cache_key is not None
-                and entry is not None
-                and not reply.finish_reason
-            ):
-                self._cache.put(cache_key, entry)
-                emit(self._on_event, "cache_store", key=cache_key, target=target.name)
+            if self._cache is not None and cache_key is not None and not reply.finish_reason:
+                entry = _cache_entry(reply, target, self.env)
+                if entry is not None:
+                    self._cache.put(cache_key, entry)
+                    emit(self._on_event, "cache_store", key=cache_key, target=target.name)
             return reply
 
         emit(self._on_event, "exhausted", attempts=len(attempts))

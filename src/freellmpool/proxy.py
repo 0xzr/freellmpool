@@ -1168,10 +1168,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             requested = req.get("model")
             # Resolve "auto" / "provider" / "provider/model" / bare model against
             # the embedder providers, so a pinned embedder id is honored.
-            provider_filter = None
-            model = None
-            if isinstance(requested, str) and requested not in ("", "auto"):
-                provider_filter, model = _parse_model(requested, pool.embedders)
+            provider_filter, model = _parse_model(requested, pool.embedders)
             try:
                 reply = pool.embed(inputs, model=model, providers=provider_filter)
             except NoProvidersConfigured as exc:
@@ -1215,10 +1212,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 )
                 return
             # Resolve "auto" / "provider" / "provider/model" against the transcriber providers.
-            provider_filter = None
-            model = None
-            if requested and requested not in ("", "auto"):
-                provider_filter, model = _parse_model(requested, pool.transcribers)
+            provider_filter, model = _parse_model(requested, pool.transcribers)
             try:
                 reply = pool.transcribe(
                     audio,
