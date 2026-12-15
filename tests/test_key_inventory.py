@@ -178,3 +178,85 @@ def test_upsert_config_key_replaces_through_a_symlink_at_0600(tmp_path):
     assert 'GROQ_API_KEY = "new"' in target.read_text(encoding="utf-8")
     if hasattr(os, "fchmod"):
         assert oct(target.stat().st_mode & 0o777) == "0o600"
+
+
+_TWO_RECORDS = (
+    "# my keys\n"
+    "[[keys]]\n"
+    'provider = "groq"\n'
+    'env_var = "GROQ_API_KEY"\n'
+    "created_at = 2026-06-05\n"
+    'rotated_by = "me"\n'
+    "\n"
+    "[[keys]]\n"
+    'provider = "cerebras"\n'
+    'env_var = "CEREBRAS_API_KEY"\n'
+)
+
+
+def test_append_inventory_record_reads_the_inventory_once(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    path = tmp_path / "keys.toml"
+    path.write_text(_TWO_RECORDS, encoding="utf-8")
+    real_open = Path.open
+    reads = 0
+
+    def first_read_only(self, mode="r", *args, **kwargs):
+        nonlocal reads
+        if self == path and "r" in mode:
+            reads += 1
+            if reads > 1:
+                raise OSError(5, "transient read failure")
+        return real_open(self, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", first_read_only)
+        append_inventory_record(KeyRecord(provider="mistral", env_var="MISTRAL_API_KEY"), path)
+
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith(_TWO_RECORDS)
+    assert [(r.provider, r.created_at) for r in load_inventory(path)] == [
+        ("groq", "2026-06-05"),
+        ("cerebras", None),
+        ("mistral", None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        '[keys]\nprovider = "groq"\nenv_var = "GROQ_API_KEY"\n',
+        'keys = [{ provider = "groq", env_var = "GROQ_API_KEY" }]\n',
+        'keys = ["groq"]\n',
+    ],
+)
+def test_append_inventory_record_refuses_layouts_it_cannot_extend(tmp_path, original):
+    path = tmp_path / "keys.toml"
+    path.write_text(original, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"\[\[keys\]\]"):
+        append_inventory_record(KeyRecord(provider="mistral", env_var="MISTRAL_API_KEY"), path)
+
+    assert path.read_text(encoding="utf-8") == original
+
+
+def test_save_key_refuses_one_file_for_config_and_inventory(tmp_path):
+    from freellmpool.key_inventory import save_key
+
+    path = tmp_path / "config.toml"
+    original = '[keys]\nGROQ_API_KEY = "keep-me"\n'
+    path.write_text(original, encoding="utf-8")
+    link = tmp_path / "keys.toml"
+    link.symlink_to(path)
+
+    for inventory in (path, link):
+        with pytest.raises(ValueError, match="both the config file and the key inventory"):
+            save_key(
+                {"CEREBRAS_API_KEY": "new"},
+                KeyRecord(provider="cerebras", env_var="CEREBRAS_API_KEY"),
+                config_path=path,
+                inventory_path=inventory,
+            )
+
+    assert path.read_text(encoding="utf-8") == original

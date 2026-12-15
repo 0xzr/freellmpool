@@ -59,3 +59,37 @@ def test_keys_add_stops_before_writing_when_inventory_is_unreadable(
     assert config.read_text(encoding="utf-8") == '[keys]\nGROQ_API_KEY = "keep-me"\n'
     assert inventory.read_bytes() == BROKEN["invalid TOML"]
     assert "not readable TOML" in capsys.readouterr().err
+
+
+def test_keys_add_checks_the_inventory_layout_before_writing_the_config(
+    tmp_path, monkeypatch, capsys
+):
+    from freellmpool.cli import main
+
+    config = tmp_path / "config.toml"
+    config.write_text('[keys]\nGROQ_API_KEY = "keep-me"\n', encoding="utf-8")
+    inventory = tmp_path / "keys.toml"
+    table_inventory = '[keys]\nprovider = "groq"\nenv_var = "GROQ_API_KEY"\n'
+    inventory.write_text(table_inventory, encoding="utf-8")
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(config))
+    monkeypatch.setenv("FREELLMPOOL_KEYS_PATH", str(inventory))
+
+    assert main(["keys", "add", "cerebras", "--value", "new", "--yes"]) == 3
+
+    assert config.read_text(encoding="utf-8") == '[keys]\nGROQ_API_KEY = "keep-me"\n'
+    assert inventory.read_text(encoding="utf-8") == table_inventory
+    assert "[[keys]]" in capsys.readouterr().err
+
+
+def test_keys_add_refuses_one_file_for_config_and_inventory(tmp_path, monkeypatch, capsys):
+    from freellmpool.cli import main
+
+    config = tmp_path / "config.toml"
+    config.write_text('[keys]\nGROQ_API_KEY = "keep-me"\n', encoding="utf-8")
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(config))
+    monkeypatch.setenv("FREELLMPOOL_KEYS_PATH", str(config))
+
+    assert main(["keys", "add", "cerebras", "--value", "new", "--yes"]) == 3
+
+    assert config.read_text(encoding="utf-8") == '[keys]\nGROQ_API_KEY = "keep-me"\n'
+    assert "both the config file and the key inventory" in capsys.readouterr().err

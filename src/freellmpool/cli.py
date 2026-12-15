@@ -775,14 +775,7 @@ def cmd_keys_add(args: argparse.Namespace) -> int:
     from datetime import date
 
     from .config import load_catalog, load_config_file
-    from .key_inventory import (
-        KeyRecord,
-        append_inventory_record,
-        default_config_path,
-        default_inventory_path,
-        read_existing_toml,
-        upsert_config_key,
-    )
+    from .key_inventory import KeyRecord, default_config_path, save_key
 
     if getattr(args, "provider_arg", None) and not args.provider:
         args.provider = args.provider_arg
@@ -829,13 +822,9 @@ def cmd_keys_add(args: argparse.Namespace) -> int:
             return 1
 
     try:
-        # Check both files first, so an unreadable one stops us before any write.
-        read_existing_toml(default_config_path())
-        read_existing_toml(default_inventory_path())
-        config_path = upsert_config_key(provider.key_env, value)
-        for env_var, extra_value in extra_values.items():
-            config_path = upsert_config_key(env_var, extra_value)
-        inventory_path = append_inventory_record(
+        # Both files are checked before either is written.
+        config_path, inventory_path = save_key(
+            {provider.key_env: value, **extra_values},
             KeyRecord(
                 provider=provider.id,
                 env_var=provider.key_env,
@@ -843,9 +832,9 @@ def cmd_keys_add(args: argparse.Namespace) -> int:
                 created_at=date.today().isoformat(),
                 commercial_allowed=args.commercial_allowed,
                 notes=args.notes or "added with freellmpool keys add",
-            )
+            ),
         )
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         print(f"freellmpool: {exc}", file=sys.stderr)
         return 3
     written_names = [str(provider.key_env), *extra_values]

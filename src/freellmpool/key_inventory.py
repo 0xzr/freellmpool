@@ -158,14 +158,15 @@ def _write_private(path: Path, text: str) -> None:
         raise
 
 
-def read_existing_toml(path: Path) -> dict[str, Any]:
-    """Parse a file we are about to rewrite: {} if it does not exist, and a
-    ValueError if it exists but cannot be read, so it is never overwritten."""
+def read_existing_toml(path: Path) -> tuple[str, dict[str, Any]]:
+    """Read and parse a file we are about to rewrite: ("", {}) if it does not
+    exist, and a ValueError if it exists but cannot be read, so it is never
+    overwritten."""
     try:
-        with path.open("rb") as fh:
-            return tomllib.load(fh)
+        text = path.read_bytes().decode("utf-8")
+        return text, tomllib.loads(text)
     except FileNotFoundError:
-        return {}
+        return "", {}
     except (OSError, ValueError, RecursionError):  # TOMLDecodeError and bad UTF-8 are ValueErrors
         raise ValueError(
             f"{path} exists but is not readable TOML; fix it or move it aside, then retry"
@@ -185,7 +186,7 @@ def upsert_config_key(env_var: str, value: str, path: Path | None = None) -> Pat
 
 
 def _config_with_keys(path: Path, values: dict[str, str]) -> str:
-    data = read_existing_toml(path)
+    _text, data = read_existing_toml(path)
     keys = data.get("keys", {})
     if isinstance(keys, dict) and all(isinstance(table, dict) for table in data.values()):
         data["keys"] = {**keys, **values}
@@ -202,14 +203,71 @@ def _config_with_keys(path: Path, values: dict[str, str]) -> str:
 def append_inventory_record(record: KeyRecord, path: Path | None = None) -> Path:
     """Append a metadata record to keys.toml unless the same provider/env exists."""
     path = path or default_inventory_path()
-    read_existing_toml(path)  # refuse to replace an inventory we cannot read
-    records = load_inventory(path)
-    exists = any(r.provider == record.provider and r.env_var == record.env_var for r in records)
-    if not exists:
-        records.append(record)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_dump_inventory(records), encoding="utf-8")
+    text = _inventory_with_record(path, record)
+    if text is not None:
+        _write_private(path, text)
     return path
+
+
+def save_key(
+    values: dict[str, str],
+    record: KeyRecord,
+    *,
+    config_path: Path | None = None,
+    inventory_path: Path | None = None,
+) -> tuple[Path, Path]:
+    """Write key values to config.toml and their metadata record to keys.toml.
+
+    Both files are read once and their new text prepared before either is
+    replaced, so an unreadable or unfamiliar file stops with nothing written.
+    """
+    config_path = config_path or default_config_path()
+    inventory_path = inventory_path or default_inventory_path()
+    if _same_file(config_path, inventory_path):
+        raise ValueError(
+            f"{config_path} is both the config file and the key inventory; "
+            "point FREELLMPOOL_KEYS_PATH at a separate keys.toml"
+        )
+    config_text = _config_with_keys(config_path, values)
+    inventory_text = _inventory_with_record(inventory_path, record)
+    _write_private(config_path, config_text)
+    if inventory_text is not None:
+        _write_private(inventory_path, inventory_text)
+    return config_path, inventory_path
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except OSError:  # one of them does not exist yet
+        return os.path.realpath(first) == os.path.realpath(second)
+
+
+def _inventory_with_record(path: Path, record: KeyRecord) -> str | None:
+    """keys.toml text with ``record`` appended, or None when it is already there.
+
+    The file is parsed once, strictly. Anything but ``[[keys]]`` records, or
+    an append that would not parse back to those records plus the new one, is
+    refused instead of rewritten without the user's records.
+    """
+    text, data = read_existing_toml(path)
+    rows = data.get("keys", [])
+    if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+        for row in rows:
+            known = KeyRecord.from_row(row)
+            if (known.provider, known.env_var) == (record.provider, record.env_var):
+                return None
+        block = _dump_inventory([record])
+        separator = "" if not text else ("\n" if text.endswith("\n") else "\n\n")
+        updated = text + separator + block
+        expected = {**data, "keys": [*rows, *tomllib.loads(block)["keys"]]}
+        with contextlib.suppress(tomllib.TOMLDecodeError):
+            if tomllib.loads(updated) == expected:
+                return updated
+    raise ValueError(
+        f"{path} does not hold its records as [[keys]] entries; "
+        "fix it or move it aside, then retry"
+    )
 
 
 def _dump_inventory(records: list[KeyRecord]) -> str:
