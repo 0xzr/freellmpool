@@ -829,7 +829,9 @@ def test_interrupted_stream_records_one_failure_and_no_success(providers, env, q
     pool = Pool(providers[:1], quota=quota, env=env, stream_post=stream_post)
     gen = pool.stream_chat([{"role": "user", "content": "hi"}])
     meta = next(gen)
-    with pytest.raises(Exception):
+    from freellmpool.errors import ProviderHTTPError
+
+    with pytest.raises(ProviderHTTPError, match="before"):
         list(gen)
     stat = pool.metrics.get(f"{meta['provider']}/{meta['model']}")
     assert (stat.ok, stat.fail) == (0, 1)
