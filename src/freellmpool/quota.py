@@ -212,41 +212,28 @@ class QuotaStore:
     def record(self, provider_id: str, model: str, n: int = 1) -> int:
         with self._lock:
             self._prepare_after_fork_locked()
-            if self.flush_every <= 1:
-                return self._record_and_save_locked(provider_id, model, n)
-
+            # Every increment is queued, an unbatched one as a batch of one: a
+            # failed read or write keeps it pending for the retry instead of
+            # losing it on the next reload.
             day = _utc_day(self._clock())
             bucket = self._today()
             key = self._key(provider_id, model)
-            bucket[key] = _count(bucket.get(key)) + n
-            self._pending_counts.setdefault(day, {})
-            self._pending_counts[day][key] = int(self._pending_counts[day].get(key, 0)) + n
+            bucket[key] = count = _count(bucket.get(key)) + n
+            pending = self._pending_counts.setdefault(day, {})
+            pending[key] = pending.get(key, 0) + n
             self._pending_ops += 1
-            count = bucket[key]
-            if self._pending_ops >= self.flush_every:
+            if self.flush_every <= 1:
+                # The flush reloads under the lock so concurrent processes'
+                # increments survive (we'd otherwise write a stale whole-file
+                # snapshot over theirs); report the merged count.
+                self._flush_locked(drop_stale_days=True)
+                count = _count(self._today().get(key))
+            elif self._pending_ops >= self.flush_every:
                 self._flush_locked()
-            if self._pending_counts:
-                self._schedule_flush_locked()
-            return int(count)
-
-    def _record_and_save_locked(self, provider_id: str, model: str, n: int) -> int:
-        # Queue the increment as a batch of one: a failed read or write keeps it
-        # pending for the retry instead of losing it on the next reload.
-        day = _utc_day(self._clock())
-        bucket = self._today()
-        key = self._key(provider_id, model)
-        bucket[key] = _count(bucket.get(key)) + n
-        self._pending_counts.setdefault(day, {})
-        self._pending_counts[day][key] = int(self._pending_counts[day].get(key, 0)) + n
-        self._pending_ops += 1
-        # The flush reloads under the lock so concurrent processes' increments
-        # survive (we'd otherwise write a stale whole-file snapshot over theirs).
-        self._flush_locked(drop_stale_days=True)
-        if self._pending_counts:
             # Quota is advisory — never let a persistence hiccup abort an
             # otherwise-successful completion; retry the merge later.
             self._schedule_flush_locked()
-        return _count(self._today().get(key))
+            return count
 
     def flush(self) -> None:
         """Persist any locally batched quota increments."""
