@@ -172,9 +172,10 @@ def _model_ids(pool: Pool, ready_model_ids: frozenset[str] | None = None) -> lis
     return ids
 
 
-def _openai_models_payload(
-    pool: Pool, ready_model_ids: frozenset[str] | None = None
-) -> dict[str, Any]:
+def _model_evidence(
+    pool: Pool, ids: list[str]
+) -> list[tuple[str, dict[str, Any], list[str]]]:
+    """``(id, conformance evidence, verified features)`` for each discovered model id."""
     target_lookup = {
         f"{provider.id}/{model.name}": (provider, model.name)
         for provider in pool.providers
@@ -184,20 +185,36 @@ def _openai_models_payload(
     conformance_snapshot = (
         pool.conformance.snapshot() if pool.conformance is not None else None
     )
-    data = []
-    for model_id in _model_ids(pool, ready_model_ids):
-        row: dict[str, Any] = {"id": model_id, "object": "model", "owned_by": "freellmpool"}
+    rows = []
+    for model_id in ids:
         target = target_lookup.get(model_id)
         evidence = (
             pool.conformance.evidence(*target, snapshot=conformance_snapshot)
             if target is not None and pool.conformance is not None
             else {}
         )
-        row["capabilities"] = evidence
-        row["verified_features"] = sorted(
+        verified = sorted(
             feature for feature, result in evidence.items() if result.get("status") == "pass"
         )
-        data.append(row)
+        rows.append((model_id, evidence, verified))
+    return rows
+
+
+def _openai_models_payload(
+    pool: Pool, ready_model_ids: frozenset[str] | None = None
+) -> dict[str, Any]:
+    data = [
+        {
+            "id": model_id,
+            "object": "model",
+            "owned_by": "freellmpool",
+            "capabilities": evidence,
+            "verified_features": verified,
+        }
+        for model_id, evidence, verified in _model_evidence(
+            pool, _model_ids(pool, ready_model_ids)
+        )
+    ]
     return {"object": "list", "data": data}
 
 
@@ -207,37 +224,17 @@ def _anthropic_models_payload(
     ids = _model_ids(pool, ready_model_ids)
     if ready_model_ids is None:
         ids.extend(a for a in known_aliases(pool.env) if a.startswith("claude-") and a not in ids)
-    target_lookup = {
-        f"{provider.id}/{model.name}": (provider, model.name)
-        for provider in pool.providers
-        for model in provider.models
-        if model.enabled
-    }
-    conformance_snapshot = (
-        pool.conformance.snapshot() if pool.conformance is not None else None
-    )
-    data = []
-    for mid in ids:
-        target = target_lookup.get(mid)
-        evidence = (
-            pool.conformance.evidence(*target, snapshot=conformance_snapshot)
-            if target is not None and pool.conformance is not None
-            else {}
-        )
-        data.append(
-            {
+    data = [
+        {
             "type": "model",
             "id": mid,
             "display_name": mid,
             "created_at": "2024-01-01T00:00:00Z",
-                "capabilities": evidence,
-                "verified_features": sorted(
-                    feature
-                    for feature, result in evidence.items()
-                    if result.get("status") == "pass"
-                ),
-            }
-        )
+            "capabilities": evidence,
+            "verified_features": verified,
+        }
+        for mid, evidence, verified in _model_evidence(pool, ids)
+    ]
     return {
         "data": data,
         "has_more": False,
