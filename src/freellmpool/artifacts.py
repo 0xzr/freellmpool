@@ -304,14 +304,19 @@ def lacks_final_newline(path: Path) -> bool:
     newline. An object appended straight after it would join that line, and
     readers would drop both as one malformed line, so appenders start a new
     line first. The fragment itself stays (the file is append-only) and is
-    skipped on read.
+    skipped on read. A tail that cannot be read counts as unterminated: the
+    worst case is a blank line, which readers skip.
     """
     try:
         with path.open("rb") as tail:
+            if tail.seek(0, os.SEEK_END) == 0:
+                return False
             tail.seek(-1, os.SEEK_END)
             return tail.read(1) != b"\n"
-    except OSError:  # missing, unreadable, or empty (cannot seek before the start)
+    except FileNotFoundError:
         return False
+    except OSError:
+        return True
 
 
 def _read_jsonl_dicts(path: Path, *, strict: bool = False) -> list[dict[str, Any]]:

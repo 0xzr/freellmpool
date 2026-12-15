@@ -281,3 +281,29 @@ def test_report_files_are_written_to_deterministic_paths(tmp_path):
     assert html_path == tmp_path / "data" / "reports" / f"{record.run_id}.html"
     assert md_path.read_text(encoding="utf-8").startswith("# job report")
     assert html_path.read_text(encoding="utf-8").startswith("<!doctype html>")
+
+
+def test_append_after_an_unreadable_tail_keeps_both_records(tmp_path, monkeypatch):
+    """When the newline check cannot read the tail, the append still starts a new
+    line rather than risk joining an unterminated record."""
+    from freellmpool.artifacts import lacks_final_newline
+
+    store = _store(tmp_path)
+    first = store.append_new(kind="ask", title="first", output="one")
+    store.path.write_text(store.path.read_text(encoding="utf-8").rstrip("\n"), encoding="utf-8")
+    real_open = Path.open
+
+    def failing_tail_read(self, mode="r", *args, **kwargs):
+        if self == store.path and mode == "rb":
+            raise PermissionError(13, "Permission denied")
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", failing_tail_read)
+    second = store.append_new(kind="ask", title="second", output="two")
+    monkeypatch.setattr(Path, "open", real_open)
+
+    assert store.records(strict=True) == [first, second]
+    empty = tmp_path / "empty.jsonl"
+    empty.write_bytes(b"")
+    assert lacks_final_newline(empty) is False
+    assert lacks_final_newline(tmp_path / "missing.jsonl") is False
