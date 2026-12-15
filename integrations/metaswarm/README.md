@@ -41,12 +41,13 @@ with `error_type: "helper_unavailable"` and the helper's error in `raw_log`
 instead of misreporting provider authentication, and `health` prints a warning.
 
 Configure the strong review providers used by your model list. The default panel
-spans Mistral, NVIDIA, and OpenRouter credentials:
+uses five different providers so one exhausted or revoked key never empties it.
+OVHcloud and Kilo need no key; the other three use free keys:
 
 ```sh
-export MISTRAL_API_KEY=...
-export NVIDIA_API_KEY=...
 export OPENROUTER_API_KEY=...
+export COHERE_API_KEY=...
+export GROQ_API_KEY=...
 ```
 
 Alternatively use `freellmpool keys add <provider>` and keep the generated key
@@ -67,13 +68,13 @@ adapters:
     model: "strong-long-context"
     routing: "quality"
     review_mode: "strong"
-    strong_providers: ["mistral", "nvidia", "openrouter"]
+    strong_providers: ["openrouter", "ovh", "cohere", "groq", "kilo"]
     strong_models:
-      - "nvidia/moonshotai/kimi-k3"
-      - "nvidia/nvidia/nemotron-3-ultra-550b-a55b"
-      - "mistral/mistral-medium-latest"
       - "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
-      - "openrouter/nvidia/nemotron-3-super-120b-a12b:free"
+      - "ovh/Qwen3.5-397B-A17B"
+      - "cohere/command-a-plus-05-2026"
+      - "groq/openai/gpt-oss-120b"
+      - "kilo/nvidia/nemotron-3-ultra-550b-a55b:free"
     max_models: 7
     max_tokens: 65536
     provider_timeout_seconds: 600
@@ -133,5 +134,5 @@ required environment variable names or provider ids but not secret values.
 | `FREELLMPOOL_ADAPTER_PATH` | Sanitized `PATH` used for child `freellmpool` calls. |
 | `METASWARM_LOG_DIR` | Directory for raw review logs. |
 
-Use provider keys from your environment (`MISTRAL_API_KEY`, `NVIDIA_API_KEY`,
-`OPENROUTER_API_KEY`) or from `freellmpool keys add`.
+Use provider keys from your environment (`OPENROUTER_API_KEY`, `COHERE_API_KEY`,
+`GROQ_API_KEY`) or from `freellmpool keys add`.

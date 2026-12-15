@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,16 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 ADAPTER = ROOT / "integrations" / "metaswarm" / "freellmpool-review-adapter.sh"
 README = ROOT / "integrations" / "metaswarm" / "README.md"
+
+
+def _catalog_credential_envs() -> set[str]:
+    catalog = tomllib.loads((ROOT / "src" / "freellmpool" / "providers.toml").read_text())
+    names: set[str] = set()
+    for provider in catalog.get("provider", []):
+        if provider.get("key_env"):
+            names.add(provider["key_env"])
+        names.update(provider.get("extra_env", []))
+    return names
 
 
 def _base_env(tmp_path: Path) -> dict[str, str]:
@@ -29,7 +41,7 @@ def _base_env(tmp_path: Path) -> dict[str, str]:
     # cannot flip these tests into a different failure mode than the ones they
     # assert.
     env["FREELLMPOOL_PYTHON"] = sys.executable
-    for name in ("MISTRAL_API_KEY", "NVIDIA_API_KEY", "OPENROUTER_API_KEY"):
+    for name in _catalog_credential_envs():
         env.pop(name, None)
     (tmp_path / "home").mkdir()
     (tmp_path / "xdg-config").mkdir()
@@ -152,9 +164,9 @@ def test_metaswarm_adapter_no_key_review_fails_closed(tmp_path: Path) -> None:
     assert payload["command"] == "review"
     assert payload["exit_code"] == 2
     assert payload["error_type"] == "auth_missing"
-    assert "MISTRAL_API_KEY" in payload["raw_log"]
-    assert "NVIDIA_API_KEY" in payload["raw_log"]
-    assert "OPENROUTER_API_KEY" in payload["raw_log"]
+    # The keyless panel members (OVHcloud, Kilo) are configured; the keyed ones
+    # are named so the user knows exactly which keys the default panel needs.
+    assert "cohere,groq,openrouter" in payload["raw_log"]
     assert "secret" not in payload["raw_log"].lower()
     assert not fake_log.exists()
 
@@ -201,7 +213,46 @@ def test_metaswarm_adapter_health_empty_config_unavailable(tmp_path: Path) -> No
     payload = json.loads(result.stdout)
     assert payload["status"] == "unavailable"
     assert payload["auth_valid"] is False
-    assert payload["strong_provider_count"] == 0
+    # Keyless panel providers may count as configured, but health must not say
+    # ready while `review` would refuse for the missing keyed providers.
+    assert "openrouter" not in payload["configured_strong_providers"]
+
+
+def test_metaswarm_adapter_key_list_matches_catalog() -> None:
+    text = ADAPTER.read_text(encoding="utf-8")
+    block = re.search(r"PROVIDER_KEY_ENVS=\(([^)]*)\)", text)
+    assert block is not None
+    assert set(block.group(1).split()) == _catalog_credential_envs()
+
+
+def test_metaswarm_adapter_forwards_panel_keys_and_scrubs_literal_values(tmp_path: Path) -> None:
+    env = _base_env(tmp_path)
+    env["GROQ_API_KEY"] = "groq-forwarded-value"
+    env["COHERE_API_KEY"] = "cohere-forwarded-value"
+    env["UNRELATED_SECRET_TOKEN_X"] = "must-not-forward"
+    env["FREELLMPOOL_REVIEW_MODE"] = "ask"
+    env["FREELLMPOOL_STRONG_PROVIDERS"] = "groq"
+    seen = tmp_path / "child-env.txt"
+    env["FREELLMPOOL_CMD"] = str(
+        _fake_freellmpool(
+            tmp_path,
+            f"""
+if [[ "${{1:-}}" == "--version" ]]; then
+  printf 'freellmpool fake\\n'
+  exit 0
+fi
+printf '%s|%s|%s\\n' "${{GROQ_API_KEY:-}}" "${{COHERE_API_KEY:-}}" "${{UNRELATED_SECRET_TOKEN_X:-}}" > "{seen}"
+printf 'upstream said: invalid key groq-forwarded-value\\n' >&2
+exit 1
+""",
+        )
+    )
+    result = _run_review(env, tmp_path)
+
+    assert seen.read_text().strip() == "groq-forwarded-value|cohere-forwarded-value|"
+    payload = json.loads(result.stdout)
+    assert "groq-forwarded-value" not in payload["raw_log"]
+    assert "groq-forwarded-value" not in Path(payload["raw_log_path"]).read_text(encoding="utf-8")
 
 
 def test_metaswarm_adapter_redacts_provider_error_logs(tmp_path: Path) -> None:
@@ -632,6 +683,7 @@ def test_metaswarm_health_only_trusts_complete_provider_check(
     env = _base_env(tmp_path)
     env["MISTRAL_API_KEY"] = "mistral-test-key"
     env["FREELLMPOOL_STRONG_PROVIDERS"] = "mistral"
+    env["FREELLMPOOL_STRONG_MODELS"] = "mistral/mistral-large-latest"
     env["FREELLMPOOL_CMD"] = str(_fake_freellmpool(tmp_path, "echo 'freellmpool 0.0.0-test'"))
     env["FREELLMPOOL_PYTHON"] = str(_shell_script(tmp_path / "helper" / "python3", body))
 
