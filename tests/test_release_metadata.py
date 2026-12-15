@@ -54,7 +54,8 @@ def test_runtime_dependencies_guard_stdlib_first_contract() -> None:
 def test_build_backend_is_reproducibly_pinned() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
 
-    assert pyproject["build-system"]["requires"] == ["hatchling==1.32.4"]
+    (requirement,) = pyproject["build-system"]["requires"]
+    assert re.fullmatch(r"hatchling==\d+(\.\d+)+", requirement)
 
 
 def test_readme_has_copy_pastable_tailnet_and_metaswarm_paths() -> None:

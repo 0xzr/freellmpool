@@ -8,6 +8,18 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+_FULL_SHA = "@[0-9a-f]{40}"
+
+
+def _contains(text: str, required: str) -> bool:
+    """Substring check, except ``owner/repo@<sha>`` means "pinned to a full commit SHA".
+
+    Pinning to an immutable SHA is the supply-chain property under test; the exact
+    SHA is Dependabot's to move, so the tests do not need editing on every bump.
+    """
+    if required.endswith(_FULL_SHA):
+        return re.search(re.escape(required[: -len(_FULL_SHA)]) + _FULL_SHA, text) is not None
+    return required in text
 
 
 def _ci_python_versions() -> list[str]:
@@ -78,13 +90,13 @@ def test_ci_validates_opencode_packages_with_current_runtimes() -> None:
     )[0]
     for required in (
         "permissions:\n      contents: read",
-        "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020",
+        "actions/setup-node" + _FULL_SHA,
         'node-version: "24"',
-        "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+        "oven-sh/setup-bun" + _FULL_SHA,
         "npm@11.5.1",
         "node scripts/check_opencode_packages.mjs",
     ):
-        assert required in job
+        assert _contains(job, required)
 
 
 def test_ci_strictly_type_checks_the_whole_package() -> None:
@@ -110,10 +122,10 @@ def test_opencode_publish_workflow_is_manual_protected_and_exact_sha() -> None:
         "contents: read",
         "id-token: write",
         "runs-on: ubuntu-latest",
-        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-        "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020",
+        "actions/checkout" + _FULL_SHA,
+        "actions/setup-node" + _FULL_SHA,
         'node-version: "24"',
-        "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+        "oven-sh/setup-bun" + _FULL_SHA,
         "npm@11.5.1",
         "git rev-parse origin/main",
         "node scripts/check_opencode_packages.mjs",
@@ -121,7 +133,7 @@ def test_opencode_publish_workflow_is_manual_protected_and_exact_sha() -> None:
         "npm publish --access public --provenance",
         "npm view",
     ):
-        assert required in workflow
+        assert _contains(workflow, required)
 
 
 def test_mcp_publish_workflow_is_manual_pinned_and_reproducible() -> None:
@@ -140,7 +152,7 @@ def test_mcp_publish_workflow_is_manual_pinned_and_reproducible() -> None:
         "environment: mcp-registry",
         "contents: read",
         "id-token: write",
-        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "actions/checkout" + _FULL_SHA,
             "git merge-base --is-ancestor",
             "git cat-file -t",
         "refs/tags/v$RELEASE_VERSION^{commit}",
@@ -153,7 +165,7 @@ def test_mcp_publish_workflow_is_manual_pinned_and_reproducible() -> None:
         "mcp-publisher publish server.json",
         "scripts/verify_mcp_registry.py server.json",
     ):
-        assert required in workflow
+        assert _contains(workflow, required)
     assert "mcp-manifest:" in ci
     assert "mcp-publisher_linux_amd64.tar.gz" in ci
     assert "ab128162b0616090b47cf245afe0a23f3ef08936fdce19074f5ba0a4469281ac" in ci
@@ -202,17 +214,13 @@ def test_llm_plugin_publish_workflow_recovers_only_matching_pypi_artifacts() -> 
 
     publish_steps = jobs["publish"]["steps"]
     checkout = next(step for step in publish_steps if step.get("name") == "Check out the exact release commit")
-    assert checkout["uses"] == (
-        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
-    )
+    assert re.fullmatch(re.escape("actions/checkout") + _FULL_SHA, checkout["uses"])
     assert checkout["with"] == {
         "ref": "${{ inputs.commit }}",
         "persist-credentials": False,
     }
     setup = next(step for step in publish_steps if step.get("name") == "Set up Python")
-    assert setup["uses"] == (
-        "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97"
-    )
+    assert re.fullmatch(re.escape("actions/setup-python") + _FULL_SHA, setup["uses"])
     revalidate = next(
         step
         for step in publish_steps
@@ -229,9 +237,7 @@ def test_llm_plugin_publish_workflow_recovers_only_matching_pypi_artifacts() -> 
     download = next(
         step for step in publish_steps if step.get("name") == "Download the verified distributions"
     )
-    assert download["uses"] == (
-        "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c"
-    )
+    assert re.fullmatch(re.escape("actions/download-artifact") + _FULL_SHA, download["uses"])
 
     preflight = next(step for step in publish_steps if step.get("id") == "preflight")
     assert "scripts/verify_pypi_artifacts.py" in preflight["run"]
@@ -251,9 +257,7 @@ def test_llm_plugin_publish_workflow_recovers_only_matching_pypi_artifacts() -> 
     upload_guard = "steps.preflight.outputs.upload_needed == 'true'"
     assert upload_guard in auth["if"]
     assert upload_guard in publish["if"]
-    assert publish["uses"] == (
-        "pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33"
-    )
+    assert re.fullmatch(re.escape("pypa/gh-action-pypi-publish") + _FULL_SHA, publish["uses"])
     assert "106e0b0b7c337fa67ed433972f777c6357f78598" not in workflow
     assert publish["with"]["skip-existing"] is True
     assert publish_text.index("--mode subset") < publish_text.index(
@@ -275,7 +279,7 @@ def test_pages_deployment_is_gated_by_current_docs_metadata() -> None:
 
     for required in (
         "release:\n    types: [published]",
-        "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+        "actions/setup-python" + _FULL_SHA,
         'python-version: "3.14"',
         'pip install --disable-pip-version-check -e ".[dev]"',
         "scripts/check-counts",
@@ -286,7 +290,7 @@ def test_pages_deployment_is_gated_by_current_docs_metadata() -> None:
         "pypi.org/pypi/freellmpool/{sys.argv[1]}/json",
         "refs/tags/v$project_version^{commit}",
     ):
-        assert required in workflow
+        assert _contains(workflow, required)
     assert workflow.index("scripts/check-counts") < workflow.index(
         "actions/upload-pages-artifact@"
     )
@@ -305,10 +309,11 @@ def test_pages_deployment_is_gated_by_current_docs_metadata() -> None:
     }
     assert all("run" not in step for step in jobs["deploy"]["steps"])
     deploy_uses = [step["uses"] for step in jobs["deploy"]["steps"]]
-    assert deploy_uses == [
-        "actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d",
-        "actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346"
+    assert [use.split("@")[0] for use in deploy_uses] == [
+        "actions/configure-pages",
+        "actions/deploy-pages",
     ]
+    assert all(re.fullmatch(r"[\w./-]+" + _FULL_SHA, use) for use in deploy_uses)
 
 
 def test_dependabot_covers_project_supply_chains() -> None:

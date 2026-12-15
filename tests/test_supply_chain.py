@@ -198,8 +198,12 @@ def test_pull_requests_have_source_dependency_workflow_and_container_gates():
     assert "github/codeql-action/init@" in codeql
     assert "github/codeql-action/analyze@" in codeql
 
-    assert "pip-audit==2.10.1" in security
-    assert "zizmor==1.30.1" in security
+    extras = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
+        "project"
+    ]["optional-dependencies"]["security"]
+    pins = {pin.split("==")[0]: pin for pin in extras}
+    assert pins["pip-audit"] in security
+    assert pins["zizmor"] in security
     assert "--no-ignores" in security
     assert "--no-config" in security
     assert "bandit\n          --recursive src" in security
@@ -509,11 +513,12 @@ def test_security_tooling_extra_is_complete_and_pinned():
     extras = pyproject["project"]["optional-dependencies"]
 
     assert "pyyaml>=6.0,<7" in extras["dev"]
-    assert extras["security"] == [
-        "bandit==1.9.4",
-        "pip-audit==2.10.1",
-        "zizmor==1.30.1",
+    assert [pin.split("==")[0] for pin in extras["security"]] == [
+        "bandit",
+        "pip-audit",
+        "zizmor",
     ]
+    assert all(re.fullmatch(r"[a-z-]+==\d+(\.\d+)+", pin) for pin in extras["security"])
 
 
 def test_native_source_and_workflow_suppressions_are_rejected(tmp_path):
