@@ -48,7 +48,8 @@ The local refresh procedure:
    402, 429, timeout, or isolated 5xx is not retirement evidence, and neither
    is an endpoint, account or parameter error such as a 404 "No endpoints
    found that match your data policy": the script only calls a model dead when
-   the error says the model is unknown or removed, or a 404/410 names it.
+   the error says the model is unknown or removed, or a 404/410 names it, and
+   the message does not blame a data policy, plan, access or parameter.
 4. Edit `src/freellmpool/providers.toml`, then run
    `python3 scripts/validate_catalog.py`, `scripts/check-counts` (update every
    count claim it reports), `python3 scripts/render_assets.py` on the pinned

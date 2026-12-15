@@ -209,3 +209,18 @@ def test_non_chat_detection_catches_safety_and_reward_models() -> None:
     assert not vetter._looks_chat("google/diffusiongemma-26b-a4b-it")
     assert not vetter._looks_chat("nvidia/ising-calibration-1-35b-a3b")
     assert not vetter._looks_chat("ppl")
+
+
+def test_failure_classification_ignores_policy_plan_access_and_parameter_errors():
+    vetter = _load_vetter()
+    model = "vendor/m:free"
+
+    policy = "HTTP 404: No endpoints found for vendor/m:free that match your data policy"
+    assert vetter._classify(404, policy, model) == "other"
+    plan = "HTTP 404: Model vendor/m:free is not available on this plan"
+    assert vetter._classify(404, plan, model) == "other"
+    assert vetter._classify(400, "HTTP 400: Unsupported model settings: top_p", model) == "other"
+    access = "HTTP 404: The model `old` does not exist or you do not have access to it."
+    assert vetter._classify(404, access, "old") == "other"
+    # A word inside the model's own name is not an excuse.
+    assert vetter._classify(404, "HTTP 404: model plan-7b has been removed", "plan-7b") == "dead"

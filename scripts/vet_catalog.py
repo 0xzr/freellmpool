@@ -114,6 +114,16 @@ _MODEL_GONE = re.compile(
     r"\b(?:not found|does not exist|doesn't exist|(?:been|was|is) removed|deprecated"
     r"|decommissioned|retired|end of life|end-of-life)"
 )
+# Wording that blames the caller's data policy, plan, access or a request
+# parameter: "No endpoints found for vendor/m:free that match your data policy",
+# "Model vendor/m:free is not available on this plan", "Unsupported model
+# settings: top_p". Such a message is never retirement evidence, even when it
+# names the model or also matches _MODEL_GONE.
+_NOT_RETIREMENT = re.compile(
+    r"\bpolic(?:y|ies)\b|\bprivacy\b|\b(?:plan|subscription|tier)s?\b"
+    r"|\baccess\b|\bpermission|\bnot (?:allowed|enabled|permitted|authori[sz]ed)\b"
+    r"|\bparam|\bsettings?\b|\barguments?\b|\boptions?\b"
+)
 
 
 def _looks_chat(model_id: str) -> bool:
@@ -271,8 +281,9 @@ def _classify(status: int | None, err: str, model: str = "") -> str:
 
     Only explicit model-removal evidence is "dead": a 400/404/410/422 whose
     message says the model is unknown or removed, or a 404/410 whose message
-    names ``model``. Endpoint, account, plan, parameter, rate-limit and transient
-    failures stay unconfirmed (docs/CATALOG_SENTINEL.md).
+    names ``model``, unless it blames a data policy, plan, access or parameter.
+    Endpoint, account, plan, parameter, rate-limit and transient failures stay
+    unconfirmed (docs/CATALOG_SENTINEL.md).
     """
     low = err.lower()
     if status in (401, 403):
@@ -282,8 +293,12 @@ def _classify(status: int | None, err: str, model: str = "") -> str:
     names_model = bool(model) and re.search(
         rf"(?<![\w.-]){re.escape(model.lower())}(?![\w-])", low
     )
-    if status in (400, 404, 410, 422) and (
-        _MODEL_GONE.search(low) or (status in (404, 410) and names_model)
+    # The model's own name may contain a word such as "plan"; judge the rest.
+    reason = low.replace(model.lower(), " ") if model else low
+    if (
+        status in (400, 404, 410, 422)
+        and not _NOT_RETIREMENT.search(reason)
+        and (_MODEL_GONE.search(low) or (status in (404, 410) and names_model))
     ):
         return "dead"  # model gone — disable
     if status == 200 and "empty completion" in low:
