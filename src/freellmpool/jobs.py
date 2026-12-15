@@ -394,9 +394,18 @@ class JobStore:
         spec: Mapping[str, Any],
         attempt: int,
         attempt_metadata: Mapping[str, Any] | None = None,
+        unless_terminal: bool = False,
         **fields: Any,
-    ) -> JobEvent:
-        with self._file_lock():
+    ) -> JobEvent | None:
+        """Append one event; with ``unless_terminal``, append nothing (and
+        return ``None``) if the job is already terminal. The check and the
+        append share one journal lock, so a concurrent ``cancel`` lands
+        either before (and wins) or after (and is ignored)."""
+        with self._lock, self._file_lock():
+            if unless_terminal:
+                current = self._replay_locked().get(job_id)
+                if current is not None and current.is_terminal:
+                    return None
             seq = self._next_seq_locked()
             # Default attempt_metadata always carries ``number`` so future
             # readers have a stable expansion point even when the caller
@@ -681,6 +690,9 @@ def run_pending_jobs(
         if outcome is None:
             continue
         final = store.get(job.job_id) or refreshed
+        if final.is_terminal:
+            # The journal decides: a cancel that beat our terminal append wins.
+            outcome = final.status
         if outcome == JOB_STATUS_COMPLETED:
             completed.append(final)
             consecutive_failures = 0
@@ -773,6 +785,7 @@ def _execute_job(
                 spec=job.spec,
                 attempt=attempt,
                 attempt_metadata=attempt_metadata,
+                unless_terminal=True,
                 run_id=record.run_id,
                 output=result.output,
                 provider_id=result.provider_id,
@@ -792,6 +805,7 @@ def _execute_job(
                 spec=job.spec,
                 attempt=attempt,
                 attempt_metadata=attempt_metadata,
+                unless_terminal=True,
                 output=reply.text,
                 provider_id=reply.provider_id,
                 model=reply.model,
@@ -810,6 +824,7 @@ def _execute_job(
             spec=job.spec,
             attempt=attempt,
             attempt_metadata=attempt_metadata,
+            unless_terminal=True,
             error=_safe_error(exc),
         )
         return JOB_STATUS_FAILED
