@@ -15,7 +15,7 @@ keyless LLM providers for quick answers, second opinions, panels and battles.
 ## Install
 
 ```bash
-claude plugin marketplace add SaraSalemAI/freellmpool
+claude plugin marketplace add 0xzr/freellmpool
 ```
 
 ```bash

@@ -1,13 +1,22 @@
 {
   "name": "freellmpool",
-  "owner": { "name": "Sara Salem", "email": "saso424@gmail.com" },
-  "metadata": { "description": "freellmpool plugins for Claude Code. Prepared by Sara Salem, (c) 2026 Sara Salem." },
+  "owner": {
+    "name": "0xzr",
+    "url": "https://github.com/0xzr"
+  },
+  "metadata": {
+    "description": "Claude Code plugins from the freellmpool project."
+  },
   "plugins": [
     {
       "name": "freellmpool",
       "source": "./integrations/claude-code",
       "description": "Free and keyless LLMs in Claude Code via the freellmpool MCP server.",
-      "version": "0.1.0"
+      "version": "0.1.0",
+      "author": {
+        "name": "Sara Salem",
+        "email": "saso424@gmail.com"
+      }
     }
   ]
 }
