@@ -114,15 +114,17 @@ _MODEL_GONE = re.compile(
     r"\b(?:not found|does not exist|doesn't exist|(?:been|was|is) removed|deprecated"
     r"|decommissioned|retired|end of life|end-of-life)"
 )
-# Wording that blames the caller's data policy, plan, access or a request
-# parameter: "No endpoints found for vendor/m:free that match your data policy",
-# "Model vendor/m:free is not available on this plan", "Unsupported model
+# Wording that blames the caller's data policy, plan, account, access or a
+# request parameter, or says the outage is temporary: "No endpoints found for
+# vendor/m:free that match your data policy", "Model vendor/m:free is not
+# available on this plan", "... is temporarily unavailable", "Unsupported model
 # settings: top_p". Such a message is never retirement evidence, even when it
 # names the model or also matches _MODEL_GONE.
 _NOT_RETIREMENT = re.compile(
     r"\bpolic(?:y|ies)\b|\bprivacy\b|\b(?:plan|subscription|tier)s?\b"
     r"|\baccess\b|\bpermission|\bnot (?:allowed|enabled|permitted|authori[sz]ed)\b"
     r"|\bparam|\bsettings?\b|\barguments?\b|\boptions?\b"
+    r"|\baccounts?\b|\btemporar(?:y|ily)\b"
 )
 
 

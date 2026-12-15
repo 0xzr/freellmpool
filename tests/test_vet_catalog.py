@@ -222,6 +222,10 @@ def test_failure_classification_ignores_policy_plan_access_and_parameter_errors(
     assert vetter._classify(400, "HTTP 400: Unsupported model settings: top_p", model) == "other"
     access = "HTTP 404: You do not have access to model vendor/m:free"
     assert vetter._classify(404, access, model) == "other"
+    account = "HTTP 404: Model vendor/m:free is not available for your account"
+    assert vetter._classify(404, account, model) == "other"
+    paused = "HTTP 404: Model vendor/m:free is temporarily unavailable"
+    assert vetter._classify(404, paused, model) == "other"
     # The standard OpenAI-style unknown-model answer still confirms removal.
     gone = "HTTP 404: The model `old` does not exist or you do not have access to it."
     assert vetter._classify(404, gone, "old") == "dead"
