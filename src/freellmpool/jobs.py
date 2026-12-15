@@ -29,6 +29,11 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX (Windows)
     fcntl = None  # type: ignore[assignment]  # noqa: N806
 
+try:
+    import msvcrt  # Windows byte-range locks, for the runner lock
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
+
 from .models import Reply
 from .reports import write_report  # re-exported at module level for tests/CLI  # noqa: E402
 
@@ -528,24 +533,45 @@ class JobStore:
         that started it has exited, and the kernel released its flock when
         the process died, so crash recovery still resumes it. A second
         runner blocks here until the first finishes its current job.
-        No-op where flock is unavailable.
+        Raises ``JobError`` when the lock cannot be taken, because running
+        without it would let two runners execute the same job.
         """
-        if fcntl is None:
-            yield
-            return
+        if fcntl is None and msvcrt is None:
+            raise JobError("no cross-process lock is available to guard the job runner")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self.path.with_suffix(self.path.suffix + ".runner.lock")
         try:
-            fh = open(lock_path, "w")
-        except OSError:
-            yield
-            return
+            fh = open(lock_path, "a+b")
+        except OSError as exc:
+            raise JobError(
+                f"cannot open the job runner lock {lock_path}: "
+                f"{exc.strerror or type(exc).__name__}"
+            ) from None
         try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            else:
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write(b"\0")
+                    fh.flush()
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        except OSError as exc:
+            fh.close()
+            raise JobError(
+                f"cannot take the job runner lock {lock_path}: "
+                f"{exc.strerror or type(exc).__name__}"
+            ) from None
+        try:
             yield
         finally:
             with contextlib.suppress(OSError):
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                else:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
             fh.close()
 
     def _iso_now(self) -> str:
