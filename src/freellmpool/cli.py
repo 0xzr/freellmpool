@@ -143,9 +143,10 @@ def cmd_ask(args: argparse.Namespace) -> int:
         return 2
 
     # Unless a target is pinned, wise mode spends only declared free quota, for a
-    # single answer and a second-opinion panel alike.
+    # single answer and a second-opinion panel alike. "Pinned" means the resolved
+    # selection names a provider or model: `--model auto` or an alias for it is not.
     wise_snapshot = None
-    if wise and not args.model and not args.providers:
+    if wise and provider_filter is None and model_filter is None:
         messages = []
         if system:
             messages.append({"role": "system", "content": system})

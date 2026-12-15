@@ -529,3 +529,57 @@ def test_wise_second_opinion_refuses_when_declared_quota_is_exhausted(
 
     assert post.calls == []
     assert "declared local free quota is exhausted" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("model", ["auto", "gpt-4o-mini"])
+def test_wise_second_opinion_treats_an_automatic_model_as_unpinned(
+    model, quota, monkeypatch, capsys
+):
+    """`--model auto` (or an alias for it) selects the same targets as no model, so the
+    panel still draws down a shared allowance instead of overspending it."""
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    quota.record("shared", "s0", 49)
+    pool, post = _shared_pool(quota)
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    argv = ["ask", "hello", "--mode", "wise", "--second-opinion", "--opinions", "3"]
+    assert main([*argv, "--model", model]) == 0
+
+    assert len(post.calls) == 1
+    assert _shared_used(quota) == 50
+
+
+@pytest.mark.parametrize("model", ["auto", "gpt-4o-mini"])
+def test_wise_ask_treats_an_automatic_model_as_unpinned(model, quota, monkeypatch, capsys):
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    quota.record("shared", "s0", 50)
+    pool, post = _shared_pool(quota)
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    assert main(["ask", "hello", "--mode", "wise", "--model", model]) == 4
+
+    assert post.calls == []
+    assert "declared local free quota is exhausted" in capsys.readouterr().err
+
+
+def test_wise_ask_with_a_pinned_model_can_override_exhausted_declared_quota(
+    quota, monkeypatch, capsys
+):
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    quota.record("shared", "s0", 50)
+    pool, post = _shared_pool(quota)
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    assert main(["ask", "hello", "--mode", "wise", "--model", "shared/s1"]) == 0
+
+    assert len(post.calls) == 1
+    assert post.calls[0]["body"]["model"] == "s1"
