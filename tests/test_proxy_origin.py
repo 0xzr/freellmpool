@@ -120,3 +120,15 @@ def test_proxy_key_keeps_existing_behavior(providers, env, quota, monkeypatch):
 def test_cross_site_reason_matrix(headers, blocked, monkeypatch):
     monkeypatch.delenv("FREELLMPOOL_ALLOWED_HOSTS", raising=False)
     assert (_cross_site_reason(headers) is not None) is blocked
+
+
+def test_cross_site_link_navigation_get_is_allowed_but_post_is_not():
+    nav = {"Host": "127.0.0.1:8080", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"}
+    assert _cross_site_reason(nav, navigation_ok=True) is None
+    # A cross-site form POST is also a navigation, but it would spend quota.
+    assert _cross_site_reason(nav) == "cross-site browser request"
+    fetch = {"Host": "127.0.0.1:8080", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "no-cors"}
+    assert _cross_site_reason(fetch, navigation_ok=True) == "cross-site browser request"
+    # DNS rebinding still fails on Host even when the request is a navigation.
+    rebound = dict(nav, Host="evil.example.com:8080")
+    assert _cross_site_reason(rebound, navigation_ok=True) is not None

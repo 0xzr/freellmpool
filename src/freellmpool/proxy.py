@@ -106,13 +106,15 @@ def _is_local_name(host: str, allowed: frozenset[str], *, public_ip_ok: bool) ->
     return ip.is_loopback or ip.is_private or ip.is_link_local
 
 
-def _cross_site_reason(headers: Any) -> str | None:
+def _cross_site_reason(headers: Any, *, navigation_ok: bool = False) -> str | None:
     """Why a request to a *keyless* proxy looks browser-driven from another site.
 
     Without a proxy key, any web page could otherwise spend the user's provider
     quota (a simple ``text/plain`` POST needs no CORS preflight) or, through DNS
     rebinding, read every response. Native clients send neither ``Origin`` nor a
-    public DNS name as ``Host``, so they are unaffected.
+    public DNS name as ``Host``, so they are unaffected. ``navigation_ok`` lets a
+    GET opened as a top-level page (a link click) through: the page renders in
+    the user's own tab, where the linking site cannot read it.
     """
     allowed = _allowed_hosts()
     if "*" in allowed:
@@ -128,6 +130,8 @@ def _cross_site_reason(headers: Any) -> str | None:
         if host is None or not _is_local_name(host, allowed, public_ip_ok=False):
             return f"Origin {origin!r} is not a local page"
     elif (headers.get("Sec-Fetch-Site") or "").lower() == "cross-site":
+        if navigation_ok and (headers.get("Sec-Fetch-Mode") or "").lower() == "navigate":
+            return None
         return "cross-site browser request"
     return None
 
@@ -595,7 +599,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             """Block browser cross-site / DNS-rebinding requests to a keyless proxy."""
             if api_key:
                 return False  # a proxy key already authenticates every data route
-            reason = _cross_site_reason(self.headers)
+            reason = _cross_site_reason(self.headers, navigation_ok=self.command == "GET")
             if reason is None:
                 return False
             self._error(
