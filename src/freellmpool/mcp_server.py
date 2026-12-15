@@ -72,7 +72,9 @@ from .task_quality import (
 )
 from .tokenmax import HARD_CAP, RAINBOW_BANNER, fan_out, max_models_field, select_targets
 
-_DEFAULT_PROTOCOL = "2025-06-18"
+# MCP protocol revisions this server speaks, newest first. `initialize` answers with
+# the client's requested revision when it is one of these, otherwise the newest.
+_SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _MAX_PANEL = MAX_PANEL_COUNT
 _log = logging.getLogger(__name__)
 
@@ -470,6 +472,10 @@ def _max_tokens(value: Any, default: int) -> int:
 def _call_tool(pool: Pool, params: dict[str, Any], notify: Any = None) -> dict[str, Any]:
     name = params.get("name")
     args = params.get("arguments") or {}
+    # A target or routing choice of the wrong type must not quietly become automatic routing.
+    for key in ("model", "provider", "routing"):
+        if args.get(key) is not None and not isinstance(args[key], str):
+            return _text(f"'{key}' must be a string", is_error=True)
     if name == "free_llm_ask":
         return _tool_ask(pool, args)
     if name == "free_llm_panel":
@@ -920,6 +926,11 @@ def handle_message(
     while a tool is still running."""
     if not isinstance(msg, dict):
         return _error(None, -32600, "invalid request: not a JSON-RPC object")
+    mid = msg.get("id")
+    if "id" in msg and (isinstance(mid, bool) or not isinstance(mid, (str, int, float))):
+        return _error(None, -32600, "invalid request: id must be a string or a number")
+    if msg.get("jsonrpc") != "2.0":
+        return _error(mid, -32600, 'invalid request: jsonrpc must be "2.0"')
     if "method" not in msg or not isinstance(msg["method"], str):
         # A request (has id) without a valid method is an invalid request; a
         # notification (no id) we simply drop.
@@ -927,11 +938,13 @@ def handle_message(
     method = msg["method"]
     if "id" not in msg:  # notification (e.g. notifications/initialized)
         return None
-    mid = msg["id"]
+    params = msg.get("params") or {}
+    if not isinstance(params, dict):
+        return _error(mid, -32602, "invalid params: params must be an object")
     try:
         if method == "initialize":
-            params = msg.get("params") or {}
-            protocol = params.get("protocolVersion") or _DEFAULT_PROTOCOL
+            requested = params.get("protocolVersion")
+            protocol = requested if requested in _SUPPORTED_PROTOCOLS else _SUPPORTED_PROTOCOLS[0]
             return _result(
                 mid,
                 {
@@ -946,7 +959,8 @@ def handle_message(
         if method == "tools/list":
             return _result(mid, {"tools": TOOLS})
         if method == "tools/call":
-            params = msg.get("params") or {}
+            if not isinstance(params.get("arguments") or {}, dict):
+                return _error(mid, -32602, "invalid params: arguments must be an object")
             notify = _make_notify(params, send_notification)
             return _result(mid, _call_tool(pool, params, notify=notify))
         return _error(mid, -32601, f"method not found: {method}")

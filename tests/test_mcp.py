@@ -1139,3 +1139,100 @@ def test_tools_call_recipe_missing_variable_fails_before_any_provider_call(
     assert text.startswith("MissingRecipeVariableError: ")
     assert "validation_output" in text
     assert post.calls == []
+
+
+@pytest.mark.parametrize(
+    ("envelope", "reply_id"),
+    [
+        ({"jsonrpc": "1.0", "id": 7}, 7),
+        ({"id": 7}, 7),  # jsonrpc missing
+        ({"jsonrpc": "2.0", "id": {"nested": 1}}, None),
+        ({"jsonrpc": "2.0", "id": [7]}, None),
+        ({"jsonrpc": "2.0", "id": True}, None),
+        ({"jsonrpc": "2.0", "id": None}, None),
+    ],
+)
+def test_malformed_envelope_is_an_invalid_request_and_runs_nothing(
+    providers, env, quota, envelope, reply_id
+):
+    post = make_post({})
+    pool = _pool(providers, env, quota, post)
+    msg = {
+        **envelope,
+        "method": "tools/call",
+        "params": {"name": "free_llm_ask", "arguments": {"prompt": "hi"}},
+    }
+    resp = handle_message(pool, msg)
+    assert resp["error"]["code"] == -32600
+    assert resp["id"] == reply_id
+    assert post.calls == []
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        ["free_llm_ask"],
+        {"name": "free_llm_ask", "arguments": ["hi"]},
+        {"name": "free_llm_ask", "arguments": "prompt=hi"},
+    ],
+)
+def test_tools_call_rejects_params_that_are_not_objects(providers, env, quota, params):
+    post = make_post({})
+    pool = _pool(providers, env, quota, post)
+    resp = handle_message(
+        pool, {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": params}
+    )
+    assert resp["error"]["code"] == -32602
+    assert resp["id"] == 3
+    assert post.calls == []
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("free_llm_ask", {"model": ["alpha/alpha-small"]}),
+        ("free_llm_ask", {"provider": 7}),
+        ("free_llm_ask", {"routing": {"mode": "fast"}}),
+        ("free_llm_panel", {"routing": ["quality"]}),
+        ("free_llm_battle", {"routing": 1}),
+    ],
+)
+def test_wrongly_typed_target_arguments_are_tool_errors_not_auto_routing(
+    providers, env, quota, tool, arguments
+):
+    post = make_post({})
+    pool = _pool(providers, env, quota, post)
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": {"prompt": "hi", **arguments}},
+        },
+    )
+    assert resp["result"]["isError"] is True
+    (key,) = arguments
+    assert f"'{key}' must be a string" in resp["result"]["content"][0]["text"]
+    assert post.calls == []
+
+
+@pytest.mark.parametrize(
+    ("requested", "negotiated"),
+    [
+        ("2025-06-18", "2025-06-18"),
+        ("2024-11-05", "2024-11-05"),
+        ("2099-12-01", "2025-06-18"),
+        (None, "2025-06-18"),
+        (["2024-11-05"], "2025-06-18"),
+    ],
+)
+def test_initialize_negotiates_a_supported_protocol_version(
+    providers, env, quota, requested, negotiated
+):
+    pool = _pool(providers, env, quota)
+    params = {} if requested is None else {"protocolVersion": requested}
+    resp = handle_message(
+        pool, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params}
+    )
+    assert resp["result"]["protocolVersion"] == negotiated
