@@ -325,8 +325,10 @@ def _path_signature(path: Path | None) -> tuple[Any, ...]:
     normalized = path.expanduser().resolve(strict=False)
     try:
         stat = normalized.stat()
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return (str(normalized), False, 0, b"")
+    except OSError as exc:  # there, but not even its metadata is readable
+        return (str(normalized), True, 0, f"unreadable:{exc.errno}")
     content: bytes | str
     try:
         content = normalized.read_bytes()

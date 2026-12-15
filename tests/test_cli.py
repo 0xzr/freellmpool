@@ -2059,3 +2059,38 @@ def test_cli_conformance_evidence_follows_the_cloudflare_account(monkeypatch, ca
     monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct-1")
     assert main(["models", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)[0]["capabilities"]["tools"]["status"] == "unsupported"
+
+
+
+def test_cli_doctor_fails_when_the_user_catalog_cannot_be_inspected(tmp_path, monkeypatch, capsys):
+    """A PermissionError from stat() is an unreadable catalog, not an absent one."""
+    from pathlib import Path
+
+    from freellmpool.cli import main
+    from freellmpool.config import user_catalog_error
+
+    catalog = tmp_path / "providers.toml"
+    catalog.write_text("", encoding="utf-8")
+    denied = str(catalog.resolve())
+    real_stat = Path.stat
+
+    def denied_stat(self, *args, **kwargs):
+        if str(self) == denied:
+            raise PermissionError(13, "Permission denied")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setenv("FREELLMPOOL_CONFIG", str(catalog))
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("FREELLMPOOL_QUOTA_PATH", str(tmp_path / "quota.json"))
+    monkeypatch.setenv("FREELLMPOOL_CACHE_PATH", str(tmp_path / "cache.db"))
+    monkeypatch.setenv("FREELLMPOOL_EXTERNAL_CATALOG_PATH", str(tmp_path / "external.json"))
+    monkeypatch.setattr(Path, "stat", denied_stat)
+
+    assert main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "catalog: FAIL" in out
+    assert f"user provider catalog {denied} could not be read" in out
+
+    monkeypatch.setattr(Path, "stat", real_stat)
+    catalog.unlink()
+    assert user_catalog_error() is None  # a missing optional catalog is still fine
