@@ -222,7 +222,8 @@ def resolve_model_selection(
     (``nvidia/...`` on Requesty, Kilo's ``openrouter/free``) stays on the chosen
     provider. Only a model given on its own may name its provider as a prefix
     (``groq/llama-3.3-70b``) or be a well-known alias (``gpt-4o-mini``) resolved to a
-    free target. No model, or ``auto``, means any model.
+    free target. An alias target (or a model) that is a provider id means any model
+    on that provider, as in the proxy. No model, or ``auto``, means any model.
     """
     if not model or model == "auto":
         return providers, None
@@ -234,6 +235,8 @@ def resolve_model_selection(
     model = resolve_alias(model, env)
     if model == "auto":
         return None, None
+    if provider_ids and model in provider_ids:
+        return [model], None
     return split_provider_model(model, provider_ids)
 
 

@@ -1021,3 +1021,23 @@ def test_catalog_cache_invalidates_on_local_opt_in_and_same_size_replace(
     path.write_text(second)
     os.utime(path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
     assert load_catalog(path)[0].models[0].name == "model-b"
+
+
+def test_resolve_model_selection_turns_a_provider_only_alias_into_a_provider_filter(tmp_path):
+    from freellmpool.config import resolve_model_selection
+
+    pids = {"llm7", "groq", "cerebras"}
+    # `[aliases] quick = "llm7"` (config.toml.example) means any model on llm7, as in
+    # the proxy, not a model named "llm7".
+    env = {"FREELLMPOOL_ALIAS_QUICK": "llm7"}
+    assert resolve_model_selection("quick", None, pids, env) == (["llm7"], None)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[aliases]\nquick = "llm7"\n')
+    assert resolve_model_selection("quick", None, pids, {"FREELLMPOOL_CONFIG_FILE": str(cfg)}) == (
+        ["llm7"],
+        None,
+    )
+    # A bare provider id means the same as in the proxy.
+    assert resolve_model_selection("groq", None, pids, {}) == (["groq"], None)
+    # A model paired with an explicitly named provider is still used literally.
+    assert resolve_model_selection("quick", ["groq"], pids, env) == (["groq"], "quick")

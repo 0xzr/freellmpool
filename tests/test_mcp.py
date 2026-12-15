@@ -1091,3 +1091,27 @@ def test_multi_model_tools_report_error_when_every_model_fails(env, quota, tool,
     assert resp["result"]["isError"] is True
     text = resp["result"]["content"][0]["text"]
     assert "alpha/alpha-model" in text and "beta/beta-model" in text  # per-model detail kept
+
+
+def test_tools_call_ask_resolves_a_provider_only_alias(providers, env, quota, monkeypatch):
+    pool = _pool(providers, {**env, "FREELLMPOOL_ALIAS_QUICK": "beta"}, quota)
+    captured = {}
+
+    def fake_chat(messages, **kwargs):
+        captured.update(kwargs)
+        return Reply(text="ok", provider_id="beta", model="beta-1", raw={})
+
+    monkeypatch.setattr(pool, "chat", fake_chat)
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 32,
+            "method": "tools/call",
+            "params": {"name": "free_llm_ask", "arguments": {"prompt": "hi", "model": "quick"}},
+        },
+    )
+
+    assert resp["result"]["isError"] is False
+    assert captured["providers"] == ["beta"]
+    assert captured["model"] is None
