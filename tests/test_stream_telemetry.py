@@ -83,3 +83,38 @@ def test_interrupted_stream_is_not_listed_as_served(providers, env, quota, path,
         httpd.shutdown()
         httpd.server_close()
     assert recent == []
+
+
+def test_chat_stream_falls_back_to_buffered_when_nothing_can_stream(providers, env, quota):
+    """Gemini-adapter targets cannot stream; a streamed chat request still gets
+    the buffered answer, the same as Responses and Messages do."""
+    from helpers import gemini_body
+
+    from freellmpool.client import HTTPResult
+
+    gemini_only = [p for p in providers if p.adapter == "gemini"]
+    assert gemini_only
+
+    def post(url, headers, body, timeout):
+        return HTTPResult(200, gemini_body("buffered hello"), "")
+
+    pool = Pool(gemini_only, quota=quota, env=env, post=post)
+    httpd = serve(pool, host="127.0.0.1", port=0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    payload = {"model": "auto", "stream": True, "messages": [{"role": "user", "content": "hi"}]}
+    try:
+        req = urllib.request.Request(
+            base + "/v1/chat/completions",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req) as response:  # noqa: S310 - local test server
+            status = response.status
+            body = response.read().decode()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert status == 200
+    assert "buffered hello" in body
+    assert body.rstrip().endswith("data: [DONE]")

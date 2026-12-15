@@ -1490,14 +1490,14 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                     task=task,
                 )
                 meta = next(gen)  # provider/model chosen, or raises before any bytes
-            except NoProvidersConfigured as exc:
-                self._error(503, str(exc), "no_providers")
-                return
             except ContextWindowExceeded as exc:
                 # input is too long for every model — fail loudly, don't retry buffered.
                 self._error(413, str(exc), "context_length_exceeded")
                 return
-            except (AllProvidersExhausted, StopIteration) as exc:
+            except (NoProvidersConfigured, AllProvidersExhausted, StopIteration) as exc:
+                # No streamable target (for example only Gemini-adapter providers)
+                # is not "no providers": the buffered path below still answers, and
+                # it reports 503 itself when nothing at all can serve the request.
                 if isinstance(exc, AllProvidersExhausted):
                     client_status = getattr(exc, "client_status", None)
                     if isinstance(client_status, int) and 400 <= client_status < 500:
