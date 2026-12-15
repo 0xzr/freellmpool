@@ -887,9 +887,7 @@ def _execute_recipe_job(
     validation_output = job.spec.get("validation_output")
     validation_output_file = job.spec.get("validation_output_file")
     if validation_output_file:
-        validation_output = Path(cwd or "", validation_output_file).read_text(
-            encoding="utf-8"
-        )
+        validation_output = recipes_module.read_input_file(validation_output_file, cwd=cwd)
     pool = pool_factory()
     return recipes_module.run_recipe(
         pool,

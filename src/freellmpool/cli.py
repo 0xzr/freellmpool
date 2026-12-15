@@ -13,7 +13,6 @@ import argparse
 import os
 import shlex
 import sys
-from pathlib import Path
 from typing import Any, cast
 
 from . import __version__
@@ -1875,6 +1874,7 @@ def cmd_recipe_run(args: argparse.Namespace) -> int:
         RecipeError,
         collect_recipe_input,
         get_recipe,
+        read_input_file,
         run_recipe,
     )
 
@@ -1890,7 +1890,7 @@ def cmd_recipe_run(args: argparse.Namespace) -> int:
         )
         validation_output = args.validation_output
         if args.validation_output_file:
-            validation_output = Path(args.validation_output_file).read_text(encoding="utf-8")
+            validation_output = read_input_file(args.validation_output_file)
         result = run_recipe(
             Pool.from_default_config(),
             recipe,

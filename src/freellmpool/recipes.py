@@ -58,7 +58,8 @@ class MissingRecipeInputError(RecipeError):
 
 
 class RecipePathError(RecipeError):
-    """A ``--path`` glob reached outside the approved root or only matched secrets."""
+    """A ``--path`` glob reached outside the approved root or only matched secrets,
+    or an explicitly named input file is a credential file."""
 
 
 class MissingRecipeVariableError(RecipeError):
@@ -192,7 +193,7 @@ def collect_recipe_input(
         return _path_payload(path, root=path_root, cwd=cwd), path
 
     if input_file:
-        return Path(cwd or "", input_file).read_text(encoding="utf-8"), None
+        return read_input_file(input_file, cwd=cwd), None
     if stdin.strip():
         return stdin, None
     if prompt.strip():
@@ -351,12 +352,23 @@ def _is_secret_path(path: Path, config_dirs: tuple[Path, ...]) -> bool:
     return any(path.is_relative_to(directory) for directory in config_dirs)
 
 
+def read_input_file(name: str, *, cwd: str | Path | None = None) -> str:
+    """Read an explicitly named recipe file (``--input``, ``--validation-output-file``).
+
+    Like a CLI or job ``--path`` glob it is not confined to a project root, but
+    credential files are never read and the text is capped at the glob's total
+    byte limit. A missing or unreadable file raises ``OSError``.
+    """
+    path = Path(cwd or "", name)
+    config_dirs = _config_locations()
+    if _is_secret_path(path, config_dirs) or _is_secret_path(path.resolve(), config_dirs):
+        raise RecipePathError(f"{name} is a credential file, which is never read")
+    return _read_capped(path, _MAX_PATH_TOTAL_BYTES)
+
+
 def _read_capped(path: Path, limit: int) -> str:
-    try:
-        with path.open("rb") as handle:
-            data = handle.read(limit + 1)
-    except OSError as exc:
-        return f"<could not read: {exc.strerror or type(exc).__name__}>"
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
     truncated = len(data) > limit
     try:
         text = data[:limit].decode("utf-8")
@@ -400,7 +412,10 @@ def _path_payload(
         if len(parts) >= _MAX_PATH_FILES or total >= _MAX_PATH_TOTAL_BYTES:
             parts.append(f"<stopped after {len(parts)} files / {total} bytes>")
             break
-        text = _read_capped(real, min(_MAX_PATH_FILE_BYTES, _MAX_PATH_TOTAL_BYTES - total))
+        try:
+            text = _read_capped(real, min(_MAX_PATH_FILE_BYTES, _MAX_PATH_TOTAL_BYTES - total))
+        except OSError as exc:
+            text = f"<could not read: {exc.strerror or type(exc).__name__}>"
         total += len(text.encode("utf-8"))
         parts.append(f"--- {shown} ---\n{text}")
     if not parts:

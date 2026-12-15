@@ -490,3 +490,65 @@ def test_cli_recipe_path_outside_cwd_still_works(monkeypatch, tmp_path, capsys):
 
     assert main(["recipe", "run", "repo-summary", "--path", str(tmp_path / "*.py")]) == 0
     assert "CLI_MARKER" in captured["prompt"]
+
+
+def test_explicit_recipe_files_skip_credentials(monkeypatch, tmp_path, capsys):
+    """`--input` and `--validation-output-file` get the glob's credential deny list."""
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    (tmp_path / ".env").write_text("ENV_MARKER=1\n", encoding="utf-8")
+    (tmp_path / "keys").mkdir()
+    (tmp_path / "keys" / "server.pem").write_text("PEM_MARKER\n", encoding="utf-8")
+    captured: dict[str, str] = {}
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: _recipe_pool(captured)))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    assert main(["recipe", "run", "pr-review", "--input", str(tmp_path / ".env")]) == 3
+    assert "credential" in capsys.readouterr().err
+    link = tmp_path / "notes.txt"
+    link.symlink_to(tmp_path / "keys" / "server.pem")
+    assert main(["recipe", "run", "pr-review", "--input", str(link)]) == 3
+    argv = ["recipe", "run", "metaswarm-worker-review", "summary"]
+    assert main([*argv, "--validation-output-file", str(tmp_path / ".env")]) == 3
+    assert "credential" in capsys.readouterr().err
+    assert captured == {}
+
+
+def test_explicit_recipe_input_is_size_capped(monkeypatch, tmp_path):
+    from freellmpool.recipes import collect_recipe_input
+
+    big = tmp_path / "big.txt"
+    big.write_text("x" * (1024 * 1024 + 1), encoding="utf-8")
+    recipe = get_recipe("pr-review")
+
+    text, _ = collect_recipe_input(recipe, input_file="big.txt", cwd=tmp_path)
+    assert text.endswith("\n<truncated>")
+    assert text.count("x") == 1024 * 1024
+
+
+def test_queued_recipe_skips_credential_validation_output(monkeypatch, tmp_path):
+    from freellmpool.artifacts import RunRecordStore
+    from freellmpool.cli import main
+    from freellmpool.jobs import JobStore, run_pending_jobs
+
+    (tmp_path / ".env").write_text("ENV_MARKER=1\n", encoding="utf-8")
+    jobs_path = tmp_path / "jobs.jsonl"
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(jobs_path))
+    monkeypatch.chdir(tmp_path)
+    for argv in (
+        ["--recipe", "pr-review", "--input", ".env"],
+        ["--recipe", "metaswarm-worker-review", "summary", "--validation-output-file", ".env"],
+    ):
+        assert main(["jobs", "add", *argv]) == 0
+    captured: dict[str, str] = {}
+
+    outcome = run_pending_jobs(
+        JobStore(jobs_path),
+        pool_factory=lambda: _recipe_pool(captured),
+        record_store=RunRecordStore(tmp_path / "runs.jsonl", reports_dir=tmp_path / "reports"),
+    )
+
+    assert len(outcome.failed) == 2
+    assert all("credential" in (JobStore(jobs_path).get(job.job_id).last_error or "") for job in outcome.failed)
+    assert captured == {}
