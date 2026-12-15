@@ -153,3 +153,76 @@ def test_plugin_adapters_are_never_streamed_natively(providers, env, quota, adap
         assert pool.chat([{"role": "user", "content": "hi"}]).text == "from-plugin"
     finally:
         plugins._reset_for_tests()
+
+
+_TOOL = {"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}
+_ANTHROPIC_TOOL = {"name": "f", "input_schema": {"type": "object"}}
+
+
+@pytest.mark.parametrize(
+    ("path", "payload", "generator"),
+    [
+        (
+            "/v1/chat/completions",
+            {"model": "auto", "stream": True, "tools": [_TOOL], "messages": [{"role": "user", "content": "hi"}]},
+            "_sse_chunks",
+        ),
+        (
+            "/v1/responses",
+            {
+                "model": "auto",
+                "stream": True,
+                "tools": [{"type": "function", "name": "f", "parameters": {"type": "object"}}],
+                "input": "hi",
+            },
+            "_responses_sse_events",
+        ),
+        (
+            "/v1/messages",
+            {
+                "model": "claude-x",
+                "stream": True,
+                "max_tokens": 8,
+                "tools": [_ANTHROPIC_TOOL],
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            "reply_to_sse",
+        ),
+    ],
+)
+@pytest.mark.parametrize("delivered", [True, False])
+def test_buffered_sse_replay_is_listed_only_when_delivered(
+    providers, env, quota, monkeypatch, path, payload, generator, delivered
+):
+    """Tool requests resolve fully, then replay as SSE. A replay that breaks
+    off (client gone, encoder error) must not appear in /status recent."""
+    from helpers import make_post
+
+    import freellmpool.proxy as proxy_module
+
+    if not delivered:
+        original = getattr(proxy_module, generator)
+
+        def broken(*args, **kwargs):
+            blocks = original(*args, **kwargs)
+            yield next(iter(blocks))
+            raise BrokenPipeError("client went away")
+
+        monkeypatch.setattr(proxy_module, generator, broken)
+
+    pool = Pool(providers[:1], quota=quota, env=env, post=make_post({}))
+    httpd = serve(pool, host="127.0.0.1", port=0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        req = urllib.request.Request(
+            base + path, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(req) as response:  # noqa: S310 - local test server
+            response.read()
+        with urllib.request.urlopen(base + "/status") as response:  # noqa: S310
+            recent = json.load(response)["recent"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert len(recent) == (1 if delivered else 0)

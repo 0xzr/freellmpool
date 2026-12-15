@@ -980,13 +980,12 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 else:
                     self._anthropic_error(502, str(exc), "all_providers_exhausted")
                 return
-            # Record recent served
-            record_recent(
-                {"provider": reply.provider_id, "model": reply.model, "attempts": reply.attempts}
-            )
+            served = {"provider": reply.provider_id, "model": reply.model, "attempts": reply.attempts}
             if req.get("stream"):
-                self._send_sse(reply_to_sse(reply, display_model))
+                if self._send_sse(reply_to_sse(reply, display_model)):
+                    record_recent(served)
             else:
+                record_recent(served)
                 self._send(200, reply_to_message(reply, display_model))
 
         def _stream_messages_text(
@@ -1459,13 +1458,12 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             )
             if reply is None:
                 return
-            # Record recent served
-            record_recent(
-                {"provider": reply.provider_id, "model": reply.model, "attempts": reply.attempts}
-            )
+            served = {"provider": reply.provider_id, "model": reply.model, "attempts": reply.attempts}
             if req.get("stream"):
-                self._send_sse(_sse_chunks(reply))
+                if self._send_sse(_sse_chunks(reply)):
+                    record_recent(served)
             else:
+                record_recent(served)
                 self._send(200, _to_openai_response(reply), headers=_obs_headers(reply))
 
         def _stream_chat(self, req: dict[str, Any], norm: list[dict[str, Any]]) -> None:
@@ -1531,7 +1529,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                     norm,
                     timeout=max(0.0, deadline - pool._clock()),
                 )
-                if reply is not None:
+                if reply is not None and self._send_sse(_sse_chunks(reply)):
                     record_recent(
                         {
                             "provider": reply.provider_id,
@@ -1539,7 +1537,6 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                             "attempts": reply.attempts,
                         }
                     )
-                    self._send_sse(_sse_chunks(reply))
                 return
 
             provider_id = meta["provider"] if isinstance(meta, dict) else "auto"
@@ -1645,12 +1642,12 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             )
             if reply is None:
                 return
-            record_recent(
-                {"provider": reply.provider_id, "model": reply.model, "attempts": reply.attempts}
-            )
+            served = {"provider": reply.provider_id, "model": reply.model, "attempts": reply.attempts}
             if req.get("stream"):
-                self._send_sse(_responses_sse_events(reply))
+                if self._send_sse(_responses_sse_events(reply)):
+                    record_recent(served)
             else:
+                record_recent(served)
                 self._send(200, _to_responses_object(reply))
 
         def _stream_responses_text(
@@ -1871,8 +1868,8 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                     )
             return True
 
-        def _send_sse(self, sse_blocks: Any) -> None:
-            """Emit pre-formatted SSE blocks as a stream.
+        def _send_sse(self, sse_blocks: Any) -> bool:
+            """Emit pre-formatted SSE blocks as a stream; True once all were sent.
 
             This is intentionally the *buffered* compatibility path: tools,
             rich content, and structured responses resolve fully (with failover)
@@ -1889,15 +1886,16 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 for block in sse_blocks:
                     self.wfile.write(block.encode())
                 self.wfile.flush()
+                return True
             except (BrokenPipeError, ConnectionResetError):  # pragma: no cover
-                pass
+                return False
             except Exception:  # noqa: BLE001
                 # Headers (200 event-stream) are already sent. A generator error must
                 # NOT bubble to do_POST, which would write an HTTP status line into the
                 # middle of the open stream. Stop writing and let the (Connection:
                 # close) socket end the stream — terminator framing differs per route
                 # (chat [DONE] vs Responses typed events), so don't guess one here.
-                pass
+                return False
 
     return Handler
 
