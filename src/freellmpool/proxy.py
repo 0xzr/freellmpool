@@ -744,6 +744,16 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 self._error(401, "invalid or missing API key", "invalid_api_key")
                 return
 
+            if self.headers.get("Transfer-Encoding"):
+                # Chunked bodies are not decoded; reading them as empty would
+                # answer a different request. Ask for Content-Length instead.
+                self.close_connection = True
+                self._error(
+                    411,
+                    "chunked request bodies are not supported; send Content-Length",
+                    "invalid_request_error",
+                )
+                return
             try:
                 length = int(self.headers.get("Content-Length", 0) or 0)
             except (TypeError, ValueError):
