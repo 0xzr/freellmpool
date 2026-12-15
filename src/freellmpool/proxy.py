@@ -924,6 +924,10 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             if not chat["messages"]:
                 self._anthropic_error(400, "no usable message content in request")
                 return
+            problem = _tool_choice_problem(chat["tools"], chat["tool_choice"])
+            if problem:
+                self._anthropic_error(400, problem)
+                return
             display_model = req.get("model") or "auto"
             stream_deadline: float | None = None
             # Genuine incremental streaming is safe only for text output. Tool
@@ -1435,6 +1439,10 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             if not isinstance(parallel, bool):
                 self._error(400, "'parallel_tool_calls' must be a boolean", "invalid_request_error")
                 return
+            problem = _tool_choice_problem(tools, req.get("tool_choice"))
+            if problem:
+                self._error(400, problem, "invalid_request_error")
+                return
             # True token streaming for plain chat; tools/stream falls back to buffered.
             if req.get("stream") and not tools and response_format is None:
                 self._stream_chat(req, norm)
@@ -1601,6 +1609,10 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 response_format = _responses_response_format(req)
             except ValueError as exc:
                 self._error(400, str(exc), "invalid_request_error")
+                return
+            problem = _tool_choice_problem(tools, tool_choice)
+            if problem:
+                self._error(400, problem, "invalid_request_error")
                 return
             parallel = req.get("parallel_tool_calls", True)
             if not isinstance(parallel, bool):
@@ -2872,6 +2884,24 @@ def _responses_input_to_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
                 normalized_content = str(content)
             messages.append({"role": role, "content": normalized_content})
     return messages
+
+
+def _tool_choice_problem(tools: list[dict[str, Any]] | None, tool_choice: object) -> str | None:
+    """Why a required or forced ``tool_choice`` (chat shape) cannot be met by the
+    offered tools, checked before any route (streaming or not) is chosen."""
+    names = {
+        tool["function"].get("name")
+        for tool in tools or ()
+        if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+    }
+    if tool_choice == "required" and not names:
+        return "'tool_choice' requires a tool call, but no tools were offered"
+    if isinstance(tool_choice, dict):
+        function = tool_choice.get("function")
+        name = function.get("name") if isinstance(function, dict) else None
+        if isinstance(name, str) and name not in names:
+            return f"'tool_choice' names {name!r}, which is not one of the offered tools"
+    return None
 
 
 def _valid_chat_tools(tools: object) -> bool:

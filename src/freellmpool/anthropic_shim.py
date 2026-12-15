@@ -133,29 +133,51 @@ def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
             elif text_parts:
                 messages.append({"role": "user", "content": "".join(text_parts)})
 
-    tools = None
-    if isinstance(body.get("tools"), list):
-        tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": t.get("name"),
-                    "description": t.get("description", ""),
-                    "parameters": t.get("input_schema") or {"type": "object"},
-                },
-            }
-            for t in body["tools"]
-            if isinstance(t, dict) and t.get("name")
-        ] or None
-
     return {
         "messages": messages,
-        "tools": tools,
+        "tools": _client_tools(body.get("tools")),
         "tool_choice": _tool_choice(body.get("tool_choice")),
         "max_tokens": _safe_int(body.get("max_tokens"), 1024),
         "temperature": _safe_float(body.get("temperature"), 0.0),
         "model": body.get("model", "auto"),
     }
+
+
+def _client_tools(raw: Any) -> list[dict[str, Any]] | None:
+    """Anthropic client tools as chat function tools.
+
+    Server tools (``web_search_20250305``, ``bash_...``, ``code_execution_...``)
+    are run by Anthropic itself or carry no schema, so a pooled model cannot use
+    them: next to client tools they are left out, and a request that offers
+    only server tools is refused rather than answered without them.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(t, dict) for t in raw):
+        raise ValueError("'tools' must be an array of tool objects")
+    client = [t for t in raw if t.get("type") in (None, "custom")]
+    if raw and not client:
+        kinds = ", ".join(sorted({str(t.get("type")) for t in raw}))
+        raise ValueError(
+            f"server tools ({kinds}) cannot run on pooled models; "
+            "offer client tools with an 'input_schema'"
+        )
+    for t in client:
+        if not isinstance(t.get("name"), str) or not t["name"]:
+            raise ValueError("each tool needs a non-empty 'name'")
+        if t.get("input_schema") is not None and not isinstance(t["input_schema"], dict):
+            raise ValueError("a tool's 'input_schema' must be an object")
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t.get("description", ""),
+                "parameters": t.get("input_schema") or {"type": "object"},
+            },
+        }
+        for t in client
+    ] or None
 
 
 def _image_part(source: Any) -> dict[str, Any]:
