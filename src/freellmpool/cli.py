@@ -804,6 +804,10 @@ def cmd_keys_add(args: argparse.Namespace) -> int:
         return 3
 
     existing_keys = load_config_file().get("keys", {})
+    # A `keys` entry that is not a table is refused by save_key below, with
+    # a message to add the key by hand.
+    if not isinstance(existing_keys, dict):
+        existing_keys = {}
     known_env = {str(k): str(v) for k, v in existing_keys.items() if v}
     known_env.update(os.environ)
     extra_values: dict[str, str] = {}

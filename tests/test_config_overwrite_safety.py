@@ -93,3 +93,21 @@ def test_keys_add_refuses_one_file_for_config_and_inventory(tmp_path, monkeypatc
 
     assert config.read_text(encoding="utf-8") == '[keys]\nGROQ_API_KEY = "keep-me"\n'
     assert "both the config file and the key inventory" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("keys_value", ["[]", '"GROQ_API_KEY"', "1"])
+def test_keys_add_refuses_a_non_table_keys_entry_with_a_message(
+    tmp_path, monkeypatch, capsys, keys_value
+):
+    from freellmpool.cli import main
+
+    config = tmp_path / "config.toml"
+    original = f"keys = {keys_value}\n"
+    config.write_text(original, encoding="utf-8")
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(config))
+    monkeypatch.setenv("FREELLMPOOL_KEYS_PATH", str(tmp_path / "keys.toml"))
+
+    assert main(["keys", "add", "groq", "--value", "example", "--yes"]) == 3
+
+    assert config.read_text(encoding="utf-8") == original
+    assert "add the key to its [keys] table by hand" in capsys.readouterr().err
