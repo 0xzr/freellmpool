@@ -413,3 +413,67 @@ def test_snapshot_is_not_changed_by_later_recordings(tmp_path):
 
     assert snapshot == {"groq::m": 1}
     assert store.snapshot() == {"groq::m": 2, "cerebras::n": 1}
+
+
+def test_quota_directory_failure_does_not_fail_a_completed_request(tmp_path, monkeypatch):
+    from helpers import make_post
+
+    from freellmpool.models import Model, Provider
+    from freellmpool.router import Pool
+
+    path = tmp_path / "state" / "q.json"
+    store = QuotaStore(
+        path=path,
+        clock=lambda: datetime(2026, 6, 2, 12, 0, tzinfo=UTC),
+        flush_every=1,
+        flush_interval=3600,
+    )
+    provider = Provider(
+        id="x",
+        label="X",
+        adapter="openai",
+        base_url="https://x.test/v1",
+        key_env="X_KEY",
+        models=(Model("m"),),
+    )
+    pool = Pool([provider], quota=store, env={"X_KEY": "k"}, post=make_post({}))
+    real_mkdir = Path.mkdir
+
+    def refuse_state_dir(self, *args, **kwargs):
+        if self == path.parent:
+            raise PermissionError(13, "Permission denied")
+        return real_mkdir(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "mkdir", refuse_state_dir)
+        reply = pool.chat([{"role": "user", "content": "hi"}])
+
+    assert reply.text == "ok"
+    assert not path.exists()
+    assert store.used("x", "m") == 1
+    store.flush()  # what the retry timer runs once the directory can be made
+    assert QuotaStore(path=path, clock=store._clock).used("x", "m") == 1
+
+
+def test_quota_lock_that_cannot_be_opened_defers_the_write(tmp_path, monkeypatch):
+    import freellmpool.quota as quota_module
+
+    if quota_module.fcntl is None:
+        pytest.skip("cross-process file locking is unavailable")
+    path = tmp_path / "q.json"
+    clock = lambda: datetime(2026, 6, 2, 12, 0, tzinfo=UTC)  # noqa: E731
+    store = QuotaStore(path=path, clock=clock, flush_every=1, flush_interval=3600)
+    store.record("groq", "m")
+
+    def refuse_lock(file, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(file))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(quota_module, "open", refuse_lock, raising=False)
+        assert store.record("groq", "m") == 2
+
+    # No unlocked read-modify-write happened; the increment waits for the lock.
+    assert QuotaStore(path=path, clock=clock).used("groq", "m") == 1
+    assert store._flush_timer is not None
+    store.flush()
+    assert QuotaStore(path=path, clock=clock).used("groq", "m") == 2

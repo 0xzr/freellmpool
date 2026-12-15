@@ -163,24 +163,22 @@ class QuotaStore:
     def _file_lock(self) -> Iterator[None]:
         """Cross-process exclusive lock around a read-modify-write of the quota
         file, so a second process (proxy + CLI + MCP all share one file) can't
-        clobber another's increments. No-op where flock is unavailable."""
+        clobber another's increments. No-op where flock is unavailable.
+
+        Raises ``OSError`` when the lock cannot be set up, so the caller keeps
+        its increments pending instead of merging without the lock."""
         if fcntl is None:
             yield
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self.path.with_suffix(self.path.suffix + ".lock")
-        try:
-            fh = open(lock_path, "w")
-        except OSError:
-            yield  # best-effort — fall back to in-process locking only
-            return
-        try:
+        with open(lock_path, "w") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            yield
-        finally:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            fh.close()
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -276,29 +274,28 @@ class QuotaStore:
     def _flush_locked(self, *, drop_stale_days: bool = False) -> None:
         if not self._pending_counts:
             return
-        with self._file_lock():
-            try:
+        old_data = self._data
+        try:
+            # A lock, read or write that fails right now keeps the pending
+            # increments for a later retry instead of failing the request.
+            with self._file_lock():
                 merged = self._load_for_write()
-            except OSError:
-                return  # unreadable right now: keep the pending increments, retry later
-            if drop_stale_days and not isinstance(merged.get(_utc_day(self._clock())), dict):
-                merged = {}  # new UTC day → drop stale buckets, as _today() does
-            for day, changes in self._pending_counts.items():
-                bucket = merged.get(day)
-                if not isinstance(bucket, dict):
-                    bucket = merged[day] = {}
-                for key, amount in changes.items():
-                    bucket[key] = _count(bucket.get(key)) + amount
-            old_data = self._data
-            self._data = merged
-            try:
+                if drop_stale_days and not isinstance(merged.get(_utc_day(self._clock())), dict):
+                    merged = {}  # new UTC day → drop stale buckets, as _today() does
+                for day, changes in self._pending_counts.items():
+                    bucket = merged.get(day)
+                    if not isinstance(bucket, dict):
+                        bucket = merged[day] = {}
+                    for key, amount in changes.items():
+                        bucket[key] = _count(bucket.get(key)) + amount
+                self._data = merged
                 self._save()
-            except OSError:
-                self._data = old_data
-                return
-            self._pending_counts.clear()
-            self._pending_ops = 0
-            self._cancel_flush_timer_locked()
+        except OSError:
+            self._data = old_data
+            return
+        self._pending_counts.clear()
+        self._pending_ops = 0
+        self._cancel_flush_timer_locked()
 
     def over_budget(self, provider_id: str, model: str, rpd: int) -> bool:
         """True if a positive rpd hint exists and today's use meets/exceeds it."""
