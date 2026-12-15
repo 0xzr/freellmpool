@@ -848,6 +848,15 @@ def call(
     )
 
 
+def effective_base_url(provider: Provider, env: dict[str, str]) -> str:
+    """The base URL requests actually go to: Cloudflare's ``{account_id}`` is
+    filled from ``CLOUDFLARE_ACCOUNT_ID``."""
+    base_url = provider.base_url
+    if provider.adapter == "cloudflare" or "{account_id}" in base_url:
+        base_url = base_url.replace("{account_id}", env.get("CLOUDFLARE_ACCOUNT_ID", ""))
+    return base_url
+
+
 def _openai_chat_request(
     provider: Provider,
     model: str,
@@ -863,9 +872,7 @@ def _openai_chat_request(
     response_format: Any = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     """URL, headers and body of an OpenAI-shape chat completion (sync and async)."""
-    base_url = provider.base_url
-    if provider.adapter == "cloudflare":
-        base_url = base_url.replace("{account_id}", env.get("CLOUDFLARE_ACCOUNT_ID", ""))
+    base_url = effective_base_url(provider, env)
     headers = {"Content-Type": "application/json"}
     if api_key:  # keyless providers (e.g. OVH anonymous) send no auth header
         headers["Authorization"] = f"Bearer {api_key}"
@@ -938,10 +945,7 @@ def embed(
     post: PostFn = default_post,
 ) -> EmbedReply:
     """Dispatch an embeddings request (OpenAI ``/embeddings`` shape)."""
-    base_url = provider.base_url
-    if provider.adapter == "cloudflare" or "{account_id}" in base_url:
-        base_url = base_url.replace("{account_id}", env.get("CLOUDFLARE_ACCOUNT_ID", ""))
-    url = f"{base_url}/embeddings"
+    url = f"{effective_base_url(provider, env)}/embeddings"
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -1067,10 +1071,7 @@ def transcribe(
     post: MultipartPostFn = default_multipart_post,
 ) -> TranscribeReply:
     """Dispatch an audio-transcription request (OpenAI ``/audio/transcriptions`` shape)."""
-    base_url = provider.base_url
-    if provider.adapter == "cloudflare" or "{account_id}" in base_url:
-        base_url = base_url.replace("{account_id}", env.get("CLOUDFLARE_ACCOUNT_ID", ""))
-    url = f"{base_url}/audio/transcriptions"
+    url = f"{effective_base_url(provider, env)}/audio/transcriptions"
     headers = {}  # NOTE: no Content-Type — the transport sets the multipart boundary
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"

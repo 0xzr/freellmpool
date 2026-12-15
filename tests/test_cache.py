@@ -378,3 +378,61 @@ def test_cache_entry_without_an_endpoint_fingerprint_is_ignored(providers, env, 
     stored.pop("target")
     cache.put(key, stored)
     assert not pool.ask("hello").cached
+
+
+def test_cloudflare_accounts_sharing_a_cache_do_not_share_answers(quota, tmp_path):
+    """Same catalog entry, different CLOUDFLARE_ACCOUNT_ID: each account is its
+    own endpoint, so one account's answer is never replayed for another."""
+    from freellmpool.models import Model, Provider
+
+    cf = Provider(
+        id="cloudflare",
+        label="Cloudflare",
+        adapter="cloudflare",
+        base_url="https://api.cloudflare.test/client/v4/accounts/{account_id}/ai/v1",
+        key_env="CLOUDFLARE_API_TOKEN",
+        models=(Model("@cf/meta/llama"),),
+    )
+    cache = Cache(ttl=999.0, path=tmp_path / "c.db")
+    env_a = {"CLOUDFLARE_API_TOKEN": "t", "CLOUDFLARE_ACCOUNT_ID": "acct-a"}
+    env_b = {"CLOUDFLARE_API_TOKEN": "t", "CLOUDFLARE_ACCOUNT_ID": "acct-b"}
+    first = Pool([cf], quota=quota, env=env_a, post=make_post({}), cache=cache)
+    first.ask("hello")
+    assert first.ask("hello").cached
+    post_b = make_post({})
+    second = Pool([cf], quota=quota, env=env_b, post=post_b, cache=cache)
+    assert not second.ask("hello").cached
+    assert "acct-b" in post_b.calls[0]["url"]
+
+
+def test_registered_adapter_answers_are_not_cached(quota, tmp_path):
+    """A plugin adapter's implementation can change without the catalog entry
+    changing, so its answers bypass the response cache."""
+    from freellmpool import plugins
+    from freellmpool.models import Model, Provider, Reply
+
+    calls = []
+
+    def adapter(provider, model, messages, **kw):
+        calls.append(model)
+        return Reply(text=f"plugin-{len(calls)}", provider_id=provider.id, model=model, raw={})
+
+    plugins._reset_for_tests()
+    try:
+        plugins.register_adapter("openai", adapter)
+        prov = Provider(
+            id="p",
+            label="P",
+            adapter="openai",
+            base_url="https://p.test/v1",
+            auth="none",
+            models=(Model("p-1"),),
+        )
+        cache = Cache(ttl=999.0, path=tmp_path / "c.db")
+        pool = Pool([prov], quota=quota, env={}, post=make_post({}), cache=cache)
+        assert pool.ask("hello").text == "plugin-1"
+        second = pool.ask("hello")
+        assert second.text == "plugin-2" and not second.cached
+        assert _keys(cache) == []
+    finally:
+        plugins._reset_for_tests()

@@ -185,11 +185,27 @@ def _tool_call_problem(
     return None
 
 
-def _cache_entry(reply: Reply, target: Target) -> dict[str, Any]:
+def _cache_identity(target: Target, env: dict[str, str]) -> str | None:
+    """The endpoint a cached answer came from: catalog identity plus the URL
+    requests really go to (Cloudflare's account id filled in). None for a
+    plugin adapter, whose implementation has no stable identity to cache by."""
+    from .plugins import registered_adapters  # lazy: avoids import cycle
+
+    if target.provider.adapter in registered_adapters():
+        return None
+    url = _client.effective_base_url(target.provider, env)
+    return f"{target_fingerprint(target.provider, target.model)}:{url}"
+
+
+def _cache_entry(reply: Reply, target: Target, env: dict[str, str]) -> dict[str, Any] | None:
     """What the response cache stores for a reply, including which endpoint
-    answered (a changed base URL or adapter must not replay old answers)."""
+    answered (a changed base URL, account or adapter must not replay old
+    answers); None when the answer must not be cached."""
+    identity = _cache_identity(target, env)
+    if identity is None:
+        return None
     return {
-        "target": target_fingerprint(target.provider, target.model),
+        "target": identity,
         "text": reply.text,
         "provider_id": reply.provider_id,
         "model": reply.model,
@@ -199,7 +215,9 @@ def _cache_entry(reply: Reply, target: Target) -> dict[str, Any]:
     }
 
 
-def _cached_reply(hit: dict[str, Any] | None, candidates: Iterable[Target]) -> Reply | None:
+def _cached_reply(
+    hit: dict[str, Any] | None, candidates: Iterable[Target], env: dict[str, str]
+) -> Reply | None:
     """A cache hit as a Reply, or None when it cannot serve this request: the
     entry must be well formed and its target must still be a candidate (it may
     have been disabled, removed, or excluded by a feature requirement since),
@@ -219,7 +237,8 @@ def _cached_reply(hit: dict[str, Any] | None, candidates: Iterable[Target]) -> R
     if not any(
         t.provider.id == provider_id
         and t.model == model
-        and fingerprint == target_fingerprint(t.provider, t.model)
+        and fingerprint is not None
+        and fingerprint == _cache_identity(t, env)
         for t in candidates
     ):
         return None
@@ -1361,7 +1380,7 @@ class Pool:
                 protocol=protocol,
                 task=resolved_task,
             )
-            cached = _cached_reply(self._cache.get(cache_key), candidates)
+            cached = _cached_reply(self._cache.get(cache_key), candidates, self.env)
             if cached is not None:
                 emit(self._on_event, "cache_hit", key=cache_key)
                 self._bump_stats(cache_hits=1)
@@ -1574,8 +1593,14 @@ class Pool:
                 completion_tokens=reply.completion_tokens or 0,
             )
             # A cut-off answer is never cached: a hit would replay it as complete.
-            if self._cache is not None and cache_key is not None and not reply.finish_reason:
-                self._cache.put(cache_key, _cache_entry(reply, target))
+            entry = _cache_entry(reply, target, self.env)
+            if (
+                self._cache is not None
+                and cache_key is not None
+                and entry is not None
+                and not reply.finish_reason
+            ):
+                self._cache.put(cache_key, entry)
                 emit(self._on_event, "cache_store", key=cache_key, target=target.name)
             return reply
 

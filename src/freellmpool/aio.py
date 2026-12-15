@@ -444,6 +444,7 @@ class AsyncPool:
             cached = _cached_reply(
                 await asyncio.to_thread(p._cache.get, cache_key),  # blocking sqlite off-loop
                 candidates,
+                p.env,
             )
             if cached is not None:
                 emit(p._on_event, "cache_hit", key=cache_key)
@@ -650,8 +651,9 @@ class AsyncPool:
                 completion_tokens=reply.completion_tokens or 0,
             )
             # A cut-off answer is never cached: a hit would replay it as complete.
-            if p._cache is not None and cache_key is not None and not reply.finish_reason:
-                await asyncio.to_thread(p._cache.put, cache_key, _cache_entry(reply, target))
+            entry = _cache_entry(reply, target, p.env)
+            if p._cache is not None and cache_key is not None and entry is not None and not reply.finish_reason:
+                await asyncio.to_thread(p._cache.put, cache_key, entry)
                 emit(p._on_event, "cache_store", key=cache_key, target=target.name)
             return reply
 
