@@ -111,6 +111,52 @@ Dependabot kept the workflow actions and dev tools current (#148, #154).
 - The OpenCode jail docs state that the `--serve` password is readable inside
   the jail and grants nothing beyond it (#155).
 
+The fixes below came from an independent audit of this release by GPT-6.3 Astra.
+
+- Answers cut off at the token limit or by a content filter are reported as
+  such on every protocol (`finish_reason: length`, Anthropic `max_tokens` or
+  `refusal`, Responses `incomplete`), streamed or not, and are not cached.
+- Responses `text.format` `json_object` and `json_schema` reach the provider
+  as `response_format` (unknown formats get a 400), and a JSON request only
+  succeeds with an answer that parses; one surrounding code fence is removed.
+- OpenRouter's free allowance is one 50/day cap per account. A new
+  provider-level catalog `rpd` counts it once in headroom, wise mode, routing
+  and `/status` (instead of 50 per model), and its `free-models-per-day` 429
+  backs off the whole provider. More account-wide exhaustion messages are
+  recognized too.
+- Routing aliases apply only to bare names or `freellmpool/…`, so an explicit
+  `provider/model` pin is never rerouted.
+- Malformed tool calls are dropped, and a reply with no text and no tool call,
+  or no tool call when `tool_choice` requires one, fails over instead of
+  counting as a success.
+- Embedding vectors are matched to inputs by index, and a count mismatch fails
+  over. Malformed usage counters no longer turn a good reply into an error,
+  and async chat accepts multipart text like sync chat.
+- The Responses bridge keeps the assistant's own earlier answers in later
+  turns. Anthropic image blocks become image parts (inline data for Gemini; a
+  remote image URL is rejected there instead of dropped), and tool results
+  come before follow-up text in the same message.
+- Verified routes come before provider diversity; live Responses and
+  Anthropic streams check protocol conformance; a deferred retry waits only
+  for the rest of its `Retry-After`.
+- One interrupted stream records one failure, a stream counts as a success
+  only once it is fully read, and local connection-pool saturation is not
+  blamed on the provider.
+- An explicit model-and-provider pin can use a disabled embedding or
+  transcription route.
+- Two concurrent job runners no longer run the same job; quota and stats keep
+  their counters through a transient read error; route-health cleanup keeps
+  long cooldowns; a conformance canary makes one request at most; valid JSON
+  with wrong field types no longer breaks the stores; and stores flush once at
+  exit.
+- A project-local config file no longer blocks ordinary project files from
+  recipes, and `second-opinion` fails when no model answered.
+- The metaswarm adapter works when the optional config path variables are
+  unset.
+- The OpenCode served-model toast only names the reply it belongs to, and
+  stays quiet for other providers or when the match is ambiguous (builds on
+  #150).
+
 ## [0.13.0] — 2026-08-29
 
 ### Added
