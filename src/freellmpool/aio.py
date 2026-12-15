@@ -23,10 +23,8 @@ from . import client as _client
 from .capability import prompt_difficulty
 from .client import (
     _CONNECT_TIMEOUT,
-    _THINKING_FLOOR,
     _USER_AGENT,
     _gemini_generation_config,
-    _is_thinking,
     _retryable,
     _to_gemini_contents,
 )
@@ -238,8 +236,7 @@ class AsyncPool:
         response_format: Any,
         max_transport_attempts: int | None = None,
     ) -> Reply:
-        if _is_thinking(model) and max_tokens < _THINKING_FLOOR:
-            max_tokens = _THINKING_FLOOR
+        max_tokens = _client.effective_max_tokens(model, max_tokens)
         api_key = provider.api_key(self.env)
         from .plugins import registered_adapters
 
@@ -473,7 +470,6 @@ class AsyncPool:
         exhausted_accounts: set[str] = set()
         client_error: ProviderHTTPError | None = None
         est_tokens = estimate_input_tokens(messages, tools)
-        needed = est_tokens + max_tokens
         ctx_overflow = False
         non_ctx_failure = False
         while pending or deferred or fallback:
@@ -509,6 +505,7 @@ class AsyncPool:
                 attempts.append((target.name, "missing api key"))
                 continue
             cap = p._effective_context(target)
+            needed = est_tokens + _client.effective_max_tokens(target.model, max_tokens)
             if cap is not None and needed > cap:
                 attempts.append(
                     (target.name, f"skipped (context ~{cap} < needed ~{needed} tokens)")

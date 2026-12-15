@@ -1408,7 +1408,6 @@ class Pool:
         # Context-window awareness: estimate the request size once, skip models we
         # already know are too small, and fail loudly if nothing fits.
         est_tokens = estimate_input_tokens(messages, tools)
-        needed = est_tokens + max_tokens
         ctx_overflow = False
         non_ctx_failure = False
         while pending or deferred or fallback:
@@ -1447,6 +1446,7 @@ class Pool:
                 attempts.append((target.name, "missing api key"))
                 continue
             cap = self._effective_context(target)
+            needed = est_tokens + _client.effective_max_tokens(target.model, max_tokens)
             if cap is not None and needed > cap:
                 attempts.append(
                     (target.name, f"skipped (context ~{cap} < needed ~{needed} tokens)")
@@ -1681,7 +1681,6 @@ class Pool:
         unavailable_providers: set[str] = set()
         client_error: ProviderHTTPError | None = None
         est_tokens = estimate_input_tokens(messages)
-        needed = est_tokens + max_tokens
         ctx_overflow = False
         non_ctx_failure = False
         for target in sequence:
@@ -1694,6 +1693,7 @@ class Pool:
                 attempts.append((target.name, "missing api key"))
                 continue
             cap = self._effective_context(target)
+            needed = est_tokens + _client.effective_max_tokens(target.model, max_tokens)
             if cap is not None and needed > cap:
                 attempts.append(
                     (target.name, f"skipped (context ~{cap} < needed ~{needed} tokens)")

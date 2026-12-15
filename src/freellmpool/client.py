@@ -55,6 +55,16 @@ def _is_thinking(model: str) -> bool:
     return any(h in m for h in _THINKING_HINTS)
 
 
+def effective_max_tokens(model: str, max_tokens: int, *, thinking_floor: bool = True) -> int:
+    """The completion budget a request really sends: a reasoning model gets at
+    least ``_THINKING_FLOOR`` so hidden reasoning cannot eat the whole answer.
+    Buffered and streamed requests, and the router's context-window checks, all
+    use this, so one request has one budget whichever path serves it."""
+    if thinking_floor and _is_thinking(model) and max_tokens < _THINKING_FLOOR:
+        return _THINKING_FLOOR
+    return max_tokens
+
+
 def _strip_think(text: str) -> str:
     return _THINK_RE.sub("", text).strip()
 
@@ -582,7 +592,7 @@ def stream_call(
         messages,
         api_key=api_key,
         env=env,
-        max_tokens=max_tokens,
+        max_tokens=effective_max_tokens(model, max_tokens),
         temperature=temperature,
         stream=True,
     )
@@ -818,10 +828,7 @@ def call(
     Strictly quota-bounded maintenance probes may set
     ``enforce_thinking_floor=False``; normal callers retain reasoning headroom.
     """
-    if enforce_thinking_floor and _is_thinking(model) and max_tokens < _THINKING_FLOOR:
-        # Give reasoning models room so hidden reasoning doesn't eat the whole
-        # budget and return empty content.
-        max_tokens = _THINKING_FLOOR
+    max_tokens = effective_max_tokens(model, max_tokens, thinking_floor=enforce_thinking_floor)
     adapter = _resolve_adapter(provider.adapter)
     kwargs = {
         "api_key": api_key,
