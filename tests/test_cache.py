@@ -231,9 +231,20 @@ def test_async_feature_cache_hit_is_rejected_after_conformance_regression(
         classification="unsupported",
     )
 
+    # The cached reply came from a target now recorded as unsupported, so it must not
+    # be served; the request goes to an eligible (unverified) target instead.
+    second = asyncio.run(pool.achat([{"role": "user", "content": "answer"}], tools=tools))
+    assert second.cached is False
+    assert second.model != model.name
+    assert len(calls) == 2
+
+    for other in provider.models:
+        store.record(
+            provider, other.name, FEATURE_TOOLS, status=STATUS_UNSUPPORTED, classification="unsupported"
+        )
     with pytest.raises(NoProvidersConfigured):
         asyncio.run(pool.achat([{"role": "user", "content": "answer"}], tools=tools))
-    assert len(calls) == 1
+    assert len(calls) == 2
 
 
 def test_cache_preserves_tool_calls(providers, env, quota, tmp_path):

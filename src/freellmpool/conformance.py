@@ -337,6 +337,30 @@ class ConformanceStore:
         evidence = self.evidence(provider, model, snapshot=snapshot)
         return all(evidence.get(feature, {}).get("status") == STATUS_PASS for feature in features)
 
+    def eligible_targets(
+        self,
+        targets: Iterable[Target],
+        features: Iterable[str],
+    ) -> list[Target]:
+        """Targets not recorded as rejecting any required feature.
+
+        Only an ``unsupported`` canary result (the provider refused the feature) is
+        disqualifying. Targets without evidence stay eligible so a fresh install can
+        still route tool, streaming and agent traffic; ordinary failover moves past a
+        provider that turns out not to support the request.
+        """
+        wanted = frozenset(features)
+        if not wanted:
+            return list(targets)
+        snapshot = self.snapshot()
+        eligible = []
+        for target in targets:
+            evidence = self.evidence(target.provider, target.model, snapshot=snapshot)
+            if any(evidence.get(name, {}).get("status") == STATUS_UNSUPPORTED for name in wanted):
+                continue
+            eligible.append(target)
+        return eligible
+
     def verified_targets(
         self,
         targets: Iterable[Target],

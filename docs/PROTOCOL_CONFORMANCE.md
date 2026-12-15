@@ -46,10 +46,19 @@ exception messages, prompts, repository content, or user content.
 
 ## Routing contract
 
-Feature-specific, unpinned traffic is eligible only for targets with a current
-`pass` for every required feature. If no target qualifies, routing fails
-locally without spending provider quota. A request that is explicitly pinned
-to exactly one provider and one model is the deliberate override.
+Evidence orders feature-specific traffic; it does not gate it. For a request
+that needs tools, streaming, JSON, vision, or the Responses/Messages bridges:
+
+1. targets with a current `pass` for every required feature are tried first;
+2. targets with no evidence (the normal state of a fresh install) stay
+   eligible and are tried next, and ordinary failover moves past a provider
+   that rejects the request;
+3. targets recorded as `unsupported` for a required feature are skipped.
+
+If every candidate is recorded as `unsupported`, routing fails locally without
+spending provider quota. A request explicitly pinned to exactly one provider
+and one model ignores the evidence. Running the canaries therefore makes agent
+traffic faster and more reliable, but it is never a prerequisite.
 
 Evidence is bound to the provider id, adapter, base URL, and model id. Changing
 an adapter, endpoint, or model id invalidates the old evidence automatically;

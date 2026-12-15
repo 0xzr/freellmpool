@@ -267,12 +267,14 @@ def test_json_schema_requires_distinct_verified_evidence(tmp_path):
         },
     }
 
+    # JSON-object evidence is not JSON-schema evidence; the target is merely unverified
+    # for json_schema (still routable), and an explicit unsupported result removes it.
+    assert pool.chat([{"role": "user", "content": "json"}], response_format=response_format).provider_id == "alpha"
+    store.record(provider, "model-1", FEATURE_JSON_SCHEMA, status=STATUS_UNSUPPORTED, classification="unsupported")
+    calls = len(post.calls)
     with pytest.raises(NoProvidersConfigured):
-        pool.chat(
-            [{"role": "user", "content": "json"}],
-            response_format=response_format,
-        )
-    assert post.calls == []
+        pool.chat([{"role": "user", "content": "json"}], response_format=response_format)
+    assert len(post.calls) == calls
 
     store.record(
         provider,
@@ -565,18 +567,40 @@ def test_async_router_forwards_and_gates_structured_protocol_requests(tmp_path):
     assert bodies[0]["response_format"] == {"type": "json_object"}
 
 
-def test_router_rejects_unverified_feature_requests_without_an_exact_pin(tmp_path):
+def test_router_routes_unverified_feature_requests_and_skips_unsupported(tmp_path):
+    """A fresh install has no evidence: tool/agent traffic must still route."""
     alpha = _provider("alpha")
     store = ConformanceStore(tmp_path / "conformance.json")
     post = make_post({})
     pool = Pool([alpha], env={}, post=post, conformance=store)
+    tools = [{"type": "function", "function": {"name": "answer", "parameters": {}}}]
 
+    assert pool.chat([{"role": "user", "content": "call answer"}], tools=tools).provider_id == "alpha"
+    assert len(post.calls) == 1
+
+    for model in alpha.models:
+        store.record(alpha, model.name, FEATURE_TOOLS, status=STATUS_UNSUPPORTED, classification="unsupported")
     with pytest.raises(NoProvidersConfigured):
-        pool.chat(
-            [{"role": "user", "content": "call answer"}],
-            tools=[{"type": "function", "function": {"name": "answer", "parameters": {}}}],
-        )
-    assert post.calls == []
+        pool.chat([{"role": "user", "content": "call answer"}], tools=tools)
+    assert len(post.calls) == 1
+
+
+def test_router_tries_verified_targets_before_unverified(tmp_path):
+    alpha, beta = _provider("alpha"), _provider("beta")
+    store = ConformanceStore(tmp_path / "conformance.json")
+    for model in beta.models:
+        store.record(beta, model.name, FEATURE_TOOLS, status=STATUS_PASS, classification="verified")
+    pool = Pool([alpha, beta], env={}, post=make_post({}), conformance=store)
+    tools = [{"type": "function", "function": {"name": "answer", "parameters": {}}}]
+
+    ranked = pool._prefer_verified(
+        pool._order(pool._feature_targets(pool._all_targets(), {FEATURE_TOOLS}, exact_pin=False)),
+        {FEATURE_TOOLS},
+        exact_pin=False,
+    )
+    assert ranked[0].provider.id == "beta"
+    assert {t.provider.id for t in ranked} == {"alpha", "beta"}
+    assert pool.chat([{"role": "user", "content": "x"}], tools=tools).provider_id == "beta"
 
 
 @pytest.mark.parametrize(

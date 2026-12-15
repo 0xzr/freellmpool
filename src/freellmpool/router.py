@@ -782,12 +782,27 @@ class Pool:
         *,
         exact_pin: bool,
     ) -> list[Target]:
-        """Restrict feature requests to verified targets while preserving exact pins."""
+        """Drop targets recorded as rejecting a required feature; keep exact pins."""
 
         wanted = frozenset(features)
         if not wanted or exact_pin or self.conformance is None:
             return targets
-        return self.conformance.verified_targets(targets, wanted)
+        return self.conformance.eligible_targets(targets, wanted)
+
+    def _prefer_verified(
+        self,
+        targets: list[Target],
+        features: Iterable[str],
+        *,
+        exact_pin: bool,
+    ) -> list[Target]:
+        """Stable-partition an ordered route list: conformance-verified targets first."""
+
+        wanted = frozenset(features)
+        if not wanted or exact_pin or self.conformance is None or not targets:
+            return targets
+        verified = set(self.conformance.verified_targets(targets, wanted))
+        return [t for t in targets if t in verified] + [t for t in targets if t not in verified]
 
     def _order(
         self,
@@ -1158,6 +1173,7 @@ class Pool:
             routing=eff,
             task=resolved_task,
         )
+        targets = self._prefer_verified(targets, features, exact_pin=exact_pin)
         if not targets:
             raise NoProvidersConfigured("no candidate (provider, model) matched the given filters")
 
@@ -1434,17 +1450,16 @@ class Pool:
             resolved_task = TASK_GENERAL
         provider_list = list(providers) if providers else None
         candidates = self._all_targets(include=provider_list, model=model)
-        candidates = self._feature_targets(
-            candidates,
-            required_features(messages, stream=True),
-            exact_pin=model is not None and provider_list is not None and len(provider_list) == 1,
-        )
+        stream_features = required_features(messages, stream=True)
+        stream_pin = model is not None and provider_list is not None and len(provider_list) == 1
+        candidates = self._feature_targets(candidates, stream_features, exact_pin=stream_pin)
         targets = self._order(
             candidates,
             difficulty=difficulty,
             routing=eff,
             task=resolved_task,
         )
+        targets = self._prefer_verified(targets, stream_features, exact_pin=stream_pin)
         targets = [t for t in targets if t.provider.adapter != "gemini"]
         if not targets:
             raise NoProvidersConfigured("no streamable (provider, model) matched the filters")

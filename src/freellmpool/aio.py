@@ -513,6 +513,9 @@ class AsyncPool:
             eff,
             resolved_task,
         )
+        targets = await asyncio.to_thread(
+            p._prefer_verified, targets, features, exact_pin=exact_pin
+        )
         if not targets:
             raise NoProvidersConfigured("no candidate (provider, model) matched the given filters")
 
