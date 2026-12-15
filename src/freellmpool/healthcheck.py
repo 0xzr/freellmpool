@@ -22,7 +22,15 @@ class HealthRow:
 def run_healthcheck(
     pool: Pool, *, model: str | None = None, providers: Any = None, timeout: float = 20.0
 ) -> list[HealthRow]:
-    rows = benchmark(pool, model=model, providers=providers, timeout=timeout, max_tokens=8)
+    # A health probe is a tiny, exact budget: no reasoning-model floor (8 -> 4096 tokens).
+    rows = benchmark(
+        pool,
+        model=model,
+        providers=providers,
+        timeout=timeout,
+        max_tokens=8,
+        enforce_thinking_floor=False,
+    )
     out: list[HealthRow] = []
     for row in rows:
         if row.ok:
