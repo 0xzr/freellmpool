@@ -339,10 +339,11 @@ export default Plugin.define({
         abort.signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
       });
 
-    // The proxy stamps every `recent` entry with `ts` (epoch seconds). Pick the entry served
-    // for THIS message: the newest one recorded at/after the message was created. Streaming
-    // requests are recorded when the stream ends, so retry briefly instead of reading the
-    // previous request's entry.
+    // The proxy stamps every `recent` entry with `ts` (epoch seconds, when the reply was
+    // served). Only an entry served after the message was created can be this message's;
+    // if more than one qualifies (parallel sessions, a title request) the answer is
+    // ambiguous and no toast is shown. Streaming requests are recorded when the stream
+    // ends, so retry briefly before giving up.
     const toMs = (v) => (typeof v === "number" ? v : Date.parse(v));
     async function servedFor(info) {
       const created = toMs(info.time?.created);
@@ -351,8 +352,9 @@ export default Plugin.define({
         if (ok) {
           const recent = Array.isArray(data.recent) ? data.recent : [];
           if (recent.some((r) => typeof r?.ts === "number") && Number.isFinite(created)) {
-            const hit = recent.find((r) => typeof r?.ts === "number" && r.ts * 1000 >= created - 2000);
-            if (hit) return hit;
+            const hits = recent.filter((r) => typeof r?.ts === "number" && r.ts * 1000 >= created);
+            if (hits.length === 1) return hits[0];
+            if (hits.length > 1) return undefined;
           } else if (recent.length) {
             return recent[0]; // proxy without `ts`, or message without a creation time
           }
@@ -366,6 +368,9 @@ export default Plugin.define({
       if (event?.type !== "message.updated") return;
       const info = event.properties?.info ?? event.data?.info;
       if (!info || info.role !== "assistant" || !info.finish) return;
+      // Only replies that came through freellmpool; skip other providers' messages.
+      const provider = info.providerID ?? info.model?.providerID;
+      if (typeof provider === "string" && provider !== String(PROVIDER_ID)) return;
       if (seen.has(info.id)) return;
       seen.add(info.id);
       if (seen.size > 200) seen.delete(seen.values().next().value);
