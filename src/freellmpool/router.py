@@ -1474,6 +1474,7 @@ class Pool:
         timeout: float = 90.0,
         routing: str | None = None,
         task: str | None = None,
+        protocol: str | None = None,
     ) -> Generator[Any, None, None]:
         """Stream content deltas with token-level streaming.
 
@@ -1494,7 +1495,7 @@ class Pool:
             resolved_task = TASK_GENERAL
         provider_list = list(providers) if providers else None
         candidates = self._all_targets(include=provider_list, model=model)
-        stream_features = required_features(messages, stream=True)
+        stream_features = required_features(messages, stream=True, protocol=protocol)
         stream_pin = model is not None and provider_list is not None and len(provider_list) == 1
         candidates = self._feature_targets(candidates, stream_features, exact_pin=stream_pin)
         targets = self._order(

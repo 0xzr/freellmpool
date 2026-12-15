@@ -979,6 +979,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                     max_tokens=chat["max_tokens"],
                     temperature=chat["temperature"],
                     timeout=max(0.0, deadline - pool._clock()),
+                    protocol="anthropic_messages",
                 )
             except ContextWindowExceeded as exc:
                 self._anthropic_error(413, str(exc), "context_length_exceeded")
@@ -1297,6 +1298,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             max_tokens: int | None = None,
             temperature: float | None = None,
             timeout: float | None = None,
+            protocol: str | None = None,
         ) -> Any:
             """Select/fail over upstreams before any downstream SSE commit.
 
@@ -1341,6 +1343,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 timeout=upstream_timeout,
                 routing=routing_override,
                 task=task,
+                protocol=protocol,
             )
             try:
                 meta = next(gen)
@@ -1624,6 +1627,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                     req,
                     messages,
                     timeout=max(0.0, deadline - pool._clock()),
+                    protocol="responses",
                 )
             except ContextWindowExceeded as exc:
                 self._error(413, str(exc), "context_length_exceeded")

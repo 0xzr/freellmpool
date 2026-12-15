@@ -968,3 +968,20 @@ def test_canary_runner_rejects_unknown_or_excessive_feature_matrix():
             env={},
             features=("chat",) * 20,
         )
+
+
+def test_live_protocol_stream_skips_routes_unsupported_for_that_protocol(tmp_path):
+    from helpers import make_stream_post
+
+    alpha = _provider("alpha")
+    store = ConformanceStore(tmp_path / "conformance.json")
+    store.record(alpha, "model-1", FEATURE_STREAMING, status=STATUS_PASS, classification="verified")
+    store.record(
+        alpha, "model-1", FEATURE_RESPONSES, status=STATUS_UNSUPPORTED, classification="unsupported"
+    )
+    pool = Pool([alpha], env={}, conformance=store, stream_post=make_stream_post({}))
+    messages = [{"role": "user", "content": "x"}]
+
+    with pytest.raises(NoProvidersConfigured):
+        next(pool.stream_chat(messages, protocol=FEATURE_RESPONSES))
+    assert next(pool.stream_chat(messages))["provider"] == "alpha"
