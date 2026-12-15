@@ -257,6 +257,17 @@ by GPT-6.3 Astra.
 - Transcription reads the response media type properly (no error objects
   or binary bodies as transcripts), and `verbose_json` keeps language,
   duration, segments and words.
+- Recipe files named with `--input` or `--validation-output-file` (CLI and
+  queued jobs) get the same credential deny list and 1 MiB cap as `--path`.
+- `conformance run` without `--model` never spends a pin-only model, counts
+  every canary answer against the daily quota, and skips targets whose
+  allowance is spent. Conformance evidence (and the response cache) follow
+  the Cloudflare account in use.
+- Key writers lock both `config.toml` and `keys.toml`, a journal whose last
+  line cannot be read still gets a separator before the next record, and
+  `doctor` reports a catalog it cannot even inspect. Catalog vetting no
+  longer treats data-policy, plan, access or parameter errors as
+  retirement.
 
 ## [0.13.0] — 2026-08-29
 
