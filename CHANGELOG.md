@@ -110,6 +110,10 @@ Dependabot kept the workflow actions and dev tools current (#148, #154).
   dashboard uses (#150).
 - The OpenCode jail docs state that the `--serve` password is readable inside
   the jail and grants nothing beyond it (#155).
+- `freellmpool keys add` no longer overwrites a `config.toml` or key inventory
+  it cannot parse, which dropped every other key and setting; it stops with an
+  error before writing. A `config.toml` that is not UTF-8 is reported as a
+  config diagnostic instead of crashing every command.
 
 The fixes below came from an independent audit of this release by GPT-6.3 Astra.
 

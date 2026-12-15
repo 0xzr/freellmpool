@@ -297,6 +297,10 @@ def _read_toml_cached(signature: tuple[Any, ...]) -> tuple[dict[str, Any], tuple
     try:
         data = tomllib.load(io.BytesIO(content))
         return (data if isinstance(data, dict) else {}), None
+    except UnicodeDecodeError:
+        return {}, ("config_encoding", None, None)
+    except RecursionError:
+        return {}, ("config_unreadable", None, None)
     except tomllib.TOMLDecodeError as exc:
         message = str(exc)
         match = _TOML_LOCATION_RE.search(message)
@@ -339,11 +343,10 @@ def config_diagnostics(env: dict[str, str] | None = None) -> list[dict[str, obje
     data, error = _read_toml_cached(signature)
     if error is not None:
         code, line, column = error
-        message = (
-            "config.toml contains invalid TOML syntax"
-            if code == "toml_syntax"
-            else "config.toml could not be read"
-        )
+        message = {
+            "toml_syntax": "config.toml contains invalid TOML syntax",
+            "config_encoding": "config.toml is not valid UTF-8",
+        }.get(code, "config.toml could not be read")
         return [
             {
                 "code": code,

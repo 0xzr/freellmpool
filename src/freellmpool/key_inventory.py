@@ -103,7 +103,7 @@ def load_inventory(path: Path | None = None) -> list[KeyRecord]:
     try:
         with path.open("rb") as fh:
             data = tomllib.load(fh)
-    except (FileNotFoundError, OSError, tomllib.TOMLDecodeError):
+    except (OSError, ValueError, RecursionError):  # TOMLDecodeError and bad UTF-8 are ValueErrors
         return []
     records = []
     for row in data.get("keys", []):
@@ -145,6 +145,20 @@ def _restrict_owner_read_write(fd: int) -> None:
         pass
 
 
+def read_existing_toml(path: Path) -> dict[str, Any]:
+    """Parse a file we are about to rewrite: {} if it does not exist, and a
+    ValueError if it exists but cannot be read, so it is never overwritten."""
+    try:
+        with path.open("rb") as fh:
+            return tomllib.load(fh)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError):  # TOMLDecodeError and bad UTF-8 are ValueErrors
+        raise ValueError(
+            f"{path} exists but is not readable TOML; fix it or move it aside, then retry"
+        ) from None
+
+
 def upsert_config_key(env_var: str, value: str, path: Path | None = None) -> Path:
     """Write one [keys] value to config.toml and return the path.
 
@@ -152,13 +166,10 @@ def upsert_config_key(env_var: str, value: str, path: Path | None = None) -> Pat
     but does not preserve comments. It is used by the interactive CLI helper.
     """
     path = path or default_config_path()
-    data: dict[str, dict[str, Any]] = {}
-    try:
-        with path.open("rb") as fh:
-            raw = tomllib.load(fh)
-        data = {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
-    except (FileNotFoundError, OSError, tomllib.TOMLDecodeError):
-        data = {}
+    raw = read_existing_toml(path)
+    data: dict[str, dict[str, Any]] = {
+        str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)
+    }
     keys = dict(data.get("keys", {}))
     keys[env_var] = value
     data["keys"] = keys
@@ -181,6 +192,7 @@ def upsert_config_key(env_var: str, value: str, path: Path | None = None) -> Pat
 def append_inventory_record(record: KeyRecord, path: Path | None = None) -> Path:
     """Append a metadata record to keys.toml unless the same provider/env exists."""
     path = path or default_inventory_path()
+    read_existing_toml(path)  # refuse to replace an inventory we cannot read
     records = load_inventory(path)
     exists = any(r.provider == record.provider and r.env_var == record.env_var for r in records)
     if not exists:

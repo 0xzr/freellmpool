@@ -761,6 +761,8 @@ def cmd_keys_add(args: argparse.Namespace) -> int:
         KeyRecord,
         append_inventory_record,
         default_config_path,
+        default_inventory_path,
+        read_existing_toml,
         upsert_config_key,
     )
 
@@ -808,21 +810,27 @@ def cmd_keys_add(args: argparse.Namespace) -> int:
             print("Cancelled.")
             return 1
 
-    config_path = upsert_config_key(provider.key_env, value)
-    for env_var, extra_value in extra_values.items():
-        config_path = upsert_config_key(env_var, extra_value)
-
-    written_names = [str(provider.key_env), *extra_values]
-    inventory_path = append_inventory_record(
-        KeyRecord(
-            provider=provider.id,
-            env_var=provider.key_env,
-            label=args.label or "manual",
-            created_at=date.today().isoformat(),
-            commercial_allowed=args.commercial_allowed,
-            notes=args.notes or "added with freellmpool keys add",
+    try:
+        # Check both files first, so an unreadable one stops us before any write.
+        read_existing_toml(default_config_path())
+        read_existing_toml(default_inventory_path())
+        config_path = upsert_config_key(provider.key_env, value)
+        for env_var, extra_value in extra_values.items():
+            config_path = upsert_config_key(env_var, extra_value)
+        inventory_path = append_inventory_record(
+            KeyRecord(
+                provider=provider.id,
+                env_var=provider.key_env,
+                label=args.label or "manual",
+                created_at=date.today().isoformat(),
+                commercial_allowed=args.commercial_allowed,
+                notes=args.notes or "added with freellmpool keys add",
+            )
         )
-    )
+    except ValueError as exc:
+        print(f"freellmpool: {exc}", file=sys.stderr)
+        return 3
+    written_names = [str(provider.key_env), *extra_values]
 
     print(f"Added {provider.id} key metadata.")
     print(f"Wrote: {', '.join(written_names)}")
