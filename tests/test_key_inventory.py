@@ -161,7 +161,8 @@ def test_upsert_config_key_failure_never_truncates_the_config(tmp_path, monkeypa
         upsert_config_key("CEREBRAS_API_KEY", "new", path)
 
     assert path.read_text(encoding="utf-8") == original
-    assert [p.name for p in tmp_path.iterdir()] == ["config.toml"]
+    # No temporary file is left behind (the writers' lock file stays).
+    assert [p.name for p in tmp_path.iterdir() if p.name != "config.toml.lock"] == ["config.toml"]
 
 
 def test_upsert_config_key_replaces_through_a_symlink_at_0600(tmp_path):
@@ -260,3 +261,81 @@ def test_save_key_refuses_one_file_for_config_and_inventory(tmp_path):
             )
 
     assert path.read_text(encoding="utf-8") == original
+
+
+def test_concurrent_save_key_runs_keep_both_keys(tmp_path, monkeypatch):
+    import threading
+    import tomllib
+
+    from freellmpool import key_inventory
+
+    pytest.importorskip("fcntl")
+    config = tmp_path / "config.toml"
+    inventory = tmp_path / "keys.toml"
+    real_write = key_inventory._write_private
+    second: list[threading.Thread] = []
+    second_done = threading.Event()
+
+    def save_second() -> None:
+        key_inventory.save_key(
+            {"MISTRAL_API_KEY": "m"},
+            KeyRecord(provider="mistral", env_var="MISTRAL_API_KEY"),
+            config_path=config,
+            inventory_path=inventory,
+        )
+        second_done.set()
+
+    def write_after_second_save(path, text):
+        if not second:
+            # The first save has read both files and prepared both texts. A
+            # second save that finished now would be replaced by them.
+            second.append(threading.Thread(target=save_second))
+            second[0].start()
+            second_done.wait(0.5)
+        real_write(path, text)
+
+    monkeypatch.setattr(key_inventory, "_write_private", write_after_second_save)
+    key_inventory.save_key(
+        {"GROQ_API_KEY": "g"},
+        KeyRecord(provider="groq", env_var="GROQ_API_KEY"),
+        config_path=config,
+        inventory_path=inventory,
+    )
+    second[0].join(10)
+
+    assert not second[0].is_alive()
+    assert tomllib.loads(config.read_text(encoding="utf-8"))["keys"] == {
+        "GROQ_API_KEY": "g",
+        "MISTRAL_API_KEY": "m",
+    }
+    assert sorted(record.provider for record in load_inventory(inventory)) == ["groq", "mistral"]
+
+
+def test_single_file_key_writers_wait_for_the_shared_lock(tmp_path, monkeypatch):
+    import threading
+
+    from freellmpool import key_inventory
+
+    pytest.importorskip("fcntl")
+    config = tmp_path / "config.toml"
+    inventory = tmp_path / "keys.toml"
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(config))
+    writers = [
+        threading.Thread(target=upsert_config_key, args=("GROQ_API_KEY", "g", config)),
+        threading.Thread(
+            target=append_inventory_record,
+            args=(KeyRecord(provider="groq", env_var="GROQ_API_KEY"), inventory),
+        ),
+    ]
+    with key_inventory._keys_lock(config):
+        for writer in writers:
+            writer.start()
+        for writer in writers:
+            writer.join(0.3)
+        assert not config.exists()
+        assert not inventory.exists()
+    for writer in writers:
+        writer.join(10)
+
+    assert 'GROQ_API_KEY = "g"' in config.read_text(encoding="utf-8")
+    assert [record.provider for record in load_inventory(inventory)] == ["groq"]

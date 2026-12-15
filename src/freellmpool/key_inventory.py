@@ -12,12 +12,18 @@ import os
 import re
 import tempfile
 import tomllib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 from .toml_utils import dump_simple_toml, toml_escape
+
+try:
+    import fcntl  # POSIX advisory file locks
+except ImportError:  # pragma: no cover - non-POSIX (Windows)
+    fcntl = None  # type: ignore[assignment]
 
 _SECRET_PATTERNS = [
     re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b"),
@@ -158,6 +164,24 @@ def _write_private(path: Path, text: str) -> None:
         raise
 
 
+@contextlib.contextmanager
+def _keys_lock(config_path: Path) -> Iterator[None]:
+    """Hold the cross-process lock every key writer takes.
+
+    Writers read config.toml and keys.toml, change them and replace them, so
+    two ``keys add`` runs must take turns or one would replace the other's
+    key. The lock file sits next to the real config.toml.
+    """
+    if fcntl is None:
+        yield
+        return
+    target = Path(os.path.realpath(config_path))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target.with_name(target.name + ".lock"), "a") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)  # released when the file closes
+        yield
+
+
 def read_existing_toml(path: Path) -> tuple[str, dict[str, Any]]:
     """Read and parse a file we are about to rewrite: ("", {}) if it does not
     exist, and a ValueError if it exists but cannot be read, so it is never
@@ -181,7 +205,8 @@ def upsert_config_key(env_var: str, value: str, path: Path | None = None) -> Pat
     used by the interactive CLI helper.
     """
     path = path or default_config_path()
-    _write_private(path, _config_with_keys(path, {env_var: value}))
+    with _keys_lock(path):
+        _write_private(path, _config_with_keys(path, {env_var: value}))
     return path
 
 
@@ -203,9 +228,10 @@ def _config_with_keys(path: Path, values: dict[str, str]) -> str:
 def append_inventory_record(record: KeyRecord, path: Path | None = None) -> Path:
     """Append a metadata record to keys.toml unless the same provider/env exists."""
     path = path or default_inventory_path()
-    text = _inventory_with_record(path, record)
-    if text is not None:
-        _write_private(path, text)
+    with _keys_lock(default_config_path()):
+        text = _inventory_with_record(path, record)
+        if text is not None:
+            _write_private(path, text)
     return path
 
 
@@ -220,6 +246,7 @@ def save_key(
 
     Both files are read once and their new text prepared before either is
     replaced, so an unreadable or unfamiliar file stops with nothing written.
+    The key writers' lock is held from the reads to the last replacement.
     """
     config_path = config_path or default_config_path()
     inventory_path = inventory_path or default_inventory_path()
@@ -228,11 +255,12 @@ def save_key(
             f"{config_path} is both the config file and the key inventory; "
             "point FREELLMPOOL_KEYS_PATH at a separate keys.toml"
         )
-    config_text = _config_with_keys(config_path, values)
-    inventory_text = _inventory_with_record(inventory_path, record)
-    _write_private(config_path, config_text)
-    if inventory_text is not None:
-        _write_private(inventory_path, inventory_text)
+    with _keys_lock(config_path):
+        config_text = _config_with_keys(config_path, values)
+        inventory_text = _inventory_with_record(inventory_path, record)
+        _write_private(config_path, config_text)
+        if inventory_text is not None:
+            _write_private(inventory_path, inventory_text)
     return config_path, inventory_path
 
 
