@@ -347,9 +347,11 @@ build_keyed_env() {
   for name in "${PROVIDER_KEY_ENVS[@]}"; do
     add_provider_key_env "$name"
   done
-  [[ -n "${FREELLMPOOL_CONFIG:-}" ]] && KEYED_ENV+=("FREELLMPOOL_CONFIG=$FREELLMPOOL_CONFIG")
-  [[ -n "${FREELLMPOOL_CONFIG_FILE:-}" ]] && KEYED_ENV+=("FREELLMPOOL_CONFIG_FILE=$FREELLMPOOL_CONFIG_FILE")
-  [[ -n "${FREELLMPOOL_KEYS_PATH:-}" ]] && KEYED_ENV+=("FREELLMPOOL_KEYS_PATH=$FREELLMPOOL_KEYS_PATH")
+  for name in FREELLMPOOL_CONFIG FREELLMPOOL_CONFIG_FILE FREELLMPOOL_KEYS_PATH; do
+    if [[ -n "${!name:-}" ]]; then
+      KEYED_ENV+=("$name=${!name}")
+    fi
+  done
 }
 
 provider_key_env_errors() {

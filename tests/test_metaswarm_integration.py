@@ -255,6 +255,35 @@ exit 1
     assert "groq-forwarded-value" not in Path(payload["raw_log_path"]).read_text(encoding="utf-8")
 
 
+def test_metaswarm_adapter_dispatches_without_optional_path_variables(tmp_path: Path) -> None:
+    # Keys from the environment alone are a normal setup; the optional
+    # FREELLMPOOL_KEYS_PATH / CONFIG variables must not be required.
+    env = _base_env(tmp_path)
+    for name in ("FREELLMPOOL_KEYS_PATH", "FREELLMPOOL_CONFIG_FILE", "FREELLMPOOL_CONFIG"):
+        env.pop(name, None)
+    env["GROQ_API_KEY"] = "groq-test-value"
+    env["FREELLMPOOL_REVIEW_MODE"] = "ask"
+    env["FREELLMPOOL_STRONG_PROVIDERS"] = "groq"
+    called = tmp_path / "called.txt"
+    env["FREELLMPOOL_CMD"] = str(
+        _fake_freellmpool(
+            tmp_path,
+            f"""
+if [[ "${{1:-}}" == "--version" ]]; then
+  printf 'freellmpool fake\\n'
+  exit 0
+fi
+printf 'called\\n' > "{called}"
+exit 1
+""",
+        )
+    )
+    result = _run_review(env, tmp_path)
+
+    assert called.exists(), result.stderr
+    assert json.loads(result.stdout)["command"] == "review"
+
+
 def test_metaswarm_adapter_redacts_provider_error_logs(tmp_path: Path) -> None:
     env = _base_env(tmp_path)
     env["MISTRAL_API_KEY"] = "redaction-test-key"
