@@ -62,6 +62,7 @@ def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(content, list):
             continue
         text_parts: list[str] = []
+        image_parts: list[dict[str, Any]] = []
         tool_calls: list[dict[str, Any]] = []
         tool_results: list[dict[str, Any]] = []
         for b in content:
@@ -91,16 +92,26 @@ def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
                         "content": "" if rc is None else str(rc),
                     }
                 )
-            # image blocks are ignored for now (no vision yet)
+            elif t == "image":
+                image = _image_part(b.get("source"))
+                if image is not None:
+                    image_parts.append(image)
         if role == "assistant":
             msg: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts) or None}
             if tool_calls:
                 msg["tool_calls"] = tool_calls
             messages.append(msg)
         else:
-            if text_parts:
-                messages.append({"role": "user", "content": "".join(text_parts)})
+            # Tool results answer the preceding assistant tool calls, so they
+            # come first; any text in the same turn is the user's follow-up.
             messages.extend(tool_results)
+            if image_parts:
+                parts: list[dict[str, Any]] = []
+                if text_parts:
+                    parts.append({"type": "text", "text": "".join(text_parts)})
+                messages.append({"role": "user", "content": parts + image_parts})
+            elif text_parts:
+                messages.append({"role": "user", "content": "".join(text_parts)})
 
     tools = None
     if isinstance(body.get("tools"), list):
@@ -125,6 +136,19 @@ def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
         "temperature": _safe_float(body.get("temperature"), 0.0),
         "model": body.get("model", "auto"),
     }
+
+
+def _image_part(source: Any) -> dict[str, Any] | None:
+    """An Anthropic image source as an OpenAI ``image_url`` content part."""
+    if not isinstance(source, dict):
+        return None
+    if source.get("type") == "base64":
+        media_type, data = source.get("media_type"), source.get("data")
+        if isinstance(media_type, str) and isinstance(data, str) and data:
+            return {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{data}"}}
+    elif source.get("type") == "url" and isinstance(source.get("url"), str):
+        return {"type": "image_url", "image_url": {"url": source["url"]}}
+    return None
 
 
 def _tool_choice(choice: Any) -> Any:

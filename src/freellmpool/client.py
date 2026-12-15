@@ -633,18 +633,44 @@ def _provider_http_error(result: HTTPResult) -> ProviderHTTPError:
     )
 
 
+def _gemini_image_parts(content: Any) -> list[dict[str, Any]]:
+    """OpenAI image parts as Gemini inline data. Gemini cannot fetch arbitrary
+    URLs, so a remote image is refused rather than silently dropped; the router
+    then tries a provider that can see it."""
+    parts: list[dict[str, Any]] = []
+    for part in content if isinstance(content, list) else []:
+        if not isinstance(part, dict) or part.get("type") not in {"image_url", "input_image"}:
+            continue
+        image = part.get("image_url")
+        url = image.get("url") if isinstance(image, dict) else image
+        if not isinstance(url, str):
+            continue
+        header, sep, data = url.partition(",")
+        if url.startswith("data:") and sep and header.endswith(";base64"):
+            mime_type = header[len("data:") : -len(";base64")] or "image/png"
+            parts.append({"inline_data": {"mime_type": mime_type, "data": data}})
+        else:
+            raise ProviderHTTPError(
+                400, "the Gemini adapter only accepts inline (data:) images", retryable=False
+            )
+    return parts
+
+
 def _to_gemini_contents(messages: list[Message]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """Split OpenAI-style messages into (systemInstruction, contents)."""
     system: str | None = None
     contents: list[dict[str, Any]] = []
     for msg in messages:
         role = msg.get("role", "user")
-        text = _content_text(msg.get("content"))
+        content = msg.get("content")
+        text = _content_text(content)
         if role == "system":
             system = f"{system}\n{text}" if system else text
             continue
         gem_role = "model" if role == "assistant" else "user"
-        contents.append({"role": gem_role, "parts": [{"text": text}]})
+        parts: list[dict[str, Any]] = [{"text": text}] if text or not isinstance(content, list) else []
+        parts.extend(_gemini_image_parts(content))
+        contents.append({"role": gem_role, "parts": parts or [{"text": ""}]})
     system_instruction = {"parts": [{"text": system}]} if system else None
     return system_instruction, contents
 

@@ -253,3 +253,57 @@ def test_proxy_messages_tool_use(providers, env, quota):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_tool_result_precedes_follow_up_text_in_the_same_user_turn():
+    from freellmpool.anthropic_shim import request_to_chat
+
+    chat = request_to_chat(
+        {
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "t1", "name": "w", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "sunny"},
+                        {"type": "text", "text": "and tomorrow?"},
+                    ],
+                },
+            ]
+        }
+    )
+    roles = [m["role"] for m in chat["messages"]]
+    assert roles == ["user", "assistant", "tool", "user"]
+    assert chat["messages"][2]["tool_call_id"] == "t1"
+
+
+def test_image_blocks_are_kept_and_mark_the_request_as_vision():
+    from freellmpool.anthropic_shim import request_to_chat
+    from freellmpool.conformance import FEATURE_VISION, required_features
+
+    chat = request_to_chat(
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+                        },
+                        {"type": "text", "text": "describe this"},
+                    ],
+                }
+            ]
+        }
+    )
+    (message,) = chat["messages"]
+    assert message["content"] == [
+        {"type": "text", "text": "describe this"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+    ]
+    assert FEATURE_VISION in required_features(chat["messages"])

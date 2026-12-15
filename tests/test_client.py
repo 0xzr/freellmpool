@@ -543,3 +543,28 @@ def test_usage_counters_are_normalized(usage, expected):
     body = {"choices": [{"message": {"content": "hi"}}], "usage": usage}
     reply = C._openai_reply(P, "m", body)
     assert (reply.prompt_tokens, reply.completion_tokens) == expected
+
+
+def test_gemini_contents_send_inline_images_and_refuse_remote_ones():
+    _, contents = C._to_gemini_contents(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "what is this?"},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUJD"}},
+                ],
+            }
+        ]
+    )
+    assert contents[0]["parts"] == [
+        {"text": "what is this?"},
+        {"inline_data": {"mime_type": "image/jpeg", "data": "QUJD"}},
+    ]
+    with pytest.raises(ProviderHTTPError) as exc_info:
+        C._to_gemini_contents(
+            [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://x/y.png"}}]}]
+        )
+    assert not exc_info.value.retryable
+    # Plain text is unchanged, including an empty string.
+    assert C._to_gemini_contents([{"role": "user", "content": ""}])[1][0]["parts"] == [{"text": ""}]
