@@ -1458,36 +1458,13 @@ def _run_tailnet_serve(
         # subprocess stderr (it can include MagicDNS hostnames and other
         # text the user may not want echoed back), and we never print
         # provider API keys.
-        if status.state == STATE_CLI_MISSING:
-            print(
-                "freellmpool: cannot start Tailnet serving — "
-                f"{status.detail}",
-                file=sys.stderr,
-            )
-        elif status.state == STATE_LOGGED_OUT:
-            print(
-                "freellmpool: cannot start Tailnet serving — "
-                f"{status.detail}",
-                file=sys.stderr,
-            )
-        elif status.state == STATE_NO_IPV4:
-            print(
-                "freellmpool: cannot start Tailnet serving — "
-                f"{status.detail}",
-                file=sys.stderr,
-            )
-        elif status.state == STATE_MALFORMED:
-            print(
-                "freellmpool: cannot start Tailnet serving — "
-                f"{status.detail}",
-                file=sys.stderr,
-            )
-        else:  # pragma: no cover - defensive
-            print(
-                "freellmpool: cannot start Tailnet serving — "
-                f"unknown Tailscale state: {status.state}",
-                file=sys.stderr,
-            )
+        known = (STATE_CLI_MISSING, STATE_LOGGED_OUT, STATE_NO_IPV4, STATE_MALFORMED)
+        reason = (
+            status.detail
+            if status.state in known
+            else f"unknown Tailscale state: {status.state}"
+        )
+        print(f"freellmpool: cannot start Tailnet serving — {reason}", file=sys.stderr)
         print(
             "\nHint: `freellmpool proxy` on loopback (127.0.0.1) still works "
             "without Tailscale.",

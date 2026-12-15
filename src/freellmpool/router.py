@@ -138,6 +138,63 @@ def _parsed_json(text: str) -> tuple[bool, Any]:
         return False, None
 
 
+def _cache_entry(reply: Reply) -> dict[str, Any]:
+    """What the response cache stores for a reply."""
+    return {
+        "text": reply.text,
+        "provider_id": reply.provider_id,
+        "model": reply.model,
+        "prompt_tokens": reply.prompt_tokens,
+        "completion_tokens": reply.completion_tokens,
+        "message": reply.message,
+    }
+
+
+def _cached_reply(
+    hit: dict[str, Any] | None,
+    candidates: Iterable[Target],
+    *,
+    feature_gated: bool,
+) -> Reply | None:
+    """A cache hit as a Reply, or None when it cannot serve this request: for a
+    feature-gated request the cached target must still be a candidate."""
+    if hit is None:
+        return None
+    if feature_gated and not any(
+        target.provider.id == hit.get("provider_id") and target.model == hit.get("model")
+        for target in candidates
+    ):
+        return None
+    return Reply(
+        text=hit.get("text", ""),
+        provider_id=hit.get("provider_id", "cache"),
+        model=hit.get("model", "?"),
+        raw={},
+        prompt_tokens=hit.get("prompt_tokens"),
+        completion_tokens=hit.get("completion_tokens"),
+        message=hit.get("message"),
+        cached=True,
+    )
+
+
+def _exhausted(
+    attempts: list[tuple[str, str]],
+    client_error: ProviderHTTPError | None,
+    *,
+    context_only: bool = False,
+    est_tokens: int = 0,
+) -> Exception:
+    """The error for a request no target could serve: a pure context overflow,
+    else the first non-retryable client error, else plain exhaustion."""
+    if context_only:
+        return ContextWindowExceeded(attempts, est_tokens=est_tokens)
+    if client_error is not None:
+        return AllProvidersExhausted(
+            attempts, client_status=client_error.status, client_message=str(client_error)
+        )
+    return AllProvidersExhausted(attempts)
+
+
 def _reply_problem(reply: Reply, tool_choice: Any, response_format: Any = None) -> str | None:
     """Why a decoded reply must not count as a success, or None if it can.
 
@@ -288,28 +345,17 @@ class Pool:
         conformance: ConformanceStore | None = None,
     ):
         self.providers = providers
-        targets: list[Target] = []
+        # Auto-routable targets, plus every target by model name for explicit pins.
         enabled_targets: list[Target] = []
-        targets_by_provider: dict[str, list[Target]] = {}
-        enabled_by_provider: dict[str, list[Target]] = {}
         targets_by_model: dict[str, list[Target]] = {}
-        enabled_by_model: dict[str, list[Target]] = {}
         for provider in providers:
             for model_obj in provider.models:
                 target = Target(provider, model_obj.name, model_obj.rpd, model_obj.context)
-                targets.append(target)
-                targets_by_provider.setdefault(provider.id, []).append(target)
                 targets_by_model.setdefault(model_obj.name, []).append(target)
                 if model_obj.enabled and model_obj.auto:
                     enabled_targets.append(target)
-                    enabled_by_provider.setdefault(provider.id, []).append(target)
-                    enabled_by_model.setdefault(model_obj.name, []).append(target)
-        self._targets = tuple(targets)
         self._enabled_targets = tuple(enabled_targets)
-        self._targets_by_provider = {k: tuple(v) for k, v in targets_by_provider.items()}
-        self._enabled_targets_by_provider = {k: tuple(v) for k, v in enabled_by_provider.items()}
         self._targets_by_model = {k: tuple(v) for k, v in targets_by_model.items()}
-        self._enabled_targets_by_model = {k: tuple(v) for k, v in enabled_by_model.items()}
         self.embedders = embedders or []
         self.transcribers = transcribers or []
         self.env = env if env is not None else dict(os.environ)
@@ -741,13 +787,7 @@ class Pool:
                 return reply
         if not attempts:  # provider/model pins matched no configured embedder
             raise NoProvidersConfigured("no candidate embedder/model matched the given filters")
-        if client_error is not None:
-            raise AllProvidersExhausted(
-                attempts,
-                client_status=client_error.status,
-                client_message=str(client_error),
-            )
-        raise AllProvidersExhausted(attempts)
+        raise _exhausted(attempts, client_error)
 
     def transcribe(
         self,
@@ -817,13 +857,7 @@ class Pool:
                 return reply
         if not attempts:  # provider/model pins matched no configured transcriber
             raise NoProvidersConfigured("no candidate transcriber/model matched the given filters")
-        if client_error is not None:
-            raise AllProvidersExhausted(
-                attempts,
-                client_status=client_error.status,
-                client_message=str(client_error),
-            )
-        raise AllProvidersExhausted(attempts)
+        raise _exhausted(attempts, client_error)
 
     # ---- candidate ordering -------------------------------------------
 
@@ -1260,33 +1294,15 @@ class Pool:
                 protocol=protocol,
                 task=resolved_task,
             )
-            hit = self._cache.get(cache_key)
-            feature_cache_eligible = (
-                hit is not None
-                and (
-                    not features
-                    or exact_pin
-                    or self.conformance is None
-                    or any(
-                        target.provider.id == hit.get("provider_id")
-                        and target.model == hit.get("model")
-                        for target in candidates
-                    )
-                )
+            cached = _cached_reply(
+                self._cache.get(cache_key),
+                candidates,
+                feature_gated=bool(features) and not exact_pin and self.conformance is not None,
             )
-            if hit is not None and feature_cache_eligible:
+            if cached is not None:
                 emit(self._on_event, "cache_hit", key=cache_key)
                 self._bump_stats(cache_hits=1)
-                return Reply(
-                    text=hit.get("text", ""),
-                    provider_id=hit.get("provider_id", "cache"),
-                    model=hit.get("model", "?"),
-                    raw={},
-                    prompt_tokens=hit.get("prompt_tokens"),
-                    completion_tokens=hit.get("completion_tokens"),
-                    message=hit.get("message"),
-                    cached=True,
-                )
+                return cached
             emit(self._on_event, "cache_miss", key=cache_key)
 
         difficulty = prompt_difficulty(messages, max_tokens, tools) if eff == "quality" else None
@@ -1490,28 +1506,17 @@ class Pool:
             )
             # A cut-off answer is never cached: a hit would replay it as complete.
             if self._cache is not None and cache_key is not None and not reply.finish_reason:
-                self._cache.put(
-                    cache_key,
-                    {
-                        "text": reply.text,
-                        "provider_id": reply.provider_id,
-                        "model": reply.model,
-                        "prompt_tokens": reply.prompt_tokens,
-                        "completion_tokens": reply.completion_tokens,
-                        "message": reply.message,
-                    },
-                )
+                self._cache.put(cache_key, _cache_entry(reply))
                 emit(self._on_event, "cache_store", key=cache_key, target=target.name)
             return reply
 
         emit(self._on_event, "exhausted", attempts=len(attempts))
-        if ctx_overflow and not non_ctx_failure:
-            raise ContextWindowExceeded(attempts, est_tokens=est_tokens)
-        if client_error is not None:
-            raise AllProvidersExhausted(
-                attempts, client_status=client_error.status, client_message=str(client_error)
-            )
-        raise AllProvidersExhausted(attempts)
+        raise _exhausted(
+            attempts,
+            client_error,
+            context_only=ctx_overflow and not non_ctx_failure,
+            est_tokens=est_tokens,
+        )
 
     def stream_chat(
         self,
@@ -1737,10 +1742,9 @@ class Pool:
             return
 
         emit(self._on_event, "exhausted", attempts=len(attempts))
-        if ctx_overflow and not non_ctx_failure:
-            raise ContextWindowExceeded(attempts, est_tokens=est_tokens)
-        if client_error is not None:
-            raise AllProvidersExhausted(
-                attempts, client_status=client_error.status, client_message=str(client_error)
-            )
-        raise AllProvidersExhausted(attempts)
+        raise _exhausted(
+            attempts,
+            client_error,
+            context_only=ctx_overflow and not non_ctx_failure,
+            est_tokens=est_tokens,
+        )

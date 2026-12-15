@@ -536,20 +536,16 @@ def stream_call(
     If the provider stops early (length, content filter), ``outcome`` (when
     given) receives ``finish_reason``.
     """
-    base_url = provider.base_url
-    if provider.adapter == "cloudflare":
-        base_url = base_url.replace("{account_id}", env.get("CLOUDFLARE_ACCOUNT_ID", ""))
-    url = f"{base_url}/chat/completions"
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    body = {
-        "model": model,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        "stream": True,
-    }
+    url, headers, body = _openai_chat_request(
+        provider,
+        model,
+        messages,
+        api_key=api_key,
+        env=env,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        stream=True,
+    )
     opened = stream_post(url, headers, body, timeout)
     if len(opened) == 2:
         status, line_iter = opened
@@ -854,6 +850,43 @@ def call(
     )
 
 
+def _openai_chat_request(
+    provider: Provider,
+    model: str,
+    messages: list[Message],
+    *,
+    api_key: str | None,
+    env: dict[str, str],
+    max_tokens: int,
+    temperature: float,
+    stream: bool = False,
+    tools: list[Any] | None = None,
+    tool_choice: Any = None,
+    response_format: Any = None,
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """URL, headers and body of an OpenAI-shape chat completion (sync and async)."""
+    base_url = provider.base_url
+    if provider.adapter == "cloudflare":
+        base_url = base_url.replace("{account_id}", env.get("CLOUDFLARE_ACCOUNT_ID", ""))
+    headers = {"Content-Type": "application/json"}
+    if api_key:  # keyless providers (e.g. OVH anonymous) send no auth header
+        headers["Authorization"] = f"Bearer {api_key}"
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": stream,
+    }
+    if tools:  # function/tool calling — passed through to providers that support it
+        body["tools"] = tools
+        if tool_choice is not None:
+            body["tool_choice"] = tool_choice
+    if response_format is not None:
+        body["response_format"] = response_format
+    return f"{base_url}/chat/completions", headers, body
+
+
 def _call_openai(
     provider: Provider,
     model: str,
@@ -869,28 +902,18 @@ def _call_openai(
     response_format: Any = None,
     post: PostFn,
 ) -> Reply:
-    base_url = provider.base_url
-    if provider.adapter == "cloudflare":
-        account_id = env.get("CLOUDFLARE_ACCOUNT_ID", "")
-        base_url = base_url.replace("{account_id}", account_id)
-
-    url = f"{base_url}/chat/completions"
-    headers = {"Content-Type": "application/json"}
-    if api_key:  # keyless providers (e.g. OVH anonymous) send no auth header
-        headers["Authorization"] = f"Bearer {api_key}"
-    body = {
-        "model": model,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        "stream": False,
-    }
-    if tools:  # function/tool calling — passed through to providers that support it
-        body["tools"] = tools
-        if tool_choice is not None:
-            body["tool_choice"] = tool_choice
-    if response_format is not None:
-        body["response_format"] = response_format
+    url, headers, body = _openai_chat_request(
+        provider,
+        model,
+        messages,
+        api_key=api_key,
+        env=env,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        tools=tools,
+        tool_choice=tool_choice,
+        response_format=response_format,
+    )
     result = post(url, headers, body, timeout)
     if result.status != 200:
         raise _provider_http_error(result)

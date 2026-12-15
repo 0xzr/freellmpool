@@ -33,8 +33,6 @@ from .client import (
 from .conformance import required_features
 from .context import context_limit_from_error, estimate_input_tokens
 from .errors import (
-    AllProvidersExhausted,
-    ContextWindowExceeded,
     NoProvidersConfigured,
     ProviderHTTPError,
 )
@@ -42,7 +40,10 @@ from .models import Provider, Reply
 from .observe import emit
 from .router import (
     Pool,
+    _cache_entry,
+    _cached_reply,
     _ChatAttempt,
+    _exhausted,
     _is_account_quota_exhaustion,
     _is_health_failure,
     _reply_problem,
@@ -316,26 +317,18 @@ class AsyncPool:
         response_format: Any,
         max_transport_attempts: Any,
     ) -> Reply:
-        base_url = provider.base_url
-        if provider.adapter == "cloudflare":
-            base_url = base_url.replace("{account_id}", self.env.get("CLOUDFLARE_ACCOUNT_ID", ""))
-        url = f"{base_url}/chat/completions"
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        body = {
-            "model": model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "stream": False,
-        }
-        if tools:
-            body["tools"] = tools
-            if tool_choice is not None:
-                body["tool_choice"] = tool_choice
-        if response_format is not None:
-            body["response_format"] = response_format
+        url, headers, body = _client._openai_chat_request(
+            provider,
+            model,
+            messages,
+            api_key=api_key,
+            env=self.env,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            tools=tools,
+            tool_choice=tool_choice,
+            response_format=response_format,
+        )
         result = await self._apost(
             url,
             headers,
@@ -448,33 +441,15 @@ class AsyncPool:
                 protocol=protocol,
                 task=resolved_task,
             )
-            hit = await asyncio.to_thread(p._cache.get, cache_key)  # blocking sqlite off-loop
-            feature_cache_eligible = (
-                hit is not None
-                and (
-                    not features
-                    or exact_pin
-                    or p.conformance is None
-                    or any(
-                        target.provider.id == hit.get("provider_id")
-                        and target.model == hit.get("model")
-                        for target in candidates
-                    )
-                )
+            cached = _cached_reply(
+                await asyncio.to_thread(p._cache.get, cache_key),  # blocking sqlite off-loop
+                candidates,
+                feature_gated=bool(features) and not exact_pin and p.conformance is not None,
             )
-            if hit is not None and feature_cache_eligible:
+            if cached is not None:
                 emit(p._on_event, "cache_hit", key=cache_key)
                 await asyncio.to_thread(p._bump_stats, cache_hits=1)
-                return Reply(
-                    text=hit.get("text", ""),
-                    provider_id=hit.get("provider_id", "cache"),
-                    model=hit.get("model", "?"),
-                    raw={},
-                    prompt_tokens=hit.get("prompt_tokens"),
-                    completion_tokens=hit.get("completion_tokens"),
-                    message=hit.get("message"),
-                    cached=True,
-                )
+                return cached
             emit(p._on_event, "cache_miss", key=cache_key)
 
         difficulty = prompt_difficulty(messages, max_tokens, tools) if eff == "quality" else None
@@ -671,26 +646,14 @@ class AsyncPool:
             )
             # A cut-off answer is never cached: a hit would replay it as complete.
             if p._cache is not None and cache_key is not None and not reply.finish_reason:
-                await asyncio.to_thread(
-                    p._cache.put,
-                    cache_key,
-                    {
-                        "text": reply.text,
-                        "provider_id": reply.provider_id,
-                        "model": reply.model,
-                        "prompt_tokens": reply.prompt_tokens,
-                        "completion_tokens": reply.completion_tokens,
-                        "message": reply.message,
-                    },
-                )
+                await asyncio.to_thread(p._cache.put, cache_key, _cache_entry(reply))
                 emit(p._on_event, "cache_store", key=cache_key, target=target.name)
             return reply
 
         emit(p._on_event, "exhausted", attempts=len(attempts))
-        if ctx_overflow and not non_ctx_failure:
-            raise ContextWindowExceeded(attempts, est_tokens=est_tokens)
-        if client_error is not None:
-            raise AllProvidersExhausted(
-                attempts, client_status=client_error.status, client_message=str(client_error)
-            )
-        raise AllProvidersExhausted(attempts)
+        raise _exhausted(
+            attempts,
+            client_error,
+            context_only=ctx_overflow and not non_ctx_failure,
+            est_tokens=est_tokens,
+        )
