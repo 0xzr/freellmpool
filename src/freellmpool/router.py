@@ -8,7 +8,9 @@ and per-day budgets as it goes.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import threading
 import time
 from collections import deque
@@ -125,8 +127,23 @@ def _is_health_failure(exc: Exception) -> bool:
     return True  # connection error, timeout, etc.
 
 
-def _reply_problem(reply: Reply, tool_choice: Any) -> str | None:
-    """Why a decoded reply must not count as a success, or None if it can."""
+_JSON_FENCE = re.compile(r"\A```(?:json)?[ \t]*\n(.*)\n```\Z", re.DOTALL)
+
+
+def _parsed_json(text: str) -> tuple[bool, Any]:
+    try:
+        return True, json.loads(text)
+    except (ValueError, RecursionError):
+        return False, None
+
+
+def _reply_problem(reply: Reply, tool_choice: Any, response_format: Any = None) -> str | None:
+    """Why a decoded reply must not count as a success, or None if it can.
+
+    For a JSON ``response_format`` the text must parse (a JSON object for
+    ``json_object``). A reply wrapped in one Markdown code fence is unwrapped
+    in place, since many free models add the fence even in JSON mode.
+    """
     has_tool_calls = bool(reply.message and reply.message.get("tool_calls"))
     if not reply.text and not has_tool_calls:
         return "empty completion"
@@ -135,6 +152,17 @@ def _reply_problem(reply: Reply, tool_choice: Any) -> str | None:
     )
     if required and not has_tool_calls:
         return "no tool call for a required tool_choice"
+    kind = response_format.get("type") if isinstance(response_format, dict) else None
+    if kind in ("json_object", "json_schema") and not has_tool_calls:
+        text = reply.text.strip()
+        ok, value = _parsed_json(text)
+        fenced = None if ok else _JSON_FENCE.match(text)
+        if fenced:
+            ok, value = _parsed_json(fenced.group(1))
+        if not ok or (kind == "json_object" and not isinstance(value, dict)):
+            return "reply is not the requested JSON"
+        if fenced:
+            reply.text = fenced.group(1).strip()
     return None
 
 
@@ -1432,7 +1460,7 @@ class Pool:
                 attempts.append((target.name, f"{type(exc).__name__}: {exc}"))
                 continue
 
-            problem = _reply_problem(reply, tool_choice)
+            problem = _reply_problem(reply, tool_choice, response_format)
             if problem is not None:
                 non_ctx_failure = True
                 self.metrics.record_failure(target.name, problem)

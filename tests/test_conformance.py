@@ -11,7 +11,7 @@ import zlib
 from pathlib import Path
 
 import pytest
-from helpers import make_post
+from helpers import make_post, openai_body
 
 import freellmpool.conformance as conformance_module
 from freellmpool.aio import AsyncPool
@@ -251,7 +251,7 @@ def test_json_schema_requires_distinct_verified_evidence(tmp_path):
         status=STATUS_PASS,
         classification="verified",
     )
-    post = make_post({})
+    post = make_post({"/chat/completions": (200, openai_body('{"ok": true}'))})
     pool = Pool([provider], env={}, post=post, conformance=store)
     response_format = {
         "type": "json_schema",

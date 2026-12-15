@@ -638,7 +638,7 @@ class AsyncPool:
                 attempts.append((target.name, f"{type(exc).__name__}: {exc}"))
                 continue
 
-            problem = _reply_problem(reply, tool_choice)
+            problem = _reply_problem(reply, tool_choice, response_format)
             if problem is not None:
                 non_ctx_failure = True
                 p.metrics.record_failure(target.name, problem)

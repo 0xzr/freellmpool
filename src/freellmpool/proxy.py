@@ -1585,6 +1585,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 return
             try:
                 tools, tool_choice = _responses_tools_to_chat(req)
+                response_format = _responses_response_format(req)
             except ValueError as exc:
                 self._error(400, str(exc), "invalid_request_error")
                 return
@@ -1605,6 +1606,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 messages,
                 tools=tools,
                 tool_choice=tool_choice,
+                response_format=response_format,
                 protocol="responses",
                 timeout=(
                     max(0.0, stream_deadline - pool._clock())
@@ -1966,6 +1968,43 @@ def _responses_text_streamable(req: dict[str, Any], messages: list[dict[str, Any
     if req.get("response_format") is not None:
         return False
     return _messages_are_text_only(messages)
+
+
+def _responses_response_format(req: dict[str, Any]) -> dict[str, Any] | None:
+    """Chat Completions ``response_format`` for a Responses ``text.format``.
+
+    Plain text gives None; ``json_object`` and ``json_schema`` are translated;
+    anything else raises ValueError so the client gets a 400, not plain text.
+    """
+    text_config = req.get("text")
+    if text_config is not None and not isinstance(text_config, dict):
+        raise ValueError("'text' must be an object")
+    text_format = text_config.get("format") if text_config else None
+    if text_format is None:
+        legacy = req.get("response_format")  # Chat Completions spelling, accepted as-is
+        if legacy is not None and not isinstance(legacy, dict):
+            raise ValueError("'response_format' must be an object")
+        return legacy
+    if not isinstance(text_format, dict):
+        raise ValueError("'text.format' must be an object")
+    kind = text_format.get("type")
+    if kind == "text":
+        return None
+    if kind == "json_object":
+        return {"type": "json_object"}
+    if kind == "json_schema":
+        name = text_format.get("name")
+        schema = text_format.get("schema")
+        if not isinstance(name, str) or not name or not isinstance(schema, dict):
+            raise ValueError("'text.format' json_schema needs a 'name' and a 'schema' object")
+        spec: dict[str, Any] = {"name": name, "schema": schema}
+        for key in ("strict", "description"):
+            if key in text_format:
+                spec[key] = text_format[key]
+        return {"type": "json_schema", "json_schema": spec}
+    raise ValueError(
+        f"unsupported 'text.format' type {kind!r}; use text, json_object or json_schema"
+    )
 
 
 def _content(message: dict[str, Any]) -> str:

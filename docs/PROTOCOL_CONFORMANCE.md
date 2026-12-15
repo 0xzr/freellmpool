@@ -68,6 +68,13 @@ provider availability health and do not open availability circuits.
 `freellmpool models --json`, the proxy `/v1/models` responses, and `/status`
 include `capabilities` and `verified_features`.
 
+A JSON request (`response_format` of `json_object` or `json_schema`, or the
+Responses `text.format` equivalents) succeeds only with an answer that parses
+as JSON, and as an object for `json_object`. One surrounding Markdown code
+fence is removed first; any other answer counts as a failure and the request
+moves on to the next target. Responses `text.format` types other than `text`,
+`json_object`, and `json_schema` are rejected with a 400.
+
 ## Streaming delivery contract
 
 A passing `streaming` canary is target-specific evidence that an upstream can
