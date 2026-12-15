@@ -943,6 +943,17 @@ def test_resolve_model_selection_keeps_a_model_name_that_starts_with_its_provide
     assert resolve_model_selection(
         "groq/llama-3.1-8b-instant", None, pids, {}, catalog=catalog
     ) == (["groq"], "llama-3.1-8b-instant")
+    # a catalog model whose name looks like a frontier name is not rerouted to auto
+    catalog.append(provider("ovh", "gpt-oss-120b"))
+    pids.add("ovh")
+    assert resolve_model_selection("gpt-oss-120b", None, pids, {}, catalog=catalog) == (
+        None,
+        "gpt-oss-120b",
+    )
+    assert resolve_model_selection("gpt-4o-mini", None, pids, {}, catalog=catalog) == (None, None)
+    assert resolve_model_selection(
+        "gpt-oss-120b", None, pids, {"FREELLMPOOL_ALIAS_GPT_OSS_120B": "groq"}, catalog=catalog
+    ) == (["groq"], None)  # an explicit user alias still wins
     # without the catalog the old split stays (callers that only know ids)
     assert resolve_model_selection(bare, None, pids, {}) == (
         ["nvidia"],

@@ -2897,3 +2897,26 @@ def test_responses_output_round_trips_into_the_next_request():
         {"role": "assistant", "content": [{"type": "text", "text": "The answer is 42."}]},
         {"role": "user", "content": [{"type": "text", "text": "Why?"}]},
     ]
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages", "/v1/responses"])
+def test_a_catalog_model_named_like_a_frontier_model_is_not_rerouted(quota, path):
+    """``gpt-oss-120b`` is a real catalog model; the generic ``gpt-`` fallback
+    to automatic routing must not answer it with another model."""
+    catalog = _catalog(ovh=["Meta-Llama-3_3-70B-Instruct", "gpt-oss-120b"], other=["m"])
+    post = make_post({})
+    pool = Pool(catalog, quota=quota, env={}, post=post)
+    httpd, base = _serve(pool)
+    try:
+        payload = {"model": "gpt-oss-120b", "max_tokens": 64}
+        if path == "/v1/responses":
+            payload["input"] = "hi"
+        else:
+            payload["messages"] = [{"role": "user", "content": "hi"}]
+        status, _body = _post_json(base + path, payload)
+        assert status == 200
+        assert [call["body"]["model"] for call in post.calls] == ["gpt-oss-120b"]
+        assert "ovh.test" in post.calls[0]["url"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

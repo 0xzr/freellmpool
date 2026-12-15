@@ -939,8 +939,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 ):
                     return
             routing_override, model_str = _routing_and_model(self.headers, str(chat["model"]))
-            resolved = resolve_alias(model_str, pool.env)
-            provider_filter, model_filter = _parse_model(resolved, pool.providers)
+            provider_filter, model_filter = _select_model(model_str, pool)
             try:
                 task = task_resolution(
                     chat["messages"], _task_hint(self.headers, req)
@@ -1259,8 +1258,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 self._error(400, "'model' must be a string", "invalid_request_error")
                 return None
             routing_override, requested = _routing_and_model(self.headers, requested)
-            requested = resolve_alias(requested, pool.env)  # gpt-4o-mini → free target
-            provider_filter, model_filter = _parse_model(requested, pool.providers)
+            provider_filter, model_filter = _select_model(requested, pool)
             try:
                 max_tokens = int(_max_tokens_value(req, 1024))
                 temp_raw = req.get("temperature")
@@ -1330,8 +1328,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             if not isinstance(requested, str):
                 raise ValueError("'model' must be a string")
             routing_override, requested = _routing_and_model(self.headers, requested)
-            requested = resolve_alias(requested, pool.env)
-            provider_filter, model_filter = _parse_model(requested, pool.providers)
+            provider_filter, model_filter = _select_model(requested, pool)
             max_tokens_value = (
                 int(_max_tokens_value(req, 1024))
                 if max_tokens is None
@@ -1467,9 +1464,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 self._error(400, "'model' must be a string", "invalid_request_error")
                 return
             routing_override, requested = _routing_and_model(self.headers, requested)
-            provider_filter, model_filter = _parse_model(
-                resolve_alias(requested, pool.env), pool.providers
-            )
+            provider_filter, model_filter = _select_model(requested, pool)
             try:
                 max_tokens = int(_max_tokens_value(req, 1024))
                 temp_raw = req.get("temperature")
@@ -1907,6 +1902,13 @@ def _exhausted_error(exc: AllProvidersExhausted) -> tuple[int, str, str]:
     if rejection is not None:
         return (*rejection, "invalid_request_error")
     return 502, str(exc), "all_providers_exhausted"
+
+
+def _select_model(requested: str, pool: Pool) -> Any:
+    """(provider_filter, model_filter) for a chat ``model`` field: aliases first
+    (``gpt-4o-mini`` -> a free target; a real catalog model name stays), then
+    :func:`_parse_model`."""
+    return _parse_model(resolve_alias(requested, pool.env, pool.providers), pool.providers)
 
 
 def _parse_model(requested: object, providers: Iterable[Provider]) -> Any:

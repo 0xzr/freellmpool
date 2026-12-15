@@ -171,9 +171,13 @@ def _norm(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
 
 
-def resolve_alias(name: str, env: dict[str, str] | None = None) -> str:
+def resolve_alias(
+    name: str, env: dict[str, str] | None = None, catalog: Iterable[Provider] = ()
+) -> str:
     """Map a well-known model name to its free target. User env overrides win;
-    unknown names pass through unchanged."""
+    unknown names pass through unchanged. A real model name in ``catalog`` (the
+    providers in play) is kept as is: ``gpt-oss-120b`` is a catalog model, not a
+    frontier name to reroute."""
     env = env if env is not None else dict(os.environ)
     target = _norm(name)
     # Sorted so that when two env vars normalize to the same alias, the winner is
@@ -186,6 +190,8 @@ def resolve_alias(name: str, env: dict[str, str] | None = None) -> str:
         cfg_aliases = {}
     if name in cfg_aliases:
         return str(cfg_aliases[name])
+    if any(model.name == name for provider in catalog for model in provider.models):
+        return name
     if name in _DEFAULT_ALIASES:
         return _DEFAULT_ALIASES[name]
     # Prefix fallback: any unknown OpenAI/Anthropic frontier name routes to a free
@@ -244,7 +250,7 @@ def resolve_model_selection(
     prov, mdl = split_provider_model(model, provider_ids, catalog)
     if prov is not None:
         return prov, mdl
-    model = resolve_alias(model, env)
+    model = resolve_alias(model, env, catalog)
     if model == "auto":
         return None, None
     if provider_ids and model in provider_ids:
