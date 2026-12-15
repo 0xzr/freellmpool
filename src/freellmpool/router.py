@@ -151,8 +151,8 @@ def _tool_call_problem(
         return "tool call without any offered tool"
     if tool_choice == "none":
         return "tool call although tool_choice is none"
-    if finish_reason == "length":
-        return "tool call cut off at the token limit"
+    if finish_reason in ("length", "content_filter"):
+        return f"tool call stopped early ({finish_reason})"
     offered = {
         tool["function"].get("name")
         for tool in tools
@@ -166,7 +166,7 @@ def _tool_call_problem(
         if not isinstance(function, dict):
             return "malformed tool call"
         name = function.get("name")
-        if offered and name not in offered:
+        if not isinstance(name, str) or name not in offered:
             return "tool call for a function that was not offered"
         if forced and name != forced:
             return "tool call for a different function than tool_choice requires"
@@ -248,6 +248,13 @@ def _reply_problem(
     fence even in JSON mode.
     """
     tool_calls = reply.message.get("tool_calls") if reply.message else None
+    if tool_calls and reply.message is not None:
+        # Plugin adapters build ``message`` themselves: keep only the normalized
+        # list (ids, ``type``, text arguments) that every protocol converter reads.
+        normalized = _client._valid_tool_calls(tool_calls)
+        if not isinstance(tool_calls, list) or len(normalized) != len(tool_calls):
+            return "malformed tool call"
+        reply.message["tool_calls"] = tool_calls = normalized
     has_tool_calls = bool(tool_calls)
     if not reply.text and not has_tool_calls:
         return "empty completion"
@@ -257,8 +264,7 @@ def _reply_problem(
     if required and not has_tool_calls:
         return "no tool call for a required tool_choice"
     if has_tool_calls:
-        calls = tool_calls if isinstance(tool_calls, list) else [tool_calls]
-        problem = _tool_call_problem(calls, tools, tool_choice, reply.finish_reason)
+        problem = _tool_call_problem(tool_calls or [], tools, tool_choice, reply.finish_reason)
         if problem is not None:
             return problem
     kind = response_format.get("type") if isinstance(response_format, dict) else None

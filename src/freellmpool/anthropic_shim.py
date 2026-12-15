@@ -176,6 +176,8 @@ def _tool_choice(choice: Any) -> Any:
     t = choice.get("type")
     if t == "auto":
         return "auto"
+    if t == "none":
+        return "none"
     if t == "any":
         return "required"
     if t == "tool" and choice.get("name"):
