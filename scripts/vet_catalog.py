@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import threading
 import time
@@ -100,20 +101,18 @@ _NON_CHAT_HINTS = (
 
 _PING_MESSAGES = [{"role": "user", "content": "Reply with the single word: pong"}]
 _RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504, 520, 522, 524}
-# Wording that names the model itself as unknown or removed. Messages that only
-# say this account or request cannot use it ("no longer included in your plan",
+# Wording that says the model itself is unknown or removed: "unknown model",
+# or "model" followed in the same sentence by "not found", "does not exist",
+# "removed", "deprecated" and the like. Messages about the endpoint, account,
+# plan or a parameter ("No endpoints found that match your data policy", "The
+# requested project does not exist", "invalid model parameter: top_p",
 # "temperature is not supported for this model") are not retirement evidence.
-_MODEL_GONE_PHRASES = (
-    "model not found",
-    "model_not_found",
-    "does not exist",
-    "unknown model",
-    "unsupported model",
-    "invalid model",
-    "not a valid model",
-    "decommission",
-    "end of life",
-    "retired",
+_MODEL_GONE = re.compile(
+    r"model_not_found|model_decommissioned|not a valid model"
+    r"|\b(?:unknown|unsupported|invalid|no such) model\b(?!\s*param)"
+    r"|\bmodels?\b(?!\s*param)(?:[^.;]|\.\S)*?"  # same sentence; "1.5" is not an end
+    r"\b(?:not found|does not exist|doesn't exist|(?:been|was|is) removed|deprecated"
+    r"|decommissioned|retired|end of life|end-of-life)"
 )
 
 
@@ -263,23 +262,28 @@ def ping_model(provider: Provider, model_name: str, env: dict, timeout: float) -
         "snippet": "",
         "attempts": attempts,
         "error": last_err,
-        "classification": _classify(last_status, last_err),
+        "classification": _classify(last_status, last_err, model_name),
     }
 
 
-def _classify(status: int | None, err: str) -> str:
+def _classify(status: int | None, err: str, model: str = "") -> str:
     """Bucket a failure so the caller can decide enable/disable safely.
 
-    Only explicit model-removal evidence is "dead"; account, plan, parameter,
-    rate-limit and transient failures stay unconfirmed (docs/CATALOG_SENTINEL.md).
+    Only explicit model-removal evidence is "dead": a 400/404/410/422 whose
+    message says the model is unknown or removed, or a 404/410 whose message
+    names ``model``. Endpoint, account, plan, parameter, rate-limit and transient
+    failures stay unconfirmed (docs/CATALOG_SENTINEL.md).
     """
     low = err.lower()
     if status in (401, 403):
         return "auth"  # provider-level, not the model's fault
     if status == 429:
         return "rate_limited"  # transient — do NOT disable
-    if status in (404, 410) or (
-        status in (400, 422) and any(phrase in low for phrase in _MODEL_GONE_PHRASES)
+    names_model = bool(model) and re.search(
+        rf"(?<![\w.-]){re.escape(model.lower())}(?![\w-])", low
+    )
+    if status in (400, 404, 410, 422) and (
+        _MODEL_GONE.search(low) or (status in (404, 410) and names_model)
     ):
         return "dead"  # model gone — disable
     if status == 200 and "empty completion" in low:

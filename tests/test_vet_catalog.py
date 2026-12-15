@@ -132,6 +132,41 @@ def test_failure_classification_keeps_account_parameter_and_transient_failures_u
     assert vetter._classify(503, "model not found") == "server_error"
 
 
+def test_failure_classification_needs_model_specific_removal_evidence():
+    vetter = _load_vetter()
+
+    # Endpoint, account and parameter errors are not the model being retired.
+    data_policy = "HTTP 404: No endpoints found that match your data policy"
+    assert vetter._classify(404, data_policy, "vendor/m:free") == "other"
+    assert vetter._classify(400, "HTTP 400: The requested project does not exist", "m") == "other"
+    assert vetter._classify(422, "HTTP 422: invalid model parameter: top_p", "m") == "other"
+    assert vetter._classify(410, "HTTP 410: Gone", "m") == "other"
+    assert vetter._classify(404, "HTTP 404: application not found", "ppl") == "other"
+    # Wording about the model itself, or a 404/410 naming it, is.
+    assert vetter._classify(404, "HTTP 404: The model `old` does not exist", "old") == "dead"
+    assert vetter._classify(422, "HTTP 422: model old has been removed", "old") == "dead"
+    assert vetter._classify(400, "HTTP 400: Model gemma-2.0 is deprecated", "gemma-2.0") == "dead"
+    gemini = "HTTP 404: models/gemini-1.0-pro is not found for API version v1beta"
+    assert vetter._classify(404, gemini, "gemini-1.0-pro") == "dead"
+    assert vetter._classify(404, "HTTP 404: No endpoints found for vendor/m:free", "vendor/m:free") == "dead"
+
+
+def test_ping_model_passes_the_model_to_the_classifier(monkeypatch) -> None:
+    from freellmpool.errors import ProviderHTTPError
+
+    vetter = _load_vetter()
+
+    def gone(*args, **kwargs):
+        raise ProviderHTTPError(404, "no endpoints found for demo-model", retryable=False)
+
+    monkeypatch.setattr(vetter.flp_client, "call", gone)
+    monkeypatch.setattr(vetter.time, "sleep", lambda seconds: None)
+
+    result = vetter.ping_model(_provider("demo"), "demo-model", {}, timeout=1.0)
+
+    assert result["classification"] == "dead"
+
+
 def test_unlisted_model_is_confirmed_gone_only_on_removal_evidence():
     vetter = _load_vetter()
 
