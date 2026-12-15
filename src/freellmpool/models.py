@@ -36,6 +36,7 @@ class Provider:
     auth: str = "bearer"  # "bearer" | "none" (keyless)
     key_optional: bool = False  # works without a key, uses one if present
     extra_env: tuple[str, ...] = field(default_factory=tuple)
+    rpd: int = 0  # daily request cap shared by all of this provider's models; 0 = none
 
     @property
     def keyless(self) -> bool:

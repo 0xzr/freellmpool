@@ -48,6 +48,7 @@ from .errors import (
     ProviderHTTPError,
 )
 from .metrics import Metrics, score_stat
+from .mode import target_remaining
 from .models import EmbedReply, Provider, Reply, TranscribeReply
 from .observe import EventHook, emit
 from .quota import QuotaStore
@@ -190,6 +191,7 @@ def _is_account_quota_exhaustion(
             "add usage credits",  # Ollama Cloud
             "subscription to access this api",  # Mistral free mode
             "payment required to access this resource",  # Cerebras
+            "free-models-per-day",  # OpenRouter: one daily allowance per account
         )
     )
 
@@ -973,7 +975,7 @@ class Pool:
             return int(snap.get(f"{t.provider.id}::{t.model}", 0))
 
         def over_of(t: Target) -> int:
-            return 1 if (t.rpd > 0 and used_of(t) >= t.rpd) else 0
+            return 1 if target_remaining(t, snap) == 0 else 0
 
         def stat_of(t: Target) -> Any:
             return msnap.get(t.name)

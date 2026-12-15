@@ -71,33 +71,52 @@ def target_key(target: Any) -> str:
     return f"{target.provider.id}::{target.model}"
 
 
+def provider_used(snapshot: Mapping[str, int], provider_id: str) -> int:
+    """Today's requests across every model of one provider."""
+    prefix = f"{provider_id}::"
+    return sum(int(count) for key, count in snapshot.items() if key.startswith(prefix))
+
+
+def _shared_rpd(provider: Any) -> int:
+    return int(getattr(provider, "rpd", 0) or 0)
+
+
+def target_remaining(target: Any, snapshot: Mapping[str, int]) -> int | None:
+    """Requests left today under a target's declared caps, or None if it has none.
+
+    Both the model's own ``rpd`` and its provider's shared ``rpd`` apply (for
+    example OpenRouter's one 50/day allowance across every free model).
+    """
+    limits = []
+    rpd = int(getattr(target, "rpd", 0) or 0)
+    if rpd > 0:
+        limits.append(rpd - int(snapshot.get(target_key(target), 0)))
+    provider: Any = getattr(target, "provider", None)
+    shared = _shared_rpd(provider)
+    if shared > 0:
+        limits.append(shared - provider_used(snapshot, provider.id))
+    return max(0, min(limits)) if limits else None
+
+
 def declared_targets(targets: Iterable[Any]) -> list[Any]:
-    return [target for target in targets if int(getattr(target, "rpd", 0) or 0) > 0]
+    return [
+        target
+        for target in targets
+        if int(getattr(target, "rpd", 0) or 0) > 0
+        or _shared_rpd(getattr(target, "provider", None)) > 0
+    ]
 
 
 def declared_quota_exhausted(targets: Iterable[Any], snapshot: Mapping[str, int]) -> bool:
     """True when every declared-RPD target in the candidate set is exhausted."""
     declared = declared_targets(targets)
-    if not declared:
-        return False
-    for target in declared:
-        used = int(snapshot.get(target_key(target), 0))
-        if used < int(target.rpd):
-            return False
-    return True
+    return bool(declared) and all(target_remaining(t, snapshot) == 0 for t in declared)
 
 
 def targets_with_declared_headroom(
     targets: Iterable[Any], snapshot: Mapping[str, int]
 ) -> list[Any]:
-    available: list[Any] = []
-    for target in targets:
-        rpd = int(getattr(target, "rpd", 0) or 0)
-        if rpd <= 0:
-            continue
-        if int(snapshot.get(target_key(target), 0)) < rpd:
-            available.append(target)
-    return available
+    return [target for target in targets if (target_remaining(target, snapshot) or 0) > 0]
 
 
 def provider_ids_with_declared_headroom(
@@ -128,6 +147,10 @@ def provider_headroom_rows(providers: Sequence[Any], snapshot: Mapping[str, int]
             declared_models += 1
             limit += rpd
             used += int(snapshot.get(f"{provider.id}::{model.name}", 0))
+        shared = _shared_rpd(provider)
+        if shared > 0:  # one account-wide allowance, not one per model
+            limit = shared
+            used = provider_used(snapshot, provider.id)
         if limit <= 0:
             remaining = None
             status = "unknown"

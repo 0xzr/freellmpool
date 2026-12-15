@@ -121,6 +121,9 @@ function renderStatus(s, { verbose }) {
       if (typeof m.ewma_ms === "number" && m.ewma_ms > 0)
         bestMs = bestMs === null ? m.ewma_ms : Math.min(bestMs, m.ewma_ms);
     }
+    // Newer proxies report provider totals, counting a shared account cap once.
+    if (typeof p.used_today === "number") used = p.used_today;
+    if (typeof p.daily_limit === "number" && p.daily_limit > 0) { cap = p.daily_limit; capped = true; }
     const flag  = p.configured ? "✓" : "·";
     const quota = capped ? `${used}/${cap} req` : `${used} req (no daily cap)`;
     const cool  = num(p.cooldown_remaining_s) > 0 ? ` · cooldown ${Math.ceil(p.cooldown_remaining_s)}s` : "";

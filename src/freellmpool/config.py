@@ -463,6 +463,7 @@ def _parse_rows(rows: list[Any], *, allow_local: bool | None = None) -> list[Pro
                 key_optional=bool(row.get("key_optional", False)),
                 models=tuple(models),
                 extra_env=tuple(extra_env),
+                rpd=_maybe_int(row.get("rpd", 0)) or 0,
             )
         )
     return providers

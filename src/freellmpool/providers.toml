@@ -456,13 +456,15 @@ models = [
 
 # OpenRouter free models are capped per account at 20 requests/minute and 50 requests/day
 # unless at least $10 of credit has ever been purchased, which raises the daily cap to 1,000
-# (https://openrouter.ai/docs/api-reference/limits). Route rpd hints use the 50/day floor.
+# (https://openrouter.ai/docs/api-reference/limits). The provider-level rpd is that shared
+# 50/day account floor; the per-route hints are only the most any one model could use.
 [[provider]]
 id = "openrouter"
 label = "OpenRouter (free models)"
 adapter = "openai"
 base_url = "https://openrouter.ai/api/v1"
 key_env = "OPENROUTER_API_KEY"
+rpd = 50
 models = [
     { name = "meta-llama/llama-3.3-70b-instruct:free", rpd = 50, enabled = false },
     { name = "qwen/qwen3-next-80b-a3b-instruct:free", rpd = 50, enabled = false },

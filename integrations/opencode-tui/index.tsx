@@ -57,6 +57,22 @@ function compact(n: number): string {
   return `${v}`
 }
 
+// Requests used today and the daily cap for one /status provider. Newer proxies
+// report provider totals (a shared account cap counted once); older ones only
+// have per-model numbers, which are summed.
+function providerUsage(p: any): { used: number; cap: number } {
+  const models = p.models ?? []
+  const used =
+    typeof p.used_today === "number"
+      ? p.used_today
+      : models.reduce((a: number, m: any) => a + (Number(m.used_today) || 0), 0)
+  const cap =
+    typeof p.daily_limit === "number" && p.daily_limit > 0
+      ? p.daily_limit
+      : models.reduce((a: number, m: any) => a + (m.rpd > 0 ? m.rpd : 0), 0)
+  return { used, cap }
+}
+
 function truncate(s: string, max = 28): string {
   return s.length > max ? s.slice(0, max - 1) + "…" : s
 }
@@ -254,9 +270,7 @@ function build(context: any) {
     return s.providers
       .filter((p: any) => p.configured)
       .map((p: any) => {
-        const models = p.models || []
-        const used = models.reduce((a: number, m: any) => a + (Number(m.used_today) || 0), 0)
-        const cap = models.reduce((a: number, m: any) => a + (m.rpd > 0 ? m.rpd : 0), 0)
+        const { used, cap } = providerUsage(p)
         return {
           id: p.id,
           used,
@@ -447,9 +461,7 @@ async function statusReport(alias?: string): Promise<string> {
     if (r) lines.push(`last served: ${r.provider}/${r.model}`)
     lines.push("", "providers:")
     for (const p of (s.providers ?? []).filter((x: any) => x.configured)) {
-      const models = p.models ?? []
-      const used = models.reduce((a: number, m: any) => a + (Number(m.used_today) || 0), 0)
-      const cap = models.reduce((a: number, m: any) => a + (m.rpd > 0 ? m.rpd : 0), 0)
+      const { used, cap } = providerUsage(p)
       const cool = Number(p.cooldown_remaining_s) > 0 ? ` · cooldown ${Math.ceil(p.cooldown_remaining_s)}s` : ""
       lines.push(`  ${p.id}: ${used}${cap ? `/${cap}` : ""} req${cool}`)
     }

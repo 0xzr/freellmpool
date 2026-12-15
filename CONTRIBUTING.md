@@ -61,6 +61,7 @@ label = "My Provider"
 adapter = "openai"                       # "openai" | "gemini" | "cloudflare"
 base_url = "https://api.myprovider.ai/v1"
 key_env = "MYPROVIDER_API_KEY"           # env var the user sets; never a key
+# rpd = 50                               # only if ONE daily cap is shared by all models
 models = [
     { name = "some-model", rpd = 0 },    # rpd = free daily request hint, 0 = unknown
 ]
