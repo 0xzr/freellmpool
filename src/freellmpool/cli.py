@@ -54,7 +54,7 @@ from .mode import (
 from .panel import render_panel_markdown, run_panel
 from .quota import QuotaStore
 from .roles import format_roles, get_role
-from .router import Pool, Target
+from .router import Pool, Target, _parsed_json
 from .routing_modes import PUBLIC_ROUTING_ALIASES, routing_override
 from .savings import format_saved
 from .task_quality import TASK_HINTS
@@ -230,14 +230,9 @@ def cmd_ask(args: argparse.Namespace) -> int:
             f"freellmpool: the answer stopped early ({reply.finish_reason}) and is incomplete{hint}",
             file=sys.stderr,
         )
-    if args.json:
-        import json
-
-        try:
-            json.loads(text)
-        except ValueError:
-            print("freellmpool: the answer is not valid JSON", file=sys.stderr)
-            return 4
+    if args.json and not _parsed_json(text)[0]:  # standard JSON: no NaN/Infinity
+        print("freellmpool: the answer is not valid JSON", file=sys.stderr)
+        return 4
     return 0
 
 

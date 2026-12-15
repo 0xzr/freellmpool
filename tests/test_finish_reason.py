@@ -227,6 +227,8 @@ def test_streamed_protocols_report_truncation(providers, env, quota, path, paylo
     [
         (["ask", "hi", "--json"], '{"partial":', 4),
         (["ask", "hi", "--json"], '{"whole": true}', 0),
+        (["ask", "hi", "--json"], '{"x": NaN}', 4),  # not standard JSON
+        (["ask", "hi", "--json"], '{"x": -Infinity}', 4),
         (["ask", "hi"], "partial answer", 0),
     ],
 )
