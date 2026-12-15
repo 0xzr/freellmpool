@@ -616,3 +616,15 @@ def test_async_close_flushes_underlying_pool_telemetry(tmp_path):
     assert (tmp_path / "quota.json").exists()
     assert (tmp_path / "stats.json").exists()
     assert (tmp_path / "health.json").exists()
+
+
+def test_async_chat_accepts_multipart_text_like_sync(providers, env, quota):
+    body = {
+        "choices": [{"message": {"content": [{"type": "text", "text": "hello"}]}}],
+        "usage": {"prompt_tokens": "3", "completion_tokens": 1},
+    }
+    apost = _async_post({"alpha.test": (200, body)})
+    pool = AsyncPool(Pool(providers[:1], quota=quota, env=env), apost=apost)
+    reply = asyncio.run(pool.aask("hi"))
+    assert reply.text == "hello"
+    assert reply.prompt_tokens == 3

@@ -58,6 +58,67 @@ def _strip_think(text: str) -> str:
     return _THINK_RE.sub("", text).strip()
 
 
+def _token_count(value: object) -> int | None:
+    """A provider usage counter as a non-negative int, or None if absent/malformed."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float) and value == value and 0 <= value < float("inf"):
+        return int(value)
+    return None
+
+
+def _usage_of(body: dict[str, Any], key: str = "usage") -> dict[str, Any]:
+    usage = body.get(key)
+    return usage if isinstance(usage, dict) else {}
+
+
+def _openai_reply(provider: Any, model: str, body: dict[str, Any]) -> Reply:
+    """Decode an OpenAI-style chat completion body (shared by sync and async)."""
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ProviderHTTPError(502, "no choices in response", retryable=True)
+    if not isinstance(choices[0], dict):
+        raise ProviderHTTPError(502, "malformed choice in response", retryable=True)
+    message = choices[0].get("message") or {}
+    if not isinstance(message, dict):
+        raise ProviderHTTPError(502, "malformed message in response", retryable=True)
+    usage = _usage_of(body)
+    return Reply(
+        text=_strip_think(_content_text(message.get("content"))),
+        provider_id=provider.id,
+        model=model,
+        raw=body,
+        prompt_tokens=_token_count(usage.get("prompt_tokens")),
+        completion_tokens=_token_count(usage.get("completion_tokens")),
+        message=message,
+    )
+
+
+def _gemini_reply(provider: Any, model: str, body: dict[str, Any]) -> Reply:
+    """Decode a Gemini generateContent body (shared by sync and async)."""
+    candidates = body.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        raise ProviderHTTPError(502, "no candidates in response", retryable=True)
+    if not isinstance(candidates[0], dict):
+        raise ProviderHTTPError(502, "malformed candidate in response", retryable=True)
+    content = candidates[0].get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    texts = (part.get("text") for part in parts or [] if isinstance(part, dict))
+    usage = _usage_of(body, "usageMetadata")
+    return Reply(
+        text=_strip_think("".join(text for text in texts if isinstance(text, str))),
+        provider_id=provider.id,
+        model=model,
+        raw=body,
+        prompt_tokens=_token_count(usage.get("promptTokenCount")),
+        completion_tokens=_token_count(usage.get("candidatesTokenCount")),
+    )
+
+
 def _content_text(content: Any) -> str:
     """Coerce an OpenAI-style ``content`` to text. Providers may return a plain
     string, a list of content-part dicts (``[{"type":"text","text":...}]``), or
@@ -746,26 +807,7 @@ def _call_openai(
     result = post(url, headers, body, timeout)
     if result.status != 200:
         raise _provider_http_error(result)
-
-    choices = result.body.get("choices") or []
-    if not choices:
-        raise ProviderHTTPError(502, "no choices in response", retryable=True)
-    if not isinstance(choices[0], dict):
-        raise ProviderHTTPError(502, "malformed choice in response", retryable=True)
-    message = choices[0].get("message") or {}
-    if not isinstance(message, dict):
-        raise ProviderHTTPError(502, "malformed message in response", retryable=True)
-    text = _strip_think(_content_text(message.get("content")))
-    usage = result.body.get("usage") or {}
-    return Reply(
-        text=text,
-        provider_id=provider.id,
-        model=model,
-        raw=result.body,
-        prompt_tokens=usage.get("prompt_tokens"),
-        completion_tokens=usage.get("completion_tokens"),
-        message=message if isinstance(message, dict) else None,
-    )
+    return _openai_reply(provider, model, result.body)
 
 
 def embed(
@@ -795,18 +837,31 @@ def embed(
     result = post(url, headers, body, timeout)
     if result.status != 200:
         raise _provider_http_error(result)
-    data = result.body.get("data") or []
-    if not data:
+    data = result.body.get("data")
+    if not isinstance(data, list) or not data:
         raise ProviderHTTPError(502, "no embeddings in response", retryable=True)
-    vectors = [row.get("embedding") or [] for row in data]
-    if not all(vectors):
+    rows = [row for row in data if isinstance(row, dict)]
+    if len(rows) != len(inputs):
+        raise ProviderHTTPError(
+            502, f"expected {len(inputs)} embeddings, got {len(rows)}", retryable=True
+        )
+    # Rows carry an `index`; providers may return them out of order, and the
+    # caller matches vectors to inputs by position.
+    indices = [row.get("index") for row in rows]
+    if any(index is not None for index in indices):
+        if sorted(i for i in indices if isinstance(i, int) and not isinstance(i, bool)) != list(
+            range(len(inputs))
+        ):
+            raise ProviderHTTPError(502, "embedding indices do not match the inputs", retryable=True)
+        rows.sort(key=lambda row: row["index"])
+    vectors = [row.get("embedding") or [] for row in rows]
+    if not all(isinstance(vector, list) and vector for vector in vectors):
         raise ProviderHTTPError(502, "empty embedding vector", retryable=True)
-    usage = result.body.get("usage") or {}
     return EmbedReply(
         vectors=vectors,
         provider_id=provider.id,
         model=model,
-        prompt_tokens=usage.get("prompt_tokens"),
+        prompt_tokens=_token_count(_usage_of(result.body).get("prompt_tokens")),
     )
 
 
@@ -919,13 +974,12 @@ def transcribe(
     # A present `text` field is a successful result — an empty string means the clip was silent,
     # NOT a failure. Returning "" avoids needless failover/exhaustion for legitimately silent audio.
     text = raw_text.strip()
-    usage = body.get("usage") or {}
     return TranscribeReply(
         text=text,
         provider_id=provider.id,
         model=model,
         raw=body,
-        prompt_tokens=usage.get("prompt_tokens"),
+        prompt_tokens=_token_count(_usage_of(body).get("prompt_tokens")),
     )
 
 
@@ -955,20 +1009,4 @@ def _call_gemini(
     result = post(url, headers, body, timeout)
     if result.status != 200:
         raise _provider_http_error(result)
-
-    candidates = result.body.get("candidates") or []
-    if not candidates:
-        raise ProviderHTTPError(502, "no candidates in response", retryable=True)
-    if not isinstance(candidates[0], dict):
-        raise ProviderHTTPError(502, "malformed candidate in response", retryable=True)
-    parts = (candidates[0].get("content") or {}).get("parts") or []
-    text = _strip_think("".join(p.get("text") or "" for p in parts if isinstance(p, dict)))
-    usage = result.body.get("usageMetadata") or {}
-    return Reply(
-        text=text,
-        provider_id=provider.id,
-        model=model,
-        raw=result.body,
-        prompt_tokens=usage.get("promptTokenCount"),
-        completion_tokens=usage.get("candidatesTokenCount"),
-    )
+    return _gemini_reply(provider, model, result.body)

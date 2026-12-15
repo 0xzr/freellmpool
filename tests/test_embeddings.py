@@ -136,3 +136,25 @@ def test_pool_embed_classifies_nonretryable_error(status, message, expected_clie
     assert exc_info.value.client_status == expected_client_status
     if expected_client_status is not None:
         assert message in (exc_info.value.client_message or "")
+
+
+def test_client_embed_reorders_rows_by_index_and_checks_the_count():
+    from freellmpool.errors import ProviderHTTPError
+
+    def post_with(data):
+        def post(url, headers, body, timeout):
+            return C.HTTPResult(200, {"data": data}, "")
+
+        return post
+
+    e = _embedder("x", "X_KEY")
+    out_of_order = [{"index": 1, "embedding": [3, 4]}, {"index": 0, "embedding": [1, 2]}]
+    reply = C.embed(e, "emb-1", ["a", "b"], api_key="k", env={}, post=post_with(out_of_order))
+    assert reply.vectors == [[1, 2], [3, 4]]
+
+    for bad in (
+        [{"index": 0, "embedding": [1, 2]}],  # one vector missing
+        [{"index": 0, "embedding": [1]}, {"index": 0, "embedding": [2]}],  # duplicate index
+    ):
+        with pytest.raises(ProviderHTTPError):
+            C.embed(e, "emb-1", ["a", "b"], api_key="k", env={}, post=post_with(bad))

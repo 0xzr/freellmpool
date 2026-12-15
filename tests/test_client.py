@@ -528,3 +528,18 @@ def test_client_singleton_under_concurrency():
     for x in threads:
         x.join()
     assert len({id(r) for r in results}) == 1  # all threads got the same client
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        ({"prompt_tokens": "5", "completion_tokens": 2}, (5, 2)),
+        ({"prompt_tokens": -1, "completion_tokens": None}, (None, None)),
+        ({"prompt_tokens": True, "completion_tokens": 3.0}, (None, 3)),
+        ([1, 2], (None, None)),
+    ],
+)
+def test_usage_counters_are_normalized(usage, expected):
+    body = {"choices": [{"message": {"content": "hi"}}], "usage": usage}
+    reply = C._openai_reply(P, "m", body)
+    assert (reply.prompt_tokens, reply.completion_tokens) == expected

@@ -28,7 +28,6 @@ from .client import (
     _gemini_generation_config,
     _is_thinking,
     _retryable,
-    _strip_think,
     _to_gemini_contents,
 )
 from .conformance import required_features
@@ -346,21 +345,7 @@ class AsyncPool:
         )
         if result.status != 200:
             raise _client._provider_http_error(result)
-        choices = result.body.get("choices") or []
-        if not choices:
-            raise ProviderHTTPError(502, "no choices in response", retryable=True)
-        message = choices[0].get("message") or {}
-        text = _strip_think(message.get("content") or "")
-        usage = result.body.get("usage") or {}
-        return Reply(
-            text=text,
-            provider_id=provider.id,
-            model=model,
-            raw=result.body,
-            prompt_tokens=usage.get("prompt_tokens"),
-            completion_tokens=usage.get("completion_tokens"),
-            message=message if isinstance(message, dict) else None,
-        )
+        return _client._openai_reply(provider, model, result.body)
 
     async def _acall_gemini(
         self,
@@ -392,20 +377,7 @@ class AsyncPool:
         )
         if result.status != 200:
             raise _client._provider_http_error(result)
-        candidates = result.body.get("candidates") or []
-        if not candidates:
-            raise ProviderHTTPError(502, "no candidates in response", retryable=True)
-        parts = (candidates[0].get("content") or {}).get("parts") or []
-        text = _strip_think("".join(p.get("text", "") for p in parts))
-        usage = result.body.get("usageMetadata") or {}
-        return Reply(
-            text=text,
-            provider_id=provider.id,
-            model=model,
-            raw=result.body,
-            prompt_tokens=usage.get("promptTokenCount"),
-            completion_tokens=usage.get("candidatesTokenCount"),
-        )
+        return _client._gemini_reply(provider, model, result.body)
 
     # ---- entrypoints --------------------------------------------------
     async def aask(self, prompt: str, *, system: str | None = None, **kwargs: Any) -> Reply:
