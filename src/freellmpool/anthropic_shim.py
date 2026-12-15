@@ -210,8 +210,11 @@ def _tool_choice(choice: Any) -> Any:
         return "none"
     if t == "any":
         return "required"
-    if t == "tool" and choice.get("name"):
-        return {"type": "function", "function": {"name": choice["name"]}}
+    if t == "tool":
+        name = choice.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("'tool_choice' of type 'tool' must name the tool to call")
+        return {"type": "function", "function": {"name": name}}
     return None
 
 

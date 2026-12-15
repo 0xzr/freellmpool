@@ -102,6 +102,15 @@ def test_unusable_anthropic_tools_are_refused(tools, message):
             {
                 "max_tokens": 64,
                 "messages": [{"role": "user", "content": "hi"}],
+                "tools": [CLIENT_TOOL],
+                "tool_choice": {"type": "tool"},
+            },
+        ),
+        (
+            "/v1/messages",
+            {
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hi"}],
                 "tool_choice": {"type": "any"},
             },
         ),
