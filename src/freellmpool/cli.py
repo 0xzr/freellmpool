@@ -1914,7 +1914,7 @@ def cmd_recipe_run(args: argparse.Namespace) -> int:
 
 def cmd_jobs_add(args: argparse.Namespace) -> int:
     """Queue a recipe or ask job to the local JSONL store."""
-    from .jobs import JOB_KIND_ASK, JOB_KIND_RECIPE, JobError, JobSpec, JobStore
+    from .jobs import JOB_KIND_ASK, JOB_KIND_RECIPE, JobError, JobSpec, JobStore, ask_job_role
 
     try:
         if args.recipe:
@@ -1947,9 +1947,14 @@ def cmd_jobs_add(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 2
+            try:
+                role = ask_job_role(args.role)
+            except JobError as exc:
+                print(f"freellmpool jobs add: {exc}", file=sys.stderr)
+                return 2
             spec_payload = {
                 "kind": JOB_KIND_ASK,
-                "role": args.role,
+                "role": role.name if role is not None else None,
                 "prompt": args.prompt or "",
             }
             if args.max_tokens is not None:

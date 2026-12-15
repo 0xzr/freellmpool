@@ -2217,3 +2217,65 @@ def test_recipe_job_queued_without_a_directory_reads_from_the_runner(tmp_path, m
 
     assert len(outcome.completed) == 1
     assert "notes in runner" in pool.calls[0]["prompt"]
+
+
+# ---- Ask-job roles ----------------------------------------------------
+
+
+def test_queued_ask_job_uses_its_roles_defaults(tmp_path, monkeypatch):
+    """A queued `--role` ask gets the role's token budget, routing, temperature
+    and task, as `freellmpool ask --role` does; an explicit --max-tokens wins."""
+    from freellmpool.cli import main
+
+    jobs_path = tmp_path / "jobs.jsonl"
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(jobs_path))
+    assert main(["jobs", "add", "--role", "summarizer", "summarize this"]) == 0
+    assert main(["jobs", "add", "--role", "critic", "review this", "--max-tokens", "300"]) == 0
+    assert main(["jobs", "add", "--role", "grounded-reader", "read this"]) == 0
+    pool = _FakePool(["a", "b", "c"])
+
+    outcome = run_pending_jobs(JobStore(jobs_path), pool_factory=_pool_factory(pool))
+
+    assert len(outcome.completed) == 3
+    options = [
+        {name: call["kwargs"][name] for name in ("max_tokens", "routing", "temperature", "task")}
+        for call in pool.calls
+    ]
+    assert options == [
+        {"max_tokens": 768, "routing": "spread", "temperature": 0.0, "task": None},
+        {"max_tokens": 300, "routing": "quality", "temperature": 0.1, "task": None},
+        {"max_tokens": 1024, "routing": "quality", "temperature": 0.0, "task": "grounded-reading"},
+    ]
+    assert "summarize" in pool.calls[0]["kwargs"]["system"].lower()
+
+
+@pytest.mark.parametrize(
+    ("role", "message"),
+    [("no-such-role", "unknown role"), ("second-opinion", "--recipe second-opinion")],
+)
+def test_cli_jobs_add_refuses_roles_an_ask_job_cannot_run(
+    tmp_path, monkeypatch, capsys, role, message
+):
+    from freellmpool.cli import main
+
+    jobs_path = tmp_path / "jobs.jsonl"
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(jobs_path))
+
+    assert main(["jobs", "add", "--role", role, "a prompt"]) == 2
+
+    assert message in capsys.readouterr().err
+    assert JobStore(jobs_path).jobs() == []
+
+
+def test_ask_job_queued_with_an_unknown_role_fails_without_a_call(tmp_path):
+    store = _store(tmp_path)
+    job = store.add(
+        JobSpec(kind=JOB_KIND_ASK, payload={"kind": "ask", "role": "no-such-role", "prompt": "x"})
+    )
+    pool = _FakePool(["never"])
+
+    outcome = run_pending_jobs(store, pool_factory=_pool_factory(pool))
+
+    assert [failed.job_id for failed in outcome.failed] == [job.job_id]
+    assert "unknown role" in (store.get(job.job_id).last_error or "")
+    assert pool.calls == []

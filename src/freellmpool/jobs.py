@@ -37,6 +37,7 @@ except ImportError:  # pragma: no cover - POSIX
 from .artifacts import lacks_final_newline
 from .models import Reply
 from .reports import write_report  # re-exported at module level for tests/CLI  # noqa: E402
+from .roles import RoleSpec, get_role
 
 JOB_SCHEMA_VERSION = "1.0.0"
 JOB_KIND_RECIPE = "recipe"
@@ -903,22 +904,49 @@ def _execute_recipe_job(
     )
 
 
-def _execute_ask_job(job: Job, *, pool_factory: Callable[[], Any]) -> Reply:
-    pool = pool_factory()
-    role_name = job.spec.get("role")
-    system = job.spec.get("system")
-    if role_name and system is None:
-        from .roles import get_role
+def ask_job_role(name: str | None) -> RoleSpec | None:
+    """The role preset a queued ask job runs with (None without one).
 
-        role = get_role(role_name)
-        if role is not None:
-            system = role.system_prefix
+    Raises ``JobError`` for an unknown role, and for ``second-opinion``: that
+    role asks a panel of models, while an ask job sends one request, so it is
+    queued as the recipe of the same name instead.
+    """
+    if not name:
+        return None
+    role = get_role(name)
+    if role is None:
+        raise JobError(f"unknown role {name!r}; see `freellmpool roles`")
+    if role.name == "second-opinion":
+        raise JobError(
+            "role 'second-opinion' asks a panel of models; queue it with "
+            "`freellmpool jobs add --recipe second-opinion \"<prompt>\"`"
+        )
+    return role
+
+
+def _execute_ask_job(job: Job, *, pool_factory: Callable[[], Any]) -> Reply:
+    # The role fills in what the job leaves unset, as `freellmpool ask --role` does.
+    role = ask_job_role(job.spec.get("role"))
+    system = job.spec.get("system")
+    if system is None and role is not None:
+        system = role.system_prefix
+    max_tokens = job.spec.get("max_tokens")
+    if max_tokens is None:
+        max_tokens = role.max_tokens if role is not None and role.max_tokens is not None else 1024
+    temperature = job.spec.get("temperature")
+    if temperature is None:
+        temperature = (
+            role.temperature if role is not None and role.temperature is not None else 0.0
+        )
+    pool = pool_factory()
     reply = pool.ask(
         job.spec.get("prompt", "") or "",
         system=system,
-        max_tokens=job.spec.get("max_tokens") or 1024,
-        temperature=job.spec.get("temperature", 0.0),
+        max_tokens=max_tokens,
+        temperature=temperature,
         timeout=float(job.spec.get("timeout", 90.0)),
+        routing=role.routing if role is not None else None,
+        task=role.task if role is not None else None,
     )
     return cast(Reply, reply)
 
