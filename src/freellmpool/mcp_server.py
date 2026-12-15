@@ -528,7 +528,13 @@ def _tool_ask(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
         return _text(f"{type(exc).__name__}: {exc}", is_error=True)
     ms = round((time.monotonic() - started) * 1000)
     tag = "cache" if reply.cached else f"{ms}ms"
-    return _text(f"{reply.text}\n\n— via {reply.provider_id}/{reply.model} ({tag})")
+    text = f"{reply.text}\n\n— via {reply.provider_id}/{reply.model} ({tag})"
+    if reply.finish_reason:
+        # A cut-off answer is not a complete result: keep it, but say so and flag it.
+        hint = "; raise max_tokens for a longer answer" if reply.finish_reason == "length" else ""
+        text += f"\n\nThe answer stopped early ({reply.finish_reason}) and is incomplete{hint}."
+        return _text(text, is_error=True)
+    return _text(text)
 
 
 def _tool_panel(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:

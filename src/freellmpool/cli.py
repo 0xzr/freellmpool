@@ -224,6 +224,20 @@ def cmd_ask(args: argparse.Namespace) -> int:
             f"\n[served by {reply.provider_id}/{reply.model} · {saved}]",
             file=sys.stderr,
         )
+    if reply.finish_reason:
+        hint = "; raise --max-tokens for a longer answer" if reply.finish_reason == "length" else ""
+        print(
+            f"freellmpool: the answer stopped early ({reply.finish_reason}) and is incomplete{hint}",
+            file=sys.stderr,
+        )
+    if args.json:
+        import json
+
+        try:
+            json.loads(text)
+        except ValueError:
+            print("freellmpool: the answer is not valid JSON", file=sys.stderr)
+            return 4
     return 0
 
 

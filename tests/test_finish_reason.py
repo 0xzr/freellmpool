@@ -220,3 +220,70 @@ def test_streamed_protocols_report_truncation(providers, env, quota, path, paylo
         httpd.shutdown()
         httpd.server_close()
     assert check(events)
+
+
+@pytest.mark.parametrize(
+    ("argv", "text", "code"),
+    [
+        (["ask", "hi", "--json"], '{"partial":', 4),
+        (["ask", "hi", "--json"], '{"whole": true}', 0),
+        (["ask", "hi"], "partial answer", 0),
+    ],
+)
+def test_cli_ask_reports_a_cut_off_answer(
+    providers, env, quota, monkeypatch, capsys, argv, text, code
+):
+    """A cut-off answer is flagged on stderr, and `--json` fails unless the
+    answer still parses as JSON."""
+    from freellmpool.cli import main
+
+    body = openai_body(text)
+    body["choices"][0]["finish_reason"] = "length"
+    pool = Pool(providers, quota=quota, env=env, post=make_post({"": (200, body)}))
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    assert main(argv) == code
+    captured = capsys.readouterr()
+    assert captured.out.strip() == text
+    assert "stopped early (length)" in captured.err
+    assert "--max-tokens" in captured.err
+    assert ("not valid JSON" in captured.err) == (code != 0)
+
+
+def test_cli_ask_json_rejects_a_complete_answer_that_is_not_json(
+    providers, env, quota, monkeypatch, capsys
+):
+    from freellmpool.cli import main
+
+    pool = Pool(providers, quota=quota, env=env, post=make_post({}))  # replies "ok"
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    assert main(["ask", "hi", "--json"]) == 4
+    captured = capsys.readouterr()
+    assert "not valid JSON" in captured.err
+    assert "stopped early" not in captured.err
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+def test_mcp_ask_flags_a_cut_off_answer_as_an_error(providers, env, quota, reason):
+    from freellmpool.mcp_server import handle_message
+
+    post = make_post({"": (200, _truncated_body(reason))})
+    pool = Pool(providers, quota=quota, env=env, post=post)
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "free_llm_ask", "arguments": {"prompt": "hi"}},
+        },
+    )
+    result = resp["result"]
+    assert result["isError"] is True
+    text = result["content"][0]["text"]
+    assert text.startswith("partial answer")
+    assert f"stopped early ({reason})" in text
+    assert ("raise max_tokens" in text) == (reason == "length")

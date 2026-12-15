@@ -16,7 +16,7 @@ and `stdout` is reserved for the protocol.
 
 | Tool | What it does |
 |---|---|
-| `free_llm_ask` | Ask a free model (`prompt`, optional `system` / `model` / `provider` / `routing` / `task` / `max_tokens`). `task` accepts `auto`, `general`, or `grounded-reading`. The reply names the serving model. |
+| `free_llm_ask` | Ask a free model (`prompt`, optional `system` / `model` / `provider` / `routing` / `task` / `max_tokens`). `task` accepts `auto`, `general`, or `grounded-reading`. The reply names the serving model; an answer cut off by `max_tokens` or a content filter comes back flagged as an error, with the partial text. |
 | `free_llm_panel` | Ask the **same** prompt to 2-5 different free models at once and compare. Optional `synthesize` merges them into one best answer; synthesis failure leaves the individual answers visible. |
 | `free_llm_second_opinion` | Agent-facing second-opinion surface. Same panel behavior as `free_llm_panel` — exposed as its own tool so callers can declare intent (`prompt`, `n`, `synthesize`, `routing`, `max_tokens`). |
 | `free_llm_battle` | Bounded multi-model comparison rendered as a Markdown table (`prompt`, `n`, `synthesize`, `routing`, `max_tokens`). Per-model failures stay visible in the output. |
