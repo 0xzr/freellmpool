@@ -1189,6 +1189,11 @@ def test_malformed_envelope_is_an_invalid_request_and_runs_nothing(
         ["free_llm_ask"],
         {"name": "free_llm_ask", "arguments": ["hi"]},
         {"name": "free_llm_ask", "arguments": "prompt=hi"},
+        # empty or false values are not objects either
+        [],
+        False,
+        {"name": "free_llm_ask", "arguments": []},
+        {"name": "free_llm_ask", "arguments": False},
     ],
 )
 def test_tools_call_rejects_params_that_are_not_objects(providers, env, quota, params):
@@ -1251,3 +1256,20 @@ def test_initialize_negotiates_a_supported_protocol_version(
         pool, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params}
     )
     assert resp["result"]["protocolVersion"] == negotiated
+
+
+def test_a_non_object_meta_does_not_crash_tools_call(providers, env, quota):
+    post = make_post({})
+    pool = _pool(providers, env, quota, post)
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "free_llm_ask", "arguments": {"prompt": "hi"}, "_meta": ["x"]},
+        },
+        send_notification=lambda message: None,
+    )
+    assert "error" not in resp, resp
+    assert resp["result"]["isError"] is False

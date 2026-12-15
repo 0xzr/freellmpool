@@ -471,7 +471,9 @@ def _max_tokens(value: Any, default: int) -> int:
 
 def _call_tool(pool: Pool, params: dict[str, Any], notify: Any = None) -> dict[str, Any]:
     name = params.get("name")
-    args = params.get("arguments") or {}
+    args = params.get("arguments")
+    if args is None:
+        args = {}
     # A target or routing choice of the wrong type must not quietly become automatic routing.
     for key in ("model", "provider", "routing"):
         if args.get(key) is not None and not isinstance(args[key], str):
@@ -886,7 +888,8 @@ def _make_notify(params: dict[str, Any], send_notification: Any) -> Any:
     channel to send on. Otherwise return None so the tool runs silently."""
     if send_notification is None:
         return None
-    token = (params.get("_meta") or {}).get("progressToken")
+    meta = params.get("_meta")
+    token = meta.get("progressToken") if isinstance(meta, dict) else None
     if token is None:
         return None
 
@@ -928,7 +931,10 @@ def handle_message(
     method = msg["method"]
     if "id" not in msg:  # notification (e.g. notifications/initialized)
         return None
-    params = msg.get("params") or {}
+    # Absent or null params mean none; any other non-object (a list, false) is invalid.
+    params = msg.get("params")
+    if params is None:
+        params = {}
     if not isinstance(params, dict):
         return _error(mid, -32602, "invalid params: params must be an object")
     try:
@@ -949,7 +955,8 @@ def handle_message(
         if method == "tools/list":
             return _result(mid, {"tools": TOOLS})
         if method == "tools/call":
-            if not isinstance(params.get("arguments") or {}, dict):
+            arguments = params.get("arguments")
+            if arguments is not None and not isinstance(arguments, dict):
                 return _error(mid, -32602, "invalid params: arguments must be an object")
             notify = _make_notify(params, send_notification)
             return _result(mid, _call_tool(pool, params, notify=notify))
