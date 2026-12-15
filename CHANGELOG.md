@@ -268,6 +268,21 @@ by GPT-6.3 Astra.
   `doctor` reports a catalog it cannot even inspect. Catalog vetting no
   longer treats data-policy, plan, access or parameter errors as
   retirement.
+- The OpenCode plugin's tools and toast use the configured `freellmpool`
+  provider's address and key, so they reach the same proxy as the chats
+  (builds on #150). `profile install opencode` writes the OpenCode v2
+  `providers`/`package`/`settings` config the plugin documents and exports
+  `FREELLMPOOL_PROXY_URL`; the metaswarm Tailnet snippet follows
+  `--base-url`.
+- `ask` says when an answer stopped early, and `ask --json` exits 4 when the
+  answer is not valid JSON; MCP `free_llm_ask` flags a cut-off answer as an
+  error. The MCP server rejects malformed JSON-RPC requests and wrongly typed
+  model, provider or routing arguments instead of running them, and
+  negotiates a protocol version it supports.
+- Docker Compose passes provider keys only when they are set on the host, so
+  keys saved in the mounted config are no longer hidden by empty values.
+  `/v1/models?ready=true` lists routing aliases only while automatic routing
+  can serve, and the dashboard counts ready models from the provider list.
 
 ## [0.13.0] — 2026-08-29
 
