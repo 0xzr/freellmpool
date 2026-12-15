@@ -379,6 +379,8 @@ export default Plugin.define({
       if (event?.type !== "message.updated") return;
       const info = event.properties?.info ?? event.data?.info;
       if (!info || info.role !== "assistant" || !info.finish) return;
+      // A reply that failed or was aborted was not served as shown: no toast for it.
+      if (info.error || info.finish === "error") return;
       // Only replies that came through freellmpool. OpenCode names the provider on every
       // assistant message, so a message without one cannot be attributed: stay quiet.
       const provider = info.providerID ?? info.model?.providerID;
