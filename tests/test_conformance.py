@@ -11,7 +11,7 @@ import zlib
 from pathlib import Path
 
 import pytest
-from helpers import make_post
+from helpers import make_post, openai_body
 
 import freellmpool.conformance as conformance_module
 from freellmpool.aio import AsyncPool
@@ -251,7 +251,7 @@ def test_json_schema_requires_distinct_verified_evidence(tmp_path):
         status=STATUS_PASS,
         classification="verified",
     )
-    post = make_post({})
+    post = make_post({"/chat/completions": (200, openai_body('{"ok": true}'))})
     pool = Pool([provider], env={}, post=post, conformance=store)
     response_format = {
         "type": "json_schema",
@@ -267,12 +267,14 @@ def test_json_schema_requires_distinct_verified_evidence(tmp_path):
         },
     }
 
+    # JSON-object evidence is not JSON-schema evidence; the target is merely unverified
+    # for json_schema (still routable), and an explicit unsupported result removes it.
+    assert pool.chat([{"role": "user", "content": "json"}], response_format=response_format).provider_id == "alpha"
+    store.record(provider, "model-1", FEATURE_JSON_SCHEMA, status=STATUS_UNSUPPORTED, classification="unsupported")
+    calls = len(post.calls)
     with pytest.raises(NoProvidersConfigured):
-        pool.chat(
-            [{"role": "user", "content": "json"}],
-            response_format=response_format,
-        )
-    assert post.calls == []
+        pool.chat([{"role": "user", "content": "json"}], response_format=response_format)
+    assert len(post.calls) == calls
 
     store.record(
         provider,
@@ -565,18 +567,83 @@ def test_async_router_forwards_and_gates_structured_protocol_requests(tmp_path):
     assert bodies[0]["response_format"] == {"type": "json_object"}
 
 
-def test_router_rejects_unverified_feature_requests_without_an_exact_pin(tmp_path):
+def test_router_routes_unverified_feature_requests_and_skips_unsupported(tmp_path):
+    """A fresh install has no evidence: tool/agent traffic must still route."""
     alpha = _provider("alpha")
     store = ConformanceStore(tmp_path / "conformance.json")
     post = make_post({})
     pool = Pool([alpha], env={}, post=post, conformance=store)
+    tools = [{"type": "function", "function": {"name": "answer", "parameters": {}}}]
 
+    assert pool.chat([{"role": "user", "content": "call answer"}], tools=tools).provider_id == "alpha"
+    assert len(post.calls) == 1
+
+    for model in alpha.models:
+        store.record(alpha, model.name, FEATURE_TOOLS, status=STATUS_UNSUPPORTED, classification="unsupported")
     with pytest.raises(NoProvidersConfigured):
-        pool.chat(
-            [{"role": "user", "content": "call answer"}],
-            tools=[{"type": "function", "function": {"name": "answer", "parameters": {}}}],
-        )
-    assert post.calls == []
+        pool.chat([{"role": "user", "content": "call answer"}], tools=tools)
+    assert len(post.calls) == 1
+
+
+def test_router_tries_verified_targets_before_unverified(tmp_path):
+    alpha, beta = _provider("alpha"), _provider("beta")
+    store = ConformanceStore(tmp_path / "conformance.json")
+    for model in beta.models:
+        store.record(beta, model.name, FEATURE_TOOLS, status=STATUS_PASS, classification="verified")
+    pool = Pool([alpha, beta], env={}, post=make_post({}), conformance=store)
+    tools = [{"type": "function", "function": {"name": "answer", "parameters": {}}}]
+
+    ranked = pool._prefer_verified(
+        pool._order(pool._feature_targets(pool._all_targets(), {FEATURE_TOOLS}, exact_pin=False)),
+        {FEATURE_TOOLS},
+        exact_pin=False,
+    )
+    assert ranked[0].provider.id == "beta"
+    assert {t.provider.id for t in ranked} == {"alpha", "beta"}
+    assert pool.chat([{"role": "user", "content": "x"}], tools=tools).provider_id == "beta"
+
+
+def test_verified_models_come_before_provider_diversity(tmp_path):
+    # Provider A has two verified tool models, B one unverified. When A's first
+    # model fails, A's second verified model is tried before B (sync and async).
+    import dataclasses
+
+    alpha = dataclasses.replace(_provider("alpha"), models=(Model("model-1"), Model("model-2")))
+    beta = _provider("beta")
+    store = ConformanceStore(tmp_path / "conformance.json")
+    for model in alpha.models:
+        store.record(alpha, model.name, FEATURE_TOOLS, status=STATUS_PASS, classification="verified")
+    tools = [{"type": "function", "function": {"name": "answer", "parameters": {}}}]
+
+    def script():
+        seen = []
+
+        def rule(url, headers, body):
+            seen.append(body["model"])
+            if len(seen) == 1:  # whichever alpha model is tried first fails
+                return 400, {"error": {"message": "bad request"}}
+            return 200, {"choices": [{"message": {"content": "ok"}}]}
+
+        return {"alpha.test": rule}
+
+    sync_post = make_post(script())
+    pool = Pool([alpha, beta], env={}, post=sync_post, conformance=store)
+    reply = pool.chat([{"role": "user", "content": "x"}], tools=tools)
+    assert reply.provider_id == "alpha"
+    assert [c["url"].split("/")[2] for c in sync_post.calls] == ["alpha.test", "alpha.test"]
+    assert sync_post.calls[0]["body"]["model"] != reply.model
+
+    async_calls = []
+    inner = make_post(script())
+
+    async def apost(url, headers, body, timeout):
+        async_calls.append(url)
+        return inner(url, headers, body, timeout)
+
+    apool = AsyncPool(Pool([alpha, beta], env={}, conformance=store), apost=apost)
+    areply = asyncio.run(apool.achat([{"role": "user", "content": "x"}], tools=tools))
+    assert areply.provider_id == "alpha"
+    assert len(async_calls) == 2 and all("alpha.test" in url for url in async_calls)
 
 
 @pytest.mark.parametrize(
@@ -901,3 +968,226 @@ def test_canary_runner_rejects_unknown_or_excessive_feature_matrix():
             env={},
             features=("chat",) * 20,
         )
+
+
+def test_live_protocol_stream_skips_routes_unsupported_for_that_protocol(tmp_path):
+    from helpers import make_stream_post
+
+    alpha = _provider("alpha")
+    store = ConformanceStore(tmp_path / "conformance.json")
+    store.record(alpha, "model-1", FEATURE_STREAMING, status=STATUS_PASS, classification="verified")
+    store.record(
+        alpha, "model-1", FEATURE_RESPONSES, status=STATUS_UNSUPPORTED, classification="unsupported"
+    )
+    pool = Pool([alpha], env={}, conformance=store, stream_post=make_stream_post({}))
+    messages = [{"role": "user", "content": "x"}]
+
+    with pytest.raises(NoProvidersConfigured):
+        next(pool.stream_chat(messages, protocol=FEATURE_RESPONSES))
+    assert next(pool.stream_chat(messages))["provider"] == "alpha"
+
+
+def test_canary_answers_count_against_model_and_shared_provider_quota(tmp_path):
+    """Every answered canary is recorded like a routed request, including one that
+    fails validation; a refused request spends nothing."""
+    from freellmpool.mode import target_remaining
+    from freellmpool.router import Target
+
+    provider = Provider(
+        id="shared",
+        label="shared",
+        adapter="openai",
+        base_url="https://shared.test/v1",
+        auth="none",
+        models=(Model("model-1"), Model("model-2")),
+        rpd=50,
+    )
+
+    def call_fn(provider, model, messages, **kwargs):
+        if kwargs.get("tools"):
+            raise ProviderHTTPError(400, "tools unsupported", retryable=False)
+        if kwargs.get("response_format"):
+            return Reply(text="not json", provider_id=provider.id, model=model, raw={})
+        return Reply(text="OK", provider_id=provider.id, model=model, raw={})
+
+    def stream_fn(provider, model, messages, **kwargs):
+        yield "OK"
+
+    quota = QuotaStore(tmp_path / "quota.json")
+    results = run_target_canaries(
+        provider,
+        "model-1",
+        env={},
+        features=(FEATURE_CHAT, FEATURE_STREAMING, FEATURE_TOOLS, FEATURE_JSON),
+        call_fn=call_fn,
+        stream_fn=stream_fn,
+        quota=quota,
+    )
+
+    assert results[FEATURE_JSON]["classification"] == "malformed_json"
+    assert results[FEATURE_TOOLS]["status"] == STATUS_UNSUPPORTED
+    assert quota.used("shared", "model-1") == 3
+    other = Target(provider, "model-2", 0)
+    assert target_remaining(other, QuotaStore(tmp_path / "quota.json").snapshot()) == 47
+
+
+def _cloudflare_provider() -> Provider:
+    return Provider(
+        id="cloudflare",
+        label="Cloudflare",
+        adapter="cloudflare",
+        base_url="https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
+        key_env="CLOUDFLARE_API_TOKEN",
+        extra_env=("CLOUDFLARE_ACCOUNT_ID",),
+        models=(Model("m"),),
+    )
+
+
+def test_evidence_is_bound_to_the_effective_endpoint(tmp_path):
+    """One Cloudflare account's `unsupported` result must not exclude another
+    account, and evidence saved under the old, account-less identity is not reused."""
+    from freellmpool.conformance import target_fingerprint
+    from freellmpool.router import Target
+
+    provider = _cloudflare_provider()
+    target = Target(provider, "m", 0)
+    path = tmp_path / "conformance.json"
+    first = ConformanceStore(path, env={"CLOUDFLARE_ACCOUNT_ID": "acct-1"})
+    first.record(provider, "m", FEATURE_TOOLS, status=STATUS_UNSUPPORTED, classification="unsupported")
+    assert first.eligible_targets([target], {FEATURE_TOOLS}) == []
+
+    second = ConformanceStore(path, env={"CLOUDFLARE_ACCOUNT_ID": "acct-2"})
+    assert second.evidence(provider, "m") == {}
+    assert second.eligible_targets([target], {FEATURE_TOOLS}) == [target]
+
+    legacy = tmp_path / "legacy.json"
+    ConformanceStore(legacy).record(
+        provider, "m", FEATURE_TOOLS, status=STATUS_UNSUPPORTED, classification="unsupported"
+    )
+    assert ConformanceStore(legacy, env={"CLOUDFLARE_ACCOUNT_ID": "acct-1"}).evidence(provider, "m") == {}
+
+    # An endpoint without an account template keeps one identity either way.
+    plain = _provider("alpha")
+    assert target_fingerprint(plain, "model-1", env={}) == target_fingerprint(plain, "model-1")
+
+
+def test_streaming_canary_sends_its_exact_budget_to_a_reasoning_model(monkeypatch):
+    """The streamed canary keeps max_tokens at 16 like the buffered ones; the
+    reasoning floor is for routed requests, not for evidence probes."""
+    import httpx
+
+    from freellmpool import client
+
+    sent: list[dict] = []
+
+    def handler(request):
+        sent.append(json.loads(request.content))
+        sse = b'data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n'
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
+
+    transport = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(client, "_client", lambda: transport)
+    provider = Provider(
+        id="groq",
+        label="groq",
+        adapter="openai",
+        base_url="https://groq.test/v1",
+        auth="none",
+        models=(Model("openai/gpt-oss-120b"),),
+    )
+    results = run_target_canaries(
+        provider,
+        "openai/gpt-oss-120b",
+        env={},
+        features=(FEATURE_STREAMING,),
+        call_fn=lambda *args, **kwargs: None,  # unused; the stream is the default one
+    )
+
+    assert results[FEATURE_STREAMING]["status"] == STATUS_PASS
+    assert [body["max_tokens"] for body in sent] == [16]
+
+
+def test_an_injected_stream_callable_keeps_its_signature():
+    """A stream callable written against stream_call's earlier signature (no
+    enforce_thinking_floor) still runs."""
+    seen: list[int] = []
+
+    def stream_fn(provider, model, messages, *, api_key, env, max_tokens, temperature, timeout):
+        seen.append(max_tokens)
+        yield "OK"
+
+    results = run_target_canaries(
+        _provider("alpha"),
+        "model-1",
+        env={},
+        features=(FEATURE_STREAMING,),
+        call_fn=lambda *args, **kwargs: None,
+        stream_fn=stream_fn,
+    )
+
+    assert results[FEATURE_STREAMING]["status"] == STATUS_PASS
+    assert seen == [16]
+
+
+def test_a_run_stops_once_the_shared_daily_allowance_is_used_up(tmp_path):
+    """With 49 of OpenRouter's shared 50 used, a matrix spends the last one and
+    stops; the skipped features keep whatever evidence they had."""
+    provider = Provider(
+        id="openrouter",
+        label="openrouter",
+        adapter="openai",
+        base_url="https://openrouter.test/v1",
+        auth="none",
+        models=(Model("model-1:free"), Model("model-2:free")),
+        rpd=50,
+    )
+    quota = QuotaStore(tmp_path / "quota.json")
+    for _ in range(49):
+        quota.record("openrouter", "model-2:free")
+    calls: list[str] = []
+
+    def call_fn(provider, model, messages, **kwargs):
+        calls.append(model)
+        return Reply(text="OK", provider_id=provider.id, model=model, raw={})
+
+    def stream_fn(provider, model, messages, **kwargs):
+        calls.append(model)
+        yield "OK"
+
+    results = run_target_canaries(
+        provider,
+        "model-1:free",
+        env={},
+        features=(FEATURE_CHAT, FEATURE_STREAMING, FEATURE_TOOLS, FEATURE_JSON),
+        call_fn=call_fn,
+        stream_fn=stream_fn,
+        quota=quota,
+    )
+
+    assert calls == ["model-1:free"]
+    assert list(results) == [FEATURE_CHAT]
+    assert quota.used("openrouter", "model-1:free") == 1
+
+
+def test_a_pool_reads_an_env_less_store_under_its_own_account(tmp_path):
+    """A store passed to Pool without an environment reads evidence recorded for
+    the pool's Cloudflare account, and stays unbound for other pools."""
+    from freellmpool.router import Target
+
+    provider = _cloudflare_provider()
+    target = Target(provider, "m", 0)
+    path = tmp_path / "conformance.json"
+    ConformanceStore(path, env={"CLOUDFLARE_ACCOUNT_ID": "acct-1"}).record(
+        provider, "m", FEATURE_TOOLS, status=STATUS_UNSUPPORTED, classification="unsupported"
+    )
+    shared = ConformanceStore(path)
+
+    same = Pool([provider], env={"CLOUDFLARE_ACCOUNT_ID": "acct-1"}, conformance=shared)
+    other = Pool([provider], env={"CLOUDFLARE_ACCOUNT_ID": "acct-2"}, conformance=shared)
+
+    assert same.conformance is not None and other.conformance is not None
+    assert same.conformance.eligible_targets([target], {FEATURE_TOOLS}) == []
+    assert other.conformance.eligible_targets([target], {FEATURE_TOOLS}) == [target]
+    assert shared.env is None
+    bound = ConformanceStore(path, env={"CLOUDFLARE_ACCOUNT_ID": "acct-1"})
+    assert Pool([provider], env={}, conformance=bound).conformance is bound

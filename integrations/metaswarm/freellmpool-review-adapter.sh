@@ -18,11 +18,21 @@ MAX_MODELS="${FREELLMPOOL_MAX_MODELS:-7}"
 MAX_TOKENS="${FREELLMPOOL_MAX_TOKENS:-65536}"
 PROVIDER_TIMEOUT="${FREELLMPOOL_PROVIDER_TIMEOUT_SECONDS:-600}"
 SYNTHESIS_TIMEOUT="${FREELLMPOOL_SYNTHESIS_TIMEOUT_SECONDS:-600}"
-STRONG_PROVIDERS="${FREELLMPOOL_STRONG_PROVIDERS:-mistral,nvidia,openrouter}"
-STRONG_MODELS="${FREELLMPOOL_STRONG_MODELS:-nvidia/moonshotai/kimi-k3,nvidia/nvidia/nemotron-3-ultra-550b-a55b,mistral/mistral-medium-latest,openrouter/nvidia/nemotron-3-ultra-550b-a55b:free,openrouter/nvidia/nemotron-3-super-120b-a12b:free}"
+STRONG_PROVIDERS="${FREELLMPOOL_STRONG_PROVIDERS:-openrouter,ovh,cohere,groq,kilo}"
+STRONG_MODELS="${FREELLMPOOL_STRONG_MODELS:-openrouter/nvidia/nemotron-3-ultra-550b-a55b:free,ovh/Qwen3.5-397B-A17B,cohere/command-a-plus-05-2026,groq/openai/gpt-oss-120b,kilo/nvidia/nemotron-3-ultra-550b-a55b:free}"
 LOG_DIR="${METASWARM_LOG_DIR:-${TMPDIR:-/tmp}/metaswarm-freellmpool}"
 SAFE_PATH="${FREELLMPOOL_ADAPTER_PATH:-/usr/local/bin:/usr/bin:/bin}"
 HARD_MAX_MODELS="${FREELLMPOOL_MAX_MODELS_HARD_CAP:-16}"
+# Every credential variable the catalog reads (key_env/extra_env in
+# providers.toml). Child freellmpool calls get a scrubbed environment, so these
+# are the only provider variables forwarded; a test keeps this list in sync.
+PROVIDER_KEY_ENVS=(
+  AI_GATEWAY_API_KEY AION_API_KEY CEREBRAS_API_KEY CLOUDFLARE_ACCOUNT_ID
+  CLOUDFLARE_API_TOKEN COHERE_API_KEY GEMINI_API_KEY GROQ_API_KEY HF_TOKEN
+  LLM7_API_KEY MISTRAL_API_KEY MODELSCOPE_API_KEY MORPH_API_KEY NVIDIA_API_KEY
+  OLLAMA_API_KEY OPENROUTER_API_KEY REQUESTY_API_KEY SAMBANOVA_API_KEY
+  SILICONFLOW_API_KEY ZHIPU_API_KEY
+)
 
 case "$MAX_MODELS" in
   ''|*[!0-9]*) MAX_MODELS="7" ;;
@@ -205,6 +215,7 @@ redact_log_file() {
   [[ -n "$log_file" && -f "$log_file" ]] || return 0
 
   python3 - "$log_file" <<'PY'
+import os
 import pathlib
 import re
 import sys
@@ -214,11 +225,14 @@ text = path.read_text(encoding="utf-8", errors="replace")
 patterns = [
     (re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[^\s,;]+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)((?:api[_-]?key|token|secret)\s*[:=]\s*)[^\s,;]+"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)((?:MISTRAL_API_KEY|NVIDIA_API_KEY|OPENROUTER_API_KEY)\s*=\s*)[^\s,;]+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)([?&](?:api[_-]?key|key|token)=)[^&\s]+"), r"\1[REDACTED]"),
 ]
 for pattern, replacement in patterns:
     text = pattern.sub(replacement, text)
+# Providers sometimes echo the raw key in an error body; scrub literal values too.
+for name, value in os.environ.items():
+    if len(value) >= 8 and (name.endswith(("_API_KEY", "_API_TOKEN")) or name == "HF_TOKEN"):
+        text = text.replace(value, "[REDACTED]")
 path.write_text(text, encoding="utf-8")
 PY
 }
@@ -247,6 +261,7 @@ emit_json() {
   python3 - "$SCHEMA_VERSION" "$TOOL_NAME" "$command" "$model" "$attempt" "$exit_code" \
     "$branch" "$git_sha" "$duration_seconds" "$raw_log_file" "$error_type" <<'PY'
 import json
+import os
 import pathlib
 import re
 import sys
@@ -275,11 +290,13 @@ if raw_log_file:
 patterns = [
     (re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[^\s,;]+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)((?:api[_-]?key|token|secret)\s*[:=]\s*)[^\s,;]+"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)((?:MISTRAL_API_KEY|NVIDIA_API_KEY|OPENROUTER_API_KEY)\s*=\s*)[^\s,;]+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)([?&](?:api[_-]?key|key|token)=)[^&\s]+"), r"\1[REDACTED]"),
 ]
 for pattern, replacement in patterns:
     raw_log = pattern.sub(replacement, raw_log)
+for name, value in os.environ.items():
+    if len(value) >= 8 and (name.endswith(("_API_KEY", "_API_TOKEN")) or name == "HF_TOKEN"):
+        raw_log = raw_log.replace(value, "[REDACTED]")
 
 print(json.dumps({
     "schema_version": schema_version,
@@ -326,18 +343,21 @@ emit_error() {
 
 build_keyed_env() {
   KEYED_ENV=("FREELLMPOOL_ROUTING=$DEFAULT_ROUTING")
-  add_provider_key_env "MISTRAL_API_KEY"
-  add_provider_key_env "NVIDIA_API_KEY"
-  add_provider_key_env "OPENROUTER_API_KEY"
-  [[ -n "${FREELLMPOOL_CONFIG:-}" ]] && KEYED_ENV+=("FREELLMPOOL_CONFIG=$FREELLMPOOL_CONFIG")
-  [[ -n "${FREELLMPOOL_CONFIG_FILE:-}" ]] && KEYED_ENV+=("FREELLMPOOL_CONFIG_FILE=$FREELLMPOOL_CONFIG_FILE")
-  [[ -n "${FREELLMPOOL_KEYS_PATH:-}" ]] && KEYED_ENV+=("FREELLMPOOL_KEYS_PATH=$FREELLMPOOL_KEYS_PATH")
+  local name
+  for name in "${PROVIDER_KEY_ENVS[@]}"; do
+    add_provider_key_env "$name"
+  done
+  for name in FREELLMPOOL_CONFIG FREELLMPOOL_CONFIG_FILE FREELLMPOOL_KEYS_PATH; do
+    if [[ -n "${!name:-}" ]]; then
+      KEYED_ENV+=("$name=${!name}")
+    fi
+  done
 }
 
 provider_key_env_errors() {
   local invalid=()
   local name value
-  for name in MISTRAL_API_KEY NVIDIA_API_KEY OPENROUTER_API_KEY; do
+  for name in "${PROVIDER_KEY_ENVS[@]}"; do
     value="${!name:-}"
     [[ -z "$value" ]] && continue
     case "$value" in
@@ -447,7 +467,13 @@ cmd_health() {
       printf 'freellmpool review adapter helper interpreter %q could not run the provider check. %s\n' "$PYTHON_BIN" "$HELPER_FIX_HINT" >&2
       strong_provider_count="0"
     fi
-    if [[ -z "$(provider_key_env_errors)" && "$strong_provider_count" -gt 0 ]]; then
+    # Ready means `review` would dispatch: in strong mode that also needs a key
+    # for every provider named in the model list (keyless providers count).
+    local missing_model_providers=""
+    if [[ "$REVIEW_MODE" == "strong" || "$REVIEW_MODE" == "strong-long-context" ]]; then
+      missing_model_providers="$(missing_strong_model_providers "$configured_strong_providers")"
+    fi
+    if [[ -z "$(provider_key_env_errors)" && "$strong_provider_count" -gt 0 && -z "$missing_model_providers" ]]; then
       status="ready"
       auth_valid=true
     fi
@@ -577,7 +603,7 @@ cmd_review() {
   fi
   if [[ "$strong_provider_count" -eq 0 ]]; then
     raw_log_file="${tmp_dir}/missing-strong-provider-keys.txt"
-    printf 'No configured strong freellmpool providers. Configure at least one of: %s. For the default metaswarm review panel, set one or more of MISTRAL_API_KEY, NVIDIA_API_KEY, OPENROUTER_API_KEY, or use freellmpool keys add.\n' "$STRONG_PROVIDERS" >"$raw_log_file"
+    printf 'No configured strong freellmpool providers. Configure at least one of: %s. For the default metaswarm review panel, set OPENROUTER_API_KEY, COHERE_API_KEY and GROQ_API_KEY (OVHcloud and Kilo need no key), or use freellmpool keys add.\n' "$STRONG_PROVIDERS" >"$raw_log_file"
     local auth_json
     auth_json="$(emit_error "review" "$DEFAULT_MODEL" "$XT_ATTEMPT" 2 "" 0 "$raw_log_file" "auth_missing")"
     log_session "$auth_json"
@@ -590,7 +616,7 @@ cmd_review() {
     missing_model_providers="$(missing_strong_model_providers "$configured_strong_providers")"
     if [[ -n "$missing_model_providers" ]]; then
       raw_log_file="${tmp_dir}/missing-requested-provider-keys.txt"
-      printf 'Strong review model list includes providers without configured keys: %s. Configure those provider keys or restrict FREELLMPOOL_STRONG_MODELS to configured providers: %s.\n' "$missing_model_providers" "$configured_strong_providers" >"$raw_log_file"
+      printf 'Strong review model list includes providers without configured keys: %s. Configure those provider keys (for example with freellmpool keys add <provider>) or restrict FREELLMPOOL_STRONG_MODELS to configured providers: %s.\n' "$missing_model_providers" "$configured_strong_providers" >"$raw_log_file"
       local partial_auth_json
       partial_auth_json="$(emit_error "review" "$DEFAULT_MODEL" "$XT_ATTEMPT" 2 "" 0 "$raw_log_file" "auth_missing")"
       log_session "$partial_auth_json"

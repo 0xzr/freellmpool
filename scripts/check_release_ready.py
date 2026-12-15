@@ -178,7 +178,25 @@ def _public_command_errors(root: Path) -> list[str]:
 
 
 def _run(cmd: list[str], *, cwd: Path) -> None:
-    subprocess.run(cmd, cwd=cwd, check=True)
+    # Artifact checks must exercise what they built or installed, never the
+    # checkout that a caller's ``PYTHONPATH=src`` points at.
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    subprocess.run(cmd, cwd=cwd, check=True, env=env)
+
+
+def _smoke_installed(venv: Path, version: str) -> None:
+    """Check the package installed in ``venv``, from its own directory."""
+    py = venv / "bin" / "python"
+    check = (
+        "import pathlib, freellmpool; "
+        f"assert freellmpool.__version__ == {version!r}, freellmpool.__version__; "
+        "assert pathlib.Path(freellmpool.__file__).resolve().is_relative_to("
+        f"{str(venv.resolve())!r}), freellmpool.__file__; "
+        "from freellmpool import client; "
+        f"assert 'freellmpool/{version}' in client._USER_AGENT, client._USER_AGENT"
+    )
+    _run([str(py), "-c", check], cwd=venv.parent)
+    _run([str(venv / "bin" / "freellmpool"), "--version"], cwd=venv.parent)
 
 
 def _prepare_dist_dir(root: Path, requested: Path) -> Path:
@@ -249,23 +267,16 @@ def build_and_smoke(root: Path, *, version: str, dist_dir: Path | None = None) -
         if not wheels:
             raise RuntimeError("build produced no wheel")
 
-        venv = Path(smoke_tmp.name) / "venv"
-        _run([sys.executable, "-m", "venv", str(venv)], cwd=root)
+        smoke_dir = Path(smoke_tmp.name)
+        venv = smoke_dir / "venv"
+        _run([sys.executable, "-m", "venv", str(venv)], cwd=smoke_dir)
         py = venv / "bin" / "python"
-        cli = venv / "bin" / "freellmpool"
         _run(
             [str(py), "-m", "pip", "install", "--upgrade", "pip==26.2.1"],
-            cwd=root,
+            cwd=smoke_dir,
         )
-        _run([str(py), "-m", "pip", "install", "--no-cache-dir", str(wheels[0])], cwd=root)
-        check = (
-            "import freellmpool; "
-            f"assert freellmpool.__version__ == {version!r}, freellmpool.__version__; "
-            "from freellmpool import client; "
-            f"assert 'freellmpool/{version}' in client._USER_AGENT, client._USER_AGENT"
-        )
-        _run([str(py), "-c", check], cwd=root)
-        _run([str(cli), "--version"], cwd=root)
+        _run([str(py), "-m", "pip", "install", "--no-cache-dir", str(wheels[0])], cwd=smoke_dir)
+        _smoke_installed(venv, version)
     finally:
         if tmp is not None:
             tmp.cleanup()
@@ -279,11 +290,9 @@ def pypi_smoke(version: str) -> None:
         venv = root / "venv"
         _run([sys.executable, "-m", "venv", str(venv)], cwd=root)
         py = venv / "bin" / "python"
-        cli = venv / "bin" / "freellmpool"
         _run([str(py), "-m", "pip", "install", "--upgrade", "pip"], cwd=root)
         _run([str(py), "-m", "pip", "install", "--no-cache-dir", f"freellmpool=={version}"], cwd=root)
-        _run([str(py), "-c", f"import freellmpool; assert freellmpool.__version__ == {version!r}"], cwd=root)
-        _run([str(cli), "--version"], cwd=root)
+        _smoke_installed(venv, version)
 
 
 def docker_smoke(image: str, version: str) -> None:

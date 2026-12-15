@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -153,7 +154,7 @@ def render_detect_only(report: InitReport, *, port: int = DEFAULT_INIT_PORT) -> 
         f"proxy key configured : {'yes' if proxy.proxy_key_configured else 'no'}",
         "",
         "Recommended next commands:",
-        "  freellmpool init --yes --agent opencode",
+        f"  freellmpool init --yes --agent opencode --port {port}",
         f"  freellmpool init --yes --agent metaswarm --tailnet --port {port}",
         "  freellmpool mcp",
         "",
@@ -214,7 +215,7 @@ def render_setup_plan(
             ]
         )
     if profile is not None:
-        setup_lines.append(f"freellmpool profile install {agent}")
+        setup_lines.append(f"freellmpool profile install {agent} --base-url {shlex.quote(base)}")
     if agent == "mcp":
         setup_lines.extend(
             [
@@ -250,10 +251,9 @@ def render_setup_plan(
             ]
         )
     elif agent:
-        doctor = f"freellmpool profile doctor {agent} --dry-run"
-        if tailnet:
-            doctor = f"{doctor} --base-url {base}"
-        client_lines.append(doctor)
+        client_lines.append(
+            f"freellmpool profile doctor {agent} --dry-run --base-url {shlex.quote(base)}"
+        )
     if tailnet:
         client_lines.append(f"freellmpool tailnet connect {host} --port {port}")
         client_lines.append("")
@@ -268,14 +268,25 @@ def render_setup_plan(
             )
         )
     elif agent != "mcp":
+        # Proxy authentication needs the real key: name its variable, never its value.
+        # (The line is built whole so no key-like name ever holds printed text.)
+        openai_export = (
+            'export OPENAI_API_KEY="$FREELLMPOOL_PROXY_KEY"'
+            "   # set FREELLMPOOL_PROXY_KEY to your proxy key"
+            if report.proxy_config.proxy_key_configured
+            else "export OPENAI_API_KEY=anything"
+        )
         client_lines.extend(
             [
                 "# Local client environment",
                 f"export OPENAI_BASE_URL={base}/v1",
-                "export OPENAI_API_KEY=anything",
+                openai_export,
                 f"export FREELLMPOOL_BASE_URL={base}/v1",
             ]
         )
+    if agent == "opencode":
+        # The freellmpool OpenCode plugins read the proxy address from this variable.
+        client_lines.append(f"export FREELLMPOOL_PROXY_URL={base}")
     if not client_lines:
         client_lines.append("# Connect your client after the foreground server is ready.")
     lines.extend(client_lines)
@@ -377,7 +388,7 @@ def _shell_safe_setup_lines(text: str) -> list[str]:
     return lines
 
 
-def _missing_env(provider, env: dict[str, str]) -> tuple[str, ...]:
+def _missing_env(provider: Any, env: dict[str, str]) -> tuple[str, ...]:
     missing = [name for name in provider.extra_env if not env.get(name)]
     if not provider.keyless and provider.key_env and not env.get(provider.key_env):
         missing.append(provider.key_env)
@@ -398,7 +409,7 @@ def _provider_catalog_path(env: dict[str, str]) -> Path:
     return Path.home() / ".config" / "freellmpool" / "providers.toml"
 
 
-def _int_setting(value: object, default: int) -> int:
+def _int_setting(value: Any, default: int) -> int:
     try:
         return int(value)
     except (TypeError, ValueError):

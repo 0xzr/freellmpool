@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import threading
 import time
@@ -100,6 +101,34 @@ _NON_CHAT_HINTS = (
 
 _PING_MESSAGES = [{"role": "user", "content": "Reply with the single word: pong"}]
 _RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504, 520, 522, 524}
+# Wording that says the model itself is unknown or removed: "unknown model",
+# or "model" followed in the same sentence by "not found", "does not exist",
+# "removed", "deprecated" and the like. Messages about the endpoint, account,
+# plan or a parameter ("No endpoints found that match your data policy", "The
+# requested project does not exist", "invalid model parameter: top_p",
+# "temperature is not supported for this model") are not retirement evidence.
+_MODEL_GONE = re.compile(
+    r"model_not_found|model_decommissioned|not a valid model"
+    r"|\b(?:unknown|unsupported|invalid|no such) model\b(?!\s*param)"
+    r"|\bmodels?\b(?!\s*param)(?:[^.;]|\.\S)*?"  # same sentence; "1.5" is not an end
+    r"\b(?:not found|does not exist|doesn't exist|(?:been|was|is) removed|deprecated"
+    r"|decommissioned|retired|end of life|end-of-life)"
+)
+# Wording that blames the caller's data policy, plan, account, access or a
+# request parameter, or says the outage is temporary: "No endpoints found for
+# vendor/m:free that match your data policy", "Model vendor/m:free is not
+# available on this plan", "... is temporarily unavailable", "... is down for
+# maintenance, retry later", "Unsupported model settings: top_p". Such a
+# message is never retirement evidence, even when it
+# names the model or also matches _MODEL_GONE.
+_NOT_RETIREMENT = re.compile(
+    r"\bpolic(?:y|ies)\b|\bprivacy\b|\b(?:plan|subscription|tier)s?\b"
+    r"|\baccess\b|\bpermission|\bnot (?:allowed|enabled|permitted|authori[sz]ed)\b"
+    r"|\bparam|\bsettings?\b|\barguments?\b|\boptions?\b"
+    # "your account" blames the caller; "all/every/any account(s)" is global.
+    r"|(?<!\ball )(?<!\bevery )(?<!\bany )\baccounts?\b"
+    r"|\btemporar(?:y|ily)\b|\bmaintenance\b|\bretry\b|\btry again\b"
+)
 
 
 def _looks_chat(model_id: str) -> bool:
@@ -236,7 +265,7 @@ def ping_model(provider: Provider, model_name: str, env: dict, timeout: float) -
             last_err = str(exc)[:200]
             if exc.status not in _RETRYABLE_STATUS:
                 break
-        except (httpx.HTTPError, Exception) as exc:  # noqa: BLE001 — record + retry
+        except Exception as exc:  # noqa: BLE001 — record + retry
             last_status = None
             last_err = f"{type(exc).__name__}: {exc}"[:200]
         time.sleep(1.5 * (attempt + 1))
@@ -248,39 +277,39 @@ def ping_model(provider: Provider, model_name: str, env: dict, timeout: float) -
         "snippet": "",
         "attempts": attempts,
         "error": last_err,
-        "classification": _classify(last_status, last_err),
+        "classification": _classify(last_status, last_err, model_name),
     }
 
 
-def _classify(status: int | None, err: str) -> str:
-    """Bucket a failure so the caller can decide enable/disable safely."""
+def _classify(status: int | None, err: str, model: str = "") -> str:
+    """Bucket a failure so the caller can decide enable/disable safely.
+
+    Only explicit model-removal evidence is "dead": a 400/404/410/422 whose
+    message says the model is unknown or removed, or a 404/410 whose message
+    names ``model``, unless it blames a data policy, plan, access or parameter.
+    Endpoint, account, plan, parameter, rate-limit and transient failures stay
+    unconfirmed (docs/CATALOG_SENTINEL.md).
+    """
     low = err.lower()
     if status in (401, 403):
         return "auth"  # provider-level, not the model's fault
     if status == 429:
         return "rate_limited"  # transient — do NOT disable
+    names_model = bool(model) and re.search(
+        rf"(?<![\w.-]){re.escape(model.lower())}(?![\w-])", low
+    )
+    # The model's own name may contain a word such as "plan"; judge the rest.
+    reason = low.replace(model.lower(), " ") if model else low
+    # "does not exist or you do not have access to it" is the standard
+    # OpenAI-style unknown-model answer (Groq, Cerebras); its access clause is
+    # boilerplate, and a model the free key cannot reach is no use either.
+    reason = reason.replace("or you do not have access to it", " ")
     if (
-        status in (404, 410)
-        or "not found" in low
-        or "does not exist" in low
-        or "decommission" in low
-        or "end of life" in low
-        or "retired" in low
-        or "not a valid model" in low
-        or "no longer" in low
+        status in (400, 404, 410, 422)
+        and not _NOT_RETIREMENT.search(reason)
+        and (_MODEL_GONE.search(low) or (status in (404, 410) and names_model))
     ):
         return "dead"  # model gone — disable
-    if status == 400 and (
-        "model" in low
-        and (
-            "not" in low
-            or "invalid" in low
-            or "support" in low
-            or "unavailable" in low
-            or "unknown" in low
-        )
-    ):
-        return "dead"
     if status == 200 and "empty completion" in low:
         return "empty"
     if status is None:
@@ -348,7 +377,6 @@ def audit(
 
     done = 0
     total = len(tasks)
-    lock = threading.Lock()
 
     def _run(p: Provider, name: str, was_enabled: bool):
         with sems[p.id]:
@@ -361,10 +389,9 @@ def audit(
         for fut in as_completed(futs):
             pid, name, res = fut.result()
             report["providers"][pid]["models"][name] = res
-            with lock:
-                done += 1
-                if done % 20 == 0 or done == total:
-                    print(f"  pinged {done}/{total} models...", file=sys.stderr)
+            done += 1  # only this coordinating thread counts
+            if done % 20 == 0 or done == total:
+                print(f"  pinged {done}/{total} models...", file=sys.stderr)
 
     return report
 
@@ -390,9 +417,7 @@ def summarize(report: dict) -> str:
             tag = f"{pid}/{name}"
             if m["was_enabled"] and not m["ok"]:
                 cls = m.get("classification", "?")
-                if cls in ("dead",):
-                    flips_disable.append(f"{tag}  [{cls} {m['status']}] {m['error'][:80]}")
-                elif cls == "rate_limited":
+                if cls == "rate_limited":
                     rate_limited.append(tag)
                 else:
                     flips_disable.append(f"{tag}  [{cls} {m['status']}] {m['error'][:80]}")
@@ -410,8 +435,10 @@ def summarize(report: dict) -> str:
                 note = "?"
             elif pr["ok"]:
                 note = "still answers — keep"
+            elif pr.get("classification") == "dead":
+                note = "confirmed gone [dead]"
             else:
-                note = f"confirmed gone [{pr.get('classification', '?')}]"
+                note = f"unconfirmed [{pr.get('classification', '?')}] — re-ping before removing"
             removed.append(f"{pid}/{r}  ({note})")
 
     out = ["", "=== per-provider ===", *lines]

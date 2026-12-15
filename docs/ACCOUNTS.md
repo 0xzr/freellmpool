@@ -2,13 +2,14 @@
 
 `freellmpool` is only as good as the free tiers you plug into it. Many providers
 below offer a cardless free tier, but requirements can change. Cerebras now
-offers finite trial credit rather than recurring free capacity, and Vercel can
-require customer/card verification even for a zero-price route. You don't need
+offers finite trial credit rather than recurring free capacity, Vercel can
+require customer/card verification even for a zero-price route, Mistral's free
+mode no longer includes API usage, and Hugging Face gives free accounts no
+monthly inference credit. You don't need
 every provider — even **one** key gets you going. Start with Groq, then add
-Gemini or another provider for failover.
+OpenRouter or another provider for failover.
 
-> **No keys at all?** **Pollinations**, **OVHcloud**, and **Kilo Gateway** expose
-> keyless routes, and **LLM7** works without a key. Therefore
+> **No keys at all?** **OVHcloud** and **Kilo Gateway** expose keyless routes, and **LLM7** works without a key. Therefore
 > `freellmpool ask "hi"` can answer after installation while at least one enabled
 > keyless route is available. The credentials below can add routes, capacity,
 > and failover; their eligibility and terms differ by provider.
@@ -33,15 +34,19 @@ Compose will explicitly load it.
    The same key also powers free **audio transcription** (Whisper) via
    `/v1/audio/transcriptions`.
 
-### Cerebras — *finite $5 trial credit*
+### Cerebras — *finite $5 trial credit, payment method required*
 1. Go to <https://cloud.cerebras.ai> and sign in.
 2. Open **API Keys** → **Generate key**, copy it (`csk-...`).
 3. `export CEREBRAS_API_KEY=csk-...`
 
 The two currently documented Cerebras models are available only when explicitly
-pinned. They are not automatic recurring-free capacity. See Cerebras'
-[model list](https://inference-docs.cerebras.ai/models/overview) and
-[pricing](https://www.cerebras.ai/pricing) before using the trial.
+pinned. They are not automatic recurring-free capacity. Cerebras'
+[pricing page](https://www.cerebras.ai/pricing) says the one-time $5 promotional
+credit requires a valid payment method on the account, expires 30 days after
+activation, and pauses API access when it is exhausted unless you buy credit; a
+key without that credit answers HTTP 402. See Cerebras'
+[model list](https://inference-docs.cerebras.ai/models/overview) before using
+the trial.
 
 That's enough to start. Run `freellmpool ask "hello"`.
 
@@ -52,6 +57,13 @@ That's enough to start. Run `freellmpool ask "hello"`.
 ### OpenRouter — *many `:free` models*
 1. <https://openrouter.ai/keys> → sign in → **Create Key**.
 2. `export OPENROUTER_API_KEY=sk-or-...`
+
+   Without purchased credit, `:free` models are limited to 20 requests/minute and
+   50 requests/day across the whole account; buying at least $10 of credit once
+   raises the daily cap to 1,000 ([limits](https://openrouter.ai/docs/api-reference/limits)).
+   The catalog's `rpd` hints use the 50/day floor. OpenRouter also retires `:free`
+   variants often (36 cataloged ids had dropped out of its listing by 2026-12-15),
+   so expect pins to age.
 
 ### Requesty (*200 free-model requests/day, no card*)
 1. <https://app.requesty.ai/api-keys> → sign in → create a key.
@@ -66,41 +78,85 @@ That's enough to start. Run `freellmpool ask "hello"`.
    limit on the key from the Requesty API Keys page, so a repriced route cannot
    bill you more than you allow.
 
-### Google Gemini (AI Studio) — *generous free tier*
+### Google Gemini (AI Studio) — *free tier on selected models*
 1. <https://aistudio.google.com/apikey> → **Create API key**.
 2. `export GEMINI_API_KEY=...`
 
-### Mistral — *free tier*
+   Google's [pricing page](https://aistudio.google.com/docs/pricing) currently lists
+   a free tier for `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`,
+   `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-3-flash-preview`, and
+   `gemini-2.5-flash-lite`. `gemini-2.5-flash` was scheduled to shut down on
+   2026-12-01 ([deprecations](https://aistudio.google.com/docs/deprecations)), so
+   the catalog disables it. The refresh had no Gemini key, so every Gemini route
+   is disabled and pin-only until a credentialed canary passes.
+
+### Mistral — *API access is no longer free*
 1. <https://console.mistral.ai/api-keys> → **Create new key**.
 2. `export MISTRAL_API_KEY=...`
 
-   Free-mode monthly usage is account- and model-specific; check the current
-   **Limits** page rather than treating catalog RPD hints as an entitlement.
-   Labs models are experimental, and disabled/pin-only lifecycle entries are
-   excluded from automatic routing.
-
-   Also gives free **audio transcription** (Voxtral) — a failover for Groq's
-   Whisper on `/v1/audio/transcriptions`.
+   Mistral's [plan tiers page](https://docs.mistral.ai/deployment/ai-studio/tier)
+   says free mode has no API usage: model requests made with the key fail with
+   HTTP 402 (code 2314) until you enable pay-as-you-go with prepaid credits or
+   move to a plan with API access. Every Mistral route (chat, embeddings, and
+   Voxtral transcription) returned that 402 in the 2026-12-15 refresh, so freellmpool
+   disables them all. The rows stay in the catalog and remain pinnable if your key
+   does have API access; enabling them again is a catalog change, not a config
+   option. Do not add credit just to use the pool.
 
 ### Cohere — *free trial keys*
 1. <https://dashboard.cohere.com/api-keys> → copy your **Trial key**.
 2. `export COHERE_API_KEY=...`
 
-### SambaNova — *free tier*
+   Trial keys are limited to 1,000 API calls a month in total and 20 requests/minute
+   per chat model ([rate limits](https://docs.cohere.com/docs/rate-limits)). The cap is
+   per key, not per model, so the catalog sets no per-route `rpd` hint; a key that
+   has used its month answers 429 on every route.
+
+### SambaNova — *free tier, two models*
 1. <https://cloud.sambanova.ai/apis> → **Generate API key**.
 2. `export SAMBANOVA_API_KEY=...`
 
-### NVIDIA NIM — *free credits, huge catalog*
+   The [rate-limit page](https://docs.sambanova.ai/docs/en/models/rate-limits) lists
+   a Free tier of `gpt-oss-120b` and `gemma-4-31B-it` at 20 requests/minute, 20
+   requests/day, and 200,000 tokens/day, applied only while no payment method is
+   linked to the account. The catalog keeps every SambaNova route disabled: the
+   2026-12-15 refresh key was rejected (HTTP 401), so neither route could be probed.
+
+### NVIDIA NIM — *free credits, smaller catalog*
 1. <https://build.nvidia.com> → sign in → pick a model → **Get API Key**.
 2. `export NVIDIA_API_KEY=nvapi-...`
+
+   NVIDIA has retired most of its hosted catalog: 95 of the 102 cataloged ids answer
+   HTTP 410 (with an end-of-life date) or 404 in the 2026-12-15 refresh. For the models it
+   still lists, NVIDIA returned HTTP 403 "Authorization failed", the same body it returns
+   for a deliberately invalid key, so a 403 there means the key lacks access (or has
+   expired), not that the model is gone.
 
 ### Z.ai / Zhipu GLM — *free GLM flash models*
 1. <https://z.ai> → sign in → API keys.
 2. `export ZHIPU_API_KEY=...`
 
+   Only `GLM-4.7-Flash` and `GLM-4.5-Flash` (plus the vision model `GLM-4.6V-Flash`)
+   are priced at zero on the [pricing page](https://docs.z.ai/guides/overview/pricing);
+   the other GLM ids in Z.ai's model list are paid, so freellmpool does not route to them.
+
 ### Ollama Cloud — *free tier*
 1. <https://ollama.com/settings/keys> → **Create key**.
 2. `export OLLAMA_API_KEY=...`
+
+   As of 2026-12-15 the refresh key answered HTTP 402 ("add usage credits") on
+   every current model, so treat Ollama's free usage as account-dependent.
+
+### Hugging Face router — *no free monthly credit*
+1. <https://huggingface.co/settings/tokens> → create a fine-grained token with
+   permission to call Inference Providers.
+2. `export HF_TOKEN=hf_...`
+
+   Free accounts receive **no** monthly inference credit; PRO accounts receive
+   $2/month and Team/Enterprise organizations $2 per seat, and everyone can buy
+   credit ([pricing](https://huggingface.co/docs/inference-providers/pricing)). Without
+   credit the router answers HTTP 402. freellmpool keeps its Hugging Face routes enabled
+   for accounts that do have credit; a free account will see 402 on all of them.
 
 ### Aion Labs — *20K free tokens/day, no card*
 1. <https://api.aionlabs.ai> → create an account and API key.
@@ -177,7 +233,8 @@ That's enough to start. Run `freellmpool ask "hello"`.
    provider unsuitable for some users or regions.
 
 ### Pollinations, OVHcloud, Kilo Gateway & LLM7 — *no signup needed*
-Nothing to do — Pollinations, OVHcloud, and Kilo Gateway are anonymous, and LLM7
+Nothing to do — OVHcloud and Kilo Gateway are anonymous (Pollinations is too, but
+its routes are disabled while its endpoint is broken), and LLM7
 works without a key. For higher LLM7 limits you can optionally grab a token at
 <https://token.llm7.io> and `export LLM7_API_KEY=...`.
 
@@ -187,7 +244,14 @@ confidential data through Kilo models (`kilo/…`).
 
 **OpenCode Zen** is cataloged as a keyless OpenAI-compatible gateway, but its
 routes are disabled by default pending explicit opt-in and provider policy
-review. Treat it like other anonymous routes: not for confidential prompts.
+review. Treat it like other anonymous routes: not for confidential prompts. Its
+[docs](https://opencode.ai/docs/zen) now say free chat models require OpenCode, and
+anonymous requests from other clients answered HTTP 429 "Free usage limit reached"
+in the 2026-12-15 refresh.
+
+**Pollinations'** legacy anonymous endpoint (`text.pollinations.ai`) answered HTTP
+400 for every selector on 2026-12-15, so its routes are disabled until it recovers;
+the newer `gen.pollinations.ai` API needs a key that freellmpool does not catalog.
 
 ### Cloudflare Workers AI — *needs two values*
 1. Account ID: Cloudflare dashboard → **Workers & Pages** (right sidebar shows

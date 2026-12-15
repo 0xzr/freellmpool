@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Run OpenCode agentically on free LLM models — long sessions without stalls</title>
-<meta name="description" content="Run OpenCode through freellmpool's 178 enabled chat routes across 23 cataloged provider groups, with strongest-tier routing, long timeouts, failover, and an embedded TUI dashboard.">
+<meta name="description" content="Run OpenCode through freellmpool's 115 enabled chat routes across 23 cataloged provider groups, with strongest-tier routing, long timeouts, failover, and an embedded TUI dashboard.">
 <link rel="canonical" href="https://0xzr.github.io/freellmpool/run-opencode-on-free-models.html">
 <meta property="og:title" content="Run OpenCode agentically on strong free LLMs">
 <meta property="og:description" content="Strongest-tier agent routing, long stream timeouts, automatic failover, and a live dashboard for sustained OpenCode sessions.">
@@ -42,13 +42,13 @@
 free LLM tiers — no API bill — by pointing it at a local proxy that speaks the OpenAI API. The
     open-source tool <a href="https://github.com/0xzr/freellmpool">freellmpool</a> is that proxy. It catalogs
     23 provider groups spanning recurring free tiers, keyless endpoints, finite trials, pin-only routes, and
-    disabled candidates (178 enabled chat routes), and automatically fails over only across enabled routes you
+    disabled candidates (115 enabled chat routes), and automatically fails over only across enabled routes you
     can access. It can start without provider credentials when an enabled keyless route is available. It also
     ships an OpenCode plugin with a <strong>live dashboard, quality
 routing, and usage tools</strong> built in.</strong></p>
 
-<div class="note"><strong>Release status:</strong> Latest release: 0.13.0. GitHub and PyPI include
-<code>spread</code> routing and the operations APIs described below. Repository-local OpenCode plugin sources are included in 0.12.0 with registry-readiness hardening and corrected defaults.</div>
+<div class="note"><strong>Release status:</strong> Latest release: 0.14.0. GitHub and PyPI include
+<code>spread</code> routing and the operations APIs described below. The repository-local OpenCode plugins target OpenCode v2 from 0.14.0; OpenCode v1 users can keep the v0.13.0 plugins.</div>
 
 <h2>1. Install the release, then start the proxy</h2>
 <pre><code>python -m pip install freellmpool
@@ -63,10 +63,10 @@ freellmpool provider and set it as your model. The routing aliases let you pick 
 routed:</p>
 <pre><code>{
   "model": "freellmpool/agent",
-  "provider": {
+  "providers": {
     "freellmpool": {
-      "npm": "@ai-sdk/openai-compatible",
-      "options": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
         "baseURL": "http://localhost:8080/v1",
         "apiKey": "{env:FREELLMPOOL_PROXY_KEY}",
         "headerTimeout": 600000,
@@ -166,7 +166,7 @@ for local and custom models. You're using the LLM providers' own free tiers; don
 <code>freellmpool_status</code> tool, or curl the proxy's <code>/status</code> endpoint.</p>
 
 <p class="meta">Part of <a href="https://github.com/0xzr/freellmpool">freellmpool</a> (MIT, free, open
-source). Updated 2026-08-29.</p>
+source). Updated 2026-12-15.</p>
 
 </div>
 <script type="application/ld+json">{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "freellmpool", "item": "https://0xzr.github.io/freellmpool/"}, {"@type": "ListItem", "position": 2, "name": "How to run OpenCode on free LLM models", "item": "https://0xzr.github.io/freellmpool/run-opencode-on-free-models.html"}]}</script>

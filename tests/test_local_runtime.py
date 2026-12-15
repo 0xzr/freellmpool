@@ -959,7 +959,7 @@ def test_cli_discover_is_preview_only_and_import_requires_affirmation(
     assert main(["local", "import", "--name", "lm_studio", "--yes"]) == 0
     out = capsys.readouterr().out
     assert "pin-only" in out
-    assert "freellmpool ask --providers local_lm_studio --model qwen-local hello" in out
+    assert "freellmpool ask --model local_lm_studio/qwen-local hello" in out
     assert "freellmpool local remove local_lm_studio --yes" in out
     assert path.exists()
 
@@ -986,10 +986,8 @@ def test_cli_import_shell_quotes_the_example_command(
         [
             "freellmpool",
             "ask",
-            "--providers",
-            runtime.provider_id,
             "--model",
-            model,
+            f"{runtime.provider_id}/{model}",
             "hello",
         ]
     )
@@ -1050,3 +1048,26 @@ def test_cli_remove_sanitizes_catalog_filesystem_failures(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "local catalog update failed (OSError)" in captured.err
     assert secret not in captured.out + captured.err
+
+
+@pytest.mark.parametrize(
+    "existing",
+    (
+        "provider = []\n",
+        "[provider]\nid = 'other'\nadapter = 'openai'\n",
+        "provider = 'nope'\n",
+    ),
+)
+def test_import_refuses_a_catalog_layout_it_cannot_append_to(tmp_path, existing):
+    path = tmp_path / "providers.toml"
+    path.write_text(existing, encoding="utf-8")
+    runtime = LocalRuntime(
+        provider_id="local_lm_studio",
+        label="LM Studio",
+        base_url="http://127.0.0.1:1234/v1",
+        models=("qwen-local",),
+    )
+
+    with pytest.raises(ValueError, match="refusing import"):
+        import_runtime(runtime, path=path)
+    assert path.read_text(encoding="utf-8") == existing

@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 _CLIENT_KINDS = ("openai", "anthropic", "mcp", "shell")
@@ -26,6 +26,23 @@ CostClass = Literal["free", "metered", "paid"]
 DoctorStatus = Literal["ok", "warn", "fail"]
 
 _DEFAULT_PROXY = "http://localhost:8080"
+# Shell value for a client key: the proxy key when FREELLMPOOL_PROXY_KEY holds it
+# (proxy authentication on), otherwise any placeholder the proxy ignores.
+_SHELL_PROXY_KEY = '"${FREELLMPOOL_PROXY_KEY:-anything}"'
+_TAILNET_AGENT = "Tailnet remote agent"
+
+
+def _tailnet_agent_snippet(origin: str) -> str:
+    """Shell setup that points a remote agent at the Tailnet proxy at ``origin``."""
+    parts = urlsplit(origin)
+    exports = f"export OPENAI_BASE_URL={origin}/v1\nexport OPENAI_API_KEY={_SHELL_PROXY_KEY}"
+    if parts.scheme == "https":  # `tailnet connect` prints http:// URLs only
+        return "# On the agent machine, point at the Tailnet proxy:\n" + exports
+    return (
+        "# On the agent machine, point at the Tailnet proxy\n"
+        f"# (`freellmpool tailnet connect {parts.hostname} --port {parts.port or 80}`"
+        " prints the full setup):\n" + exports
+    )
 
 
 @dataclass(frozen=True)
@@ -112,11 +129,12 @@ _PROFILES: tuple[Profile, ...] = (
                 {
                     "$schema": "https://opencode.ai/config.json",
                     "model": "freellmpool/agent",
-                    "provider": {
+                    # OpenCode v2 provider shape, as integrations/opencode documents it.
+                    "providers": {
                         "freellmpool": {
                             "name": "freellmpool (free pool)",
-                            "npm": "@ai-sdk/openai-compatible",
-                            "options": {
+                            "package": "@opencode/ai/providers/openai-compatible",
+                            "settings": {
                                 "baseURL": f"{_DEFAULT_PROXY}/v1",
                                 "apiKey": "{env:FREELLMPOOL_PROXY_KEY}",
                                 "headerTimeout": 600_000,
@@ -138,7 +156,9 @@ _PROFILES: tuple[Profile, ...] = (
             ),
             "env exports": (
                 f"export OPENAI_BASE_URL={_DEFAULT_PROXY}/v1\n"
-                "export OPENAI_API_KEY=anything   # ignored by freellmpool"
+                f"export OPENAI_API_KEY={_SHELL_PROXY_KEY}\n"
+                "# the freellmpool OpenCode plugins read the proxy address from here\n"
+                f"export FREELLMPOOL_PROXY_URL={_DEFAULT_PROXY}"
             ),
         },
         doctor_checks=[
@@ -193,7 +213,7 @@ _PROFILES: tuple[Profile, ...] = (
         config_snippets={
             "shell": (
                 f"export OPENAI_BASE_URL={_DEFAULT_PROXY}/v1\n"
-                "export OPENAI_API_KEY=anything\n"
+                f"export OPENAI_API_KEY={_SHELL_PROXY_KEY}\n"
                 "codex --config model_provider=openai"
             ),
             "~/.codex/config.toml": (
@@ -305,9 +325,9 @@ _PROFILES: tuple[Profile, ...] = (
         },
         config_snippets={
             "shell": (
-                "export ANTHROPIC_BASE_URL=http://localhost:8080\n"
-                "export ANTHROPIC_AUTH_TOKEN=dummy\n"
-                "export ANTHROPIC_API_KEY=dummy\n"
+                f"export ANTHROPIC_BASE_URL={_DEFAULT_PROXY}\n"
+                f"export ANTHROPIC_AUTH_TOKEN={_SHELL_PROXY_KEY}\n"
+                f"export ANTHROPIC_API_KEY={_SHELL_PROXY_KEY}\n"
                 "export ANTHROPIC_MODEL=auto\n"
                 "export ANTHROPIC_SMALL_FAST_MODEL=auto\n"
                 "export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1\n"
@@ -338,8 +358,8 @@ _PROFILES: tuple[Profile, ...] = (
         },
         config_snippets={
             "shell": (
-                "export OPENAI_API_BASE=http://localhost:8080/v1\n"
-                "export OPENAI_API_KEY=anything\n"
+                f"export OPENAI_API_BASE={_DEFAULT_PROXY}/v1\n"
+                f"export OPENAI_API_KEY={_SHELL_PROXY_KEY}\n"
                 "aider --model openai/auto"
             ),
         },
@@ -387,12 +407,7 @@ _PROFILES: tuple[Profile, ...] = (
                 "    command: claude\n"
                 "    # user-owned paid tool; configure your own Anthropic key"
             ),
-            "Tailnet remote agent": (
-                "# On the agent machine, point at the Tailnet proxy:\n"
-                "# (run `freellmpool tailnet connect <host> --port 8080` on the client)\n"
-                "export OPENAI_BASE_URL=http://<tailnet-host>:8080/v1\n"
-                "export OPENAI_API_KEY=<proxy-key-from-server>"
-            ),
+            _TAILNET_AGENT: _tailnet_agent_snippet("http://<tailnet-host>:8080"),
         },
         doctor_checks=[
             DoctorCheck("binary", "freellmpool CLI", "freellmpool"),
@@ -506,10 +521,11 @@ def render_profile(profile: Profile) -> str:
 def render_profile_quickstart(profile: Profile) -> str:
     """Render the concise copy-paste block used by ``freellmpool code <agent>``."""
     lines = [f"Wire {profile.label} to free models via freellmpool:\n"]
+    port = urlsplit(profile.base_url).port or 8080
     lines.extend(
         (
             "  Terminal 1 — keep the proxy running:",
-            "    freellmpool proxy --port 8080",
+            f"    freellmpool proxy --port {port}",
             "",
             "  Terminal 2 — configure and launch the client:",
         )
@@ -570,17 +586,28 @@ def _root_base_url(base_url: str) -> str:
 
 
 def profile_with_base_url(profile: Profile, base_url: str) -> Profile:
-    """Return ``profile`` with its proxy base URL and URL checks overridden."""
+    """Return ``profile`` with its proxy base URL, config snippets and URL checks
+    pointed at ``base_url`` instead of the default local proxy."""
     root = _root_base_url(base_url)
     if profile.client_kind in {"openai", "mcp"}:
         profile_base = f"{root}/v1"
     else:
         profile_base = root
+    snippets = {
+        label: (
+            _tailnet_agent_snippet(root)
+            if label == _TAILNET_AGENT
+            else snippet.replace(_DEFAULT_PROXY, root)
+        )
+        for label, snippet in profile.config_snippets.items()
+    }
     checks = tuple(
         replace(check, target=root) if check.kind == "url" else check
         for check in profile.doctor_checks
     )
-    return replace(profile, base_url=profile_base, doctor_checks=checks)
+    return replace(
+        profile, base_url=profile_base, config_snippets=snippets, doctor_checks=checks
+    )
 
 
 def render_doctor_plan(profile: Profile) -> str:
@@ -597,7 +624,7 @@ def render_doctor_plan(profile: Profile) -> str:
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Keep a configured proxy token on the exact endpoint the user selected."""
 
-    def redirect_request(self, *args, **kwargs):  # noqa: D102
+    def redirect_request(self, *args: Any, **kwargs: Any) -> Any:  # noqa: D102
         return None
 
 
@@ -613,7 +640,7 @@ def run_doctor_check(
     check: DoctorCheck,
     *,
     timeout: float = 2.0,
-    opener=None,
+    opener: Any = None,
     env: Mapping[str, str] | None = None,
     proxy_key: str | None = None,
 ) -> tuple[DoctorStatus, str]:
@@ -662,14 +689,13 @@ def run_doctor_check(
                 return "ok", f"reachable ({status}{suffix})"
             return "fail", f"unexpected HTTP {status}"
         except urllib.error.HTTPError as exc:
-            if proxy_key:
-                if exc.code in {401, 403}:
-                    return "fail", f"configured authentication rejected (HTTP {exc.code})"
-                return "fail", f"responded HTTP {exc.code}"
             if exc.code in {401, 403}:
+                if proxy_key:
+                    return "fail", f"configured authentication rejected (HTTP {exc.code})"
                 return "warn", f"reachable; authentication unverified (HTTP {exc.code})"
             # A minimal POST may be rejected before a provider call while still
-            # proving that the expected proxy route is present.
+            # proving that the expected proxy route is present. The proxy checks
+            # its key first, so with a configured key this 400 also means accepted.
             if check.method == "POST" and exc.code == 400:
                 return "ok", "reachable (HTTP 400 rejected minimal probe)"
             return "fail", f"responded HTTP {exc.code}"
@@ -685,7 +711,7 @@ def run_doctor(
     profile: Profile,
     *,
     timeout: float = 2.0,
-    opener=None,
+    opener: Any = None,
     env: Mapping[str, str] | None = None,
     proxy_key: str | None = None,
 ) -> tuple[int, list[str]]:

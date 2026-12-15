@@ -8,6 +8,8 @@ never persisted.
 from __future__ import annotations
 
 import contextlib
+import copy
+import functools
 import hashlib
 import json
 import os
@@ -22,6 +24,8 @@ from .errors import ProviderHTTPError
 from .models import Provider, Reply
 
 if TYPE_CHECKING:
+    from .client import HTTPResult
+    from .quota import QuotaStore
     from .router import Target
 
 try:  # pragma: no cover - Windows fallback
@@ -102,10 +106,21 @@ def default_conformance_path(env: Mapping[str, str] | None = None) -> Path:
     return Path.home() / ".config" / "freellmpool" / "conformance.json"
 
 
-def target_fingerprint(provider: Provider, model: str) -> str:
-    """Stable identity used to invalidate evidence after adapter/model endpoint changes."""
+def target_fingerprint(
+    provider: Provider, model: str, *, env: dict[str, str] | None = None
+) -> str:
+    """Stable identity used to invalidate evidence after adapter/model endpoint changes.
 
-    value = "\0".join((provider.id, provider.adapter, provider.base_url, model))
+    With ``env`` it hashes the URL requests really go to (Cloudflare's account id
+    filled in), so one account's evidence is not reused for another.
+    """
+
+    base_url = provider.base_url
+    if env is not None:
+        from .client import effective_base_url
+
+        base_url = effective_base_url(provider, env)
+    value = "\0".join((provider.id, provider.adapter, base_url, model))
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
@@ -120,7 +135,7 @@ def _clean_feature(value: object) -> dict[str, Any] | None:
     classification = value.get("classification")
     verified_at = value.get("verified_at")
     count = value.get("verification_count")
-    if status not in STATUSES:
+    if not isinstance(status, str) or status not in STATUSES:
         return None
     if not isinstance(classification, str) or not _SAFE_CLASSIFICATION.fullmatch(classification):
         return None
@@ -185,25 +200,45 @@ def _target_recency(value: object) -> str:
 
 
 class ConformanceStore:
-    """Small JSON-backed feature evidence store shared by CLI, router, and proxy."""
+    """Small JSON-backed feature evidence store shared by CLI, router, and proxy.
 
-    def __init__(self, path: Path | str | None = None):
-        self.path = Path(path) if path is not None else default_conformance_path()
+    ``env`` is the environment requests are sent with; evidence is recorded and
+    read under the endpoint it resolves to (see :func:`target_fingerprint`).
+    """
+
+    def __init__(self, path: Path | str | None = None, *, env: dict[str, str] | None = None):
+        self.path = Path(path) if path is not None else default_conformance_path(env)
+        self.env = env
         self._lock = threading.Lock()
 
-    def _load(self) -> dict[str, Any]:
+    def bound_to(self, env: dict[str, str]) -> ConformanceStore:
+        """This store reading and recording under ``env``'s endpoints.
+
+        A store made without ``env`` comes back as a copy sharing its file and
+        lock, so binding it for one pool leaves it unchanged for any other.
+        """
+        if self.env is not None:
+            return self
+        bound = copy.copy(self)
+        bound.env = env
+        return bound
+
+    def _load(self, *, for_write: bool = False) -> dict[str, Any]:
+        """Missing or malformed state reads as empty. A failed read does too,
+        except ``for_write``: then it raises, so a save never replaces
+        evidence that could not be read."""
         try:
             if self.path.stat().st_size > _MAX_BYTES:
                 return _empty_state()
             with self.path.open("r", encoding="utf-8") as handle:
                 return _clean_state(json.load(handle))
-        except (
-            FileNotFoundError,
-            OSError,
-            ValueError,
-            json.JSONDecodeError,
-            RecursionError,
-        ):
+        except FileNotFoundError:
+            return _empty_state()
+        except OSError:
+            if for_write:
+                raise
+            return _empty_state()
+        except (ValueError, RecursionError):  # JSONDecodeError, bad UTF-8
             return _empty_state()
 
     @contextlib.contextmanager
@@ -278,10 +313,10 @@ class ConformanceStore:
             raise ValueError("invalid conformance timestamp")
         key = f"{provider.id}/{model}"
         with self._lock, self._file_lock():
-            state = self._load()
+            state = self._load(for_write=True)
             targets = state["targets"]
             raw = targets.get(key)
-            fingerprint = target_fingerprint(provider, model)
+            fingerprint = target_fingerprint(provider, model, env=self.env)
             if not isinstance(raw, dict) or raw.get("fingerprint") != fingerprint:
                 if key not in targets and len(targets) >= _MAX_TARGETS:
                     oldest = min(
@@ -322,7 +357,8 @@ class ConformanceStore:
         if not isinstance(raw_targets, Mapping):
             return {}
         raw = raw_targets.get(f"{provider.id}/{model}")
-        if not isinstance(raw, dict) or raw.get("fingerprint") != target_fingerprint(provider, model):
+        fingerprint = target_fingerprint(provider, model, env=self.env)
+        if not isinstance(raw, dict) or raw.get("fingerprint") != fingerprint:
             return {}
         return {name: dict(row) for name, row in raw.get("features", {}).items()}
 
@@ -336,6 +372,30 @@ class ConformanceStore:
     ) -> bool:
         evidence = self.evidence(provider, model, snapshot=snapshot)
         return all(evidence.get(feature, {}).get("status") == STATUS_PASS for feature in features)
+
+    def eligible_targets(
+        self,
+        targets: Iterable[Target],
+        features: Iterable[str],
+    ) -> list[Target]:
+        """Targets not recorded as rejecting any required feature.
+
+        Only an ``unsupported`` canary result (the provider refused the feature) is
+        disqualifying. Targets without evidence stay eligible so a fresh install can
+        still route tool, streaming and agent traffic; ordinary failover moves past a
+        provider that turns out not to support the request.
+        """
+        wanted = frozenset(features)
+        if not wanted:
+            return list(targets)
+        snapshot = self.snapshot()
+        eligible = []
+        for target in targets:
+            evidence = self.evidence(target.provider, target.model, snapshot=snapshot)
+            if any(evidence.get(name, {}).get("status") == STATUS_UNSUPPORTED for name in wanted):
+                continue
+            eligible.append(target)
+        return eligible
 
     def verified_targets(
         self,
@@ -473,6 +533,15 @@ def _canary_status(classification: str) -> str:
     return STATUS_FAIL
 
 
+def _single_attempt_post(
+    url: str, headers: dict[str, Any], json_body: dict[str, Any], timeout: float
+) -> HTTPResult:
+    """The built-in transport without its retry, so a canary is one request."""
+    from .client import default_post
+
+    return default_post(url, headers, json_body, timeout, max_attempts=1)
+
+
 def run_target_canaries(
     provider: Provider,
     model: str,
@@ -482,12 +551,16 @@ def run_target_canaries(
     timeout: float = 20.0,
     call_fn: Callable[..., Reply] | None = None,
     stream_fn: Callable[..., Iterable[str]] | None = None,
+    quota: QuotaStore | None = None,
 ) -> dict[str, dict[str, str]]:
     """Run a deterministic, quota-bounded feature matrix for one exact target.
 
     Each selected feature performs at most one provider call with at most 16 output
     tokens. Inputs are module constants only. Returned rows contain no response,
-    exception, credential, prompt, repository, or user content.
+    exception, credential, prompt, repository, or user content. Each answer is
+    counted in ``quota`` as a routed request is, even one that fails validation,
+    and the matrix stops (leaving the remaining features out of the result) once
+    the target's declared daily allowance is used up.
     """
 
     selected = tuple(features)
@@ -502,11 +575,29 @@ def run_target_canaries(
     if call_fn is None or stream_fn is None:
         from . import client
 
-        call_fn = call_fn or client.call
-        stream_fn = stream_fn or client.stream_call
+        # The default transport retries a 503; keep the one-request-per-feature
+        # bound. Injected callables keep their own transport.
+        call_fn = call_fn or functools.partial(client.call, post=_single_attempt_post)
+        # A canary's budget stays exact (no reasoning floor) on the built-in
+        # stream; an injected stream callable keeps its own signature.
+        stream_fn = stream_fn or functools.partial(client.stream_call, enforce_thinking_floor=False)
     api_key = provider.api_key(env)
+    target = None
+    if quota is not None:
+        from .mode import target_remaining
+        from .router import Target
+
+        rpd = next((m.rpd for m in provider.models if m.name == model), 0)
+        target = Target(provider, model, rpd)
     results: dict[str, dict[str, str]] = {}
     for feature in selected:
+        if target is not None and quota is not None:
+            # A run must not overspend a declared daily allowance either: stop
+            # once it is used up. Skipped features get no result, so earlier
+            # evidence for them is kept.
+            if target_remaining(target, quota.snapshot()) == 0:
+                break
+        answered = False
         try:
             if feature == FEATURE_STREAMING:
                 chunks = list(
@@ -521,6 +612,7 @@ def run_target_canaries(
                         timeout=bounded_timeout,
                     )
                 )
+                answered = True
                 classification = validate_canary_result(feature, chunks)
             else:
                 messages: list[dict[str, Any]]
@@ -590,6 +682,7 @@ def run_target_canaries(
                     enforce_thinking_floor=False,
                     **call_kwargs,
                 )
+                answered = True
                 if feature == FEATURE_RESPONSES:
                     framed = _to_responses_object(reply)
                     content = framed.get("output", [{}])[0].get("content", [{}])[0].get("text", "")
@@ -611,6 +704,8 @@ def run_target_canaries(
                 classification = validate_canary_result(feature, reply)
         except Exception as exc:  # noqa: BLE001 - every feature result remains advisory
             classification = classify_canary_exception(exc)
+        if answered and quota is not None:
+            quota.record(provider.id, model)
         results[feature] = {
             "status": _canary_status(classification),
             "classification": classification,

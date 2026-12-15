@@ -195,6 +195,46 @@ def test_stream_rejects_clean_truncation_without_done_marker():
         next(stream)
 
 
+def _stream_lines(*lines):
+    def stream_post(url, headers, body, timeout):
+        return 200, iter(lines)
+
+    return C.stream_call(
+        P,
+        "zai-glm-4.7",
+        [{"role": "user", "content": "hi"}],
+        api_key="k",
+        env={},
+        stream_post=stream_post,
+    )
+
+
+def test_stream_skips_non_object_and_odd_shaped_events():
+    stream = _stream_lines(
+        "data: 1",
+        'data: "keep-alive"',
+        "data: []",
+        'data: {"choices":["x"]}',
+        'data: {"choices":[{"delta":"text"}]}',
+        'data: {"choices":[{"delta":{"content":7}}]}',
+        'data: {"choices":[{"delta":{"content":"ok"}}]}',
+        "data: [DONE]",
+    )
+    assert list(stream) == ["ok"]
+
+
+def test_stream_error_event_is_not_returned_as_a_complete_answer():
+    stream = _stream_lines(
+        'data: {"choices":[{"delta":{"content":"partial"}}]}',
+        'data: {"error":{"message":"provider overloaded","code":502}}',
+        "data: [DONE]",
+    )
+    assert next(stream) == "partial"
+    with pytest.raises(ProviderHTTPError, match="provider overloaded") as exc_info:
+        next(stream)
+    assert exc_info.value.retryable
+
+
 def test_tools_forwarded_and_tool_calls_preserved():
     tc = [{"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]
     seen = {}
@@ -488,3 +528,103 @@ def test_client_singleton_under_concurrency():
     for x in threads:
         x.join()
     assert len({id(r) for r in results}) == 1  # all threads got the same client
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        ({"prompt_tokens": "5", "completion_tokens": 2}, (5, 2)),
+        ({"prompt_tokens": -1, "completion_tokens": None}, (None, None)),
+        ({"prompt_tokens": True, "completion_tokens": 3.0}, (None, 3)),
+        ([1, 2], (None, None)),
+    ],
+)
+def test_usage_counters_are_normalized(usage, expected):
+    body = {"choices": [{"message": {"content": "hi"}}], "usage": usage}
+    reply = C._openai_reply(P, "m", body)
+    assert (reply.prompt_tokens, reply.completion_tokens) == expected
+
+
+def test_gemini_contents_send_inline_images_and_refuse_remote_ones():
+    _, contents = C._to_gemini_contents(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "what is this?"},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUJD"}},
+                ],
+            }
+        ]
+    )
+    assert contents[0]["parts"] == [
+        {"text": "what is this?"},
+        {"inline_data": {"mime_type": "image/jpeg", "data": "QUJD"}},
+    ]
+    with pytest.raises(ProviderHTTPError) as exc_info:
+        C._to_gemini_contents(
+            [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://x/y.png"}}]}]
+        )
+    assert not exc_info.value.retryable
+    with pytest.raises(ProviderHTTPError):  # an image part with no URL is not skipped
+        C._to_gemini_contents([{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}])
+    # Plain text is unchanged, including an empty string.
+    assert C._to_gemini_contents([{"role": "user", "content": ""}])[1][0]["parts"] == [{"text": ""}]
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        'data: {"error": {}}',
+        'data: {"choices":[{"delta":{},"finish_reason":"error"}]}',
+        'data: {"choices":[{"delta":{},"error":{"message":"overloaded"}}]}',
+    ],
+)
+def test_stream_error_events_fail_even_when_empty_or_choice_level(event):
+    with pytest.raises(ProviderHTTPError, match="upstream stream error"):
+        list(_stream_lines('data: {"choices":[{"delta":{"content":"part"}}]}', event, "data: [DONE]"))
+
+
+@pytest.mark.parametrize("raw", ["²", "9" * 4301, "12a", " 42 "])
+def test_token_count_never_raises_on_digit_like_strings(raw):
+    assert C._token_count(raw) == (42 if raw == " 42 " else None)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"choices": [{"message": {"content": "partial"}, "finish_reason": "error"}]},
+        {"choices": [{"message": {"content": "partial"}, "error": {"message": "boom"}}]},
+        {"choices": [{"message": {"content": "partial"}}], "error": {"message": "boom"}},
+    ],
+)
+def test_buffered_reply_with_an_explicit_error_is_a_retryable_failure(body):
+    provider = Provider(
+        id="p", label="P", adapter="openai", base_url="https://p.test/v1", auth="none", models=()
+    )
+    with pytest.raises(ProviderHTTPError) as exc_info:
+        C._openai_reply(provider, "m", body)
+    assert exc_info.value.retryable
+
+
+def test_buffered_reply_with_a_null_error_field_is_fine():
+    provider = Provider(
+        id="p", label="P", adapter="openai", base_url="https://p.test/v1", auth="none", models=()
+    )
+    body = {"choices": [{"message": {"content": "ok"}, "error": None}], "error": None}
+    assert C._openai_reply(provider, "m", body).text == "ok"
+
+
+def test_tool_call_ids_are_unique_and_types_respected():
+    calls = C._valid_tool_calls(
+        [
+            {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+            {"type": "function", "function": {"name": "g", "arguments": "{}"}},
+            {"id": "call_1", "type": "function", "function": {"name": "h", "arguments": "{}"}},
+            {"id": "x", "type": "custom", "function": {"name": "k", "arguments": "{}"}},
+        ]
+    )
+    assert [c["function"]["name"] for c in calls] == ["f", "g", "h"]
+    ids = [c["id"] for c in calls]
+    assert ids[0] == "call_1"
+    assert len(set(ids)) == 3

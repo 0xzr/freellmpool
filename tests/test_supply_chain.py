@@ -168,7 +168,7 @@ def test_container_runtime_dependency_resolution_is_exactly_pinned():
 
     assert pins == {
         "anyio==4.14.2",
-        "certifi==2026.7.22",
+        "certifi==2026.10.23",
         "h11==0.16.0",
         "httpcore==1.0.9",
         "httpx==0.28.1",
@@ -198,8 +198,12 @@ def test_pull_requests_have_source_dependency_workflow_and_container_gates():
     assert "github/codeql-action/init@" in codeql
     assert "github/codeql-action/analyze@" in codeql
 
-    assert "pip-audit==2.10.1" in security
-    assert "zizmor==1.30.1" in security
+    extras = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
+        "project"
+    ]["optional-dependencies"]["security"]
+    pins = {pin.split("==")[0]: pin for pin in extras}
+    assert pins["pip-audit"] in security
+    assert pins["zizmor"] in security
     assert "--no-ignores" in security
     assert "--no-config" in security
     assert "bandit\n          --recursive src" in security
@@ -509,11 +513,12 @@ def test_security_tooling_extra_is_complete_and_pinned():
     extras = pyproject["project"]["optional-dependencies"]
 
     assert "pyyaml>=6.0,<7" in extras["dev"]
-    assert extras["security"] == [
-        "bandit==1.9.4",
-        "pip-audit==2.10.1",
-        "zizmor==1.30.1",
+    assert [pin.split("==")[0] for pin in extras["security"]] == [
+        "bandit",
+        "pip-audit",
+        "zizmor",
     ]
+    assert all(re.fullmatch(r"[a-z-]+==\d+(\.\d+)+", pin) for pin in extras["security"])
 
 
 def test_native_source_and_workflow_suppressions_are_rejected(tmp_path):

@@ -18,19 +18,26 @@ import os
 import re
 import threading
 import uuid
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 try:
     import fcntl  # POSIX advisory file locks
 except ImportError:  # pragma: no cover - non-POSIX (Windows)
     fcntl = None  # type: ignore[assignment]  # noqa: N806
 
+try:
+    import msvcrt  # Windows byte-range locks, for the runner lock
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
+
+from .artifacts import lacks_final_newline
 from .models import Reply
 from .reports import write_report  # re-exported at module level for tests/CLI  # noqa: E402
+from .roles import RoleSpec, get_role
 
 JOB_SCHEMA_VERSION = "1.0.0"
 JOB_KIND_RECIPE = "recipe"
@@ -70,6 +77,9 @@ JOB_TERMINAL_STATUSES = frozenset(
 )
 
 _JOB_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+# Runner-only outcome: recovery could not tell whether a crashed attempt already
+# finished, so the job is left for the next run instead of being executed again.
+_DEFERRED = "deferred"
 
 
 class JobError(ValueError):
@@ -295,13 +305,6 @@ class JobStore:
                         raise DuplicateJobError(
                             f"job with dedupe_key {dedupe_key!r} is already queued or running"
                         )
-                    if (
-                        job.spec.get("dedupe_key") == dedupe_key
-                        and job.status == JOB_STATUS_PENDING
-                    ):
-                        raise DuplicateJobError(
-                            f"job with dedupe_key {dedupe_key!r} is already queued"
-                        )
             seq = self._next_seq_locked()
             job_id = self._id_factory()
             created_at = self._iso_now()
@@ -396,9 +399,18 @@ class JobStore:
         spec: Mapping[str, Any],
         attempt: int,
         attempt_metadata: Mapping[str, Any] | None = None,
+        unless_terminal: bool = False,
         **fields: Any,
-    ) -> JobEvent:
-        with self._file_lock():
+    ) -> JobEvent | None:
+        """Append one event; with ``unless_terminal``, append nothing (and
+        return ``None``) if the job is already terminal. The check and the
+        append share one journal lock, so a concurrent ``cancel`` lands
+        either before (and wins) or after (and is ignored)."""
+        with self._lock, self._file_lock():
+            if unless_terminal:
+                current = self._replay_locked().get(job_id)
+                if current is not None and current.is_terminal:
+                    return None
             seq = self._next_seq_locked()
             # Default attempt_metadata always carries ``number`` so future
             # readers have a stable expansion point even when the caller
@@ -479,26 +491,9 @@ class JobStore:
     def _append_locked(self, event: JobEvent) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as fh:
-            # WU-009 append-safety: if the file already ends with a
-            # malformed partial line that has no trailing newline (e.g. a
-            # truncated write from a previous process), emitting the next
-            # JSON object immediately after that fragment would create one
-            # combined line that ``json.loads`` rejects as a single unit.
-            # The replay path would then drop the combined malformed line
-            # *and* the newly appended event, silently losing the new
-            # event. Insert a newline before the next event so the new
-            # event always starts on its own JSONL line. The malformed
-            # fragment is left untouched (append-only) and continues to be
-            # skipped on replay.
-            if self.path.exists():
-                try:
-                    with self.path.open("rb") as tail:
-                        tail.seek(-1, os.SEEK_END)
-                        last_byte = tail.read(1)
-                except OSError:
-                    last_byte = b""
-                if last_byte and last_byte != b"\n":
-                    fh.write("\n")
+            # WU-009 append-safety: never join a truncated last line.
+            if lacks_final_newline(self.path):
+                fh.write("\n")
             json.dump(event.to_dict(), fh, sort_keys=True)
             fh.write("\n")
 
@@ -523,6 +518,59 @@ class JobStore:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             fh.close()
 
+    @contextlib.contextmanager
+    def _runner_lock(self) -> Iterator[None]:
+        """Cross-process lock a runner holds while it selects and executes one job.
+
+        It is separate from the journal lock (``_file_lock``), which guards
+        only appends and replays, so ``add`` and ``cancel`` never wait on a
+        provider call. Because a runner holds this lock from the moment it
+        re-reads a job until that job's terminal event is appended, a
+        ``running`` job seen under the lock is truly stranded: the runner
+        that started it has exited, and the kernel released its flock when
+        the process died, so crash recovery still resumes it. A second
+        runner blocks here until the first finishes its current job.
+        Raises ``JobError`` when the lock cannot be taken, because running
+        without it would let two runners execute the same job.
+        """
+        if fcntl is None and msvcrt is None:
+            raise JobError("no cross-process lock is available to guard the job runner")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_suffix(self.path.suffix + ".runner.lock")
+        try:
+            fh = open(lock_path, "a+b")
+        except OSError as exc:
+            raise JobError(
+                f"cannot open the job runner lock {lock_path}: "
+                f"{exc.strerror or type(exc).__name__}"
+            ) from None
+        try:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            else:
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write(b"\0")
+                    fh.flush()
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        except OSError as exc:
+            fh.close()
+            raise JobError(
+                f"cannot take the job runner lock {lock_path}: "
+                f"{exc.strerror or type(exc).__name__}"
+            ) from None
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                else:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            fh.close()
+
     def _iso_now(self) -> str:
         return self._clock().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -540,6 +588,7 @@ class RunOutcome:
     pending: tuple[Job, ...]
     consecutive_failures: int
     halted_by_max_failures: bool
+    deferred: tuple[Job, ...] = ()
 
     @property
     def total_processed(self) -> int:
@@ -576,6 +625,10 @@ def run_pending_jobs(
     event with an incremented attempt before doing the work. Old
     ``started`` records are never mutated — only new events are
     appended.
+
+    Each job is re-read and executed under the store's cross-process
+    runner lock, so a concurrent runner waits for a job that is running
+    instead of mistaking it for a stranded one and executing it twice.
     """
     if max_failures is not None and max_failures < 1:
         raise JobError("--max-failures must be >= 1")
@@ -588,11 +641,12 @@ def run_pending_jobs(
     completed: list[Job] = []
     failed: list[Job] = []
     cancelled: list[Job] = []
+    deferred: list[Job] = []
     consecutive_failures = 0
     halted_by_max_failures = False
     pending_snapshot = store.pending()
 
-    for index, job in enumerate(pending_snapshot):
+    for job in pending_snapshot:
         if limit is not None and len(completed) + len(failed) >= limit:
             break
         if max_failures is not None and consecutive_failures >= max_failures:
@@ -601,30 +655,37 @@ def run_pending_jobs(
         if dry_run:
             # Dry-run never mutates the queue.
             continue
-        refreshed = store.get(job.job_id)
-        if refreshed is None:
-            continue
-        # Honour cancellation that arrived between snapshot and dispatch
-        # (the materialized view only flips to ``cancelled`` after a
-        # ``cancelled`` tombstone event is appended).
-        if refreshed.is_terminal and refreshed.status != JOB_STATUS_CANCELLED:
-            # Another runner already finished the job (e.g. terminal
-            # ``completed``/``failed`` appeared between snapshot and
-            # dispatch). Skip it without recording it as cancelled.
-            continue
-        if refreshed.status == JOB_STATUS_CANCELLED:
-            cancelled.append(refreshed)
-            continue
-        outcome = _execute_job(
-            refreshed,
-            store=store,
-            pool_factory=pool_factory,
-            record_store=record_store,
-            recipes_module=recipes_module,
-        )
+        with store._runner_lock():
+            refreshed = store.get(job.job_id)
+            if refreshed is None:
+                continue
+            # Honour cancellation that arrived between snapshot and dispatch
+            # (the materialized view only flips to ``cancelled`` after a
+            # ``cancelled`` tombstone event is appended).
+            if refreshed.is_terminal and refreshed.status != JOB_STATUS_CANCELLED:
+                # Another runner already finished the job (e.g. terminal
+                # ``completed``/``failed`` appeared between snapshot and
+                # dispatch). Skip it without recording it as cancelled.
+                continue
+            if refreshed.status == JOB_STATUS_CANCELLED:
+                cancelled.append(refreshed)
+                continue
+            outcome = _execute_job(
+                refreshed,
+                store=store,
+                pool_factory=pool_factory,
+                record_store=record_store,
+                recipes_module=recipes_module,
+            )
         if outcome is None:
             continue
+        if outcome == _DEFERRED:
+            deferred.append(refreshed)
+            continue
         final = store.get(job.job_id) or refreshed
+        if final.is_terminal:
+            # The journal decides: a cancel that beat our terminal append wins.
+            outcome = final.status
         if outcome == JOB_STATUS_COMPLETED:
             completed.append(final)
             consecutive_failures = 0
@@ -636,13 +697,8 @@ def run_pending_jobs(
                 break
         else:  # cancelled before/during execution
             cancelled.append(final)
-        _ = index  # silence unused warning; index reserved for future tracing
 
-    pending_after = tuple(
-        job
-        for job in store.jobs()
-        if not job.is_terminal
-    )
+    pending_after = tuple(store.pending())
 
     return RunOutcome(
         completed=tuple(completed),
@@ -651,6 +707,7 @@ def run_pending_jobs(
         pending=pending_after,
         consecutive_failures=consecutive_failures,
         halted_by_max_failures=halted_by_max_failures,
+        deferred=tuple(deferred),
     )
 
 
@@ -675,6 +732,37 @@ def _execute_job(
     }
     if is_resumed:
         attempt_metadata["previous_event_seq"] = job.events[-1].seq
+        try:
+            saved = (
+                _saved_run_record(record_store, job.job_id, job.attempt)
+                if job.kind == JOB_KIND_RECIPE
+                else None
+            )
+        except OSError:
+            # The crashed attempt may have finished; never call the provider
+            # again on a guess. The job stays recoverable for the next run.
+            return _DEFERRED
+        if saved is not None:
+            # The crashed runner saved this attempt's result but died before
+            # journaling it: finish from the record instead of calling again.
+            try:
+                write_report(saved, "md", store=record_store)
+            except Exception:  # noqa: BLE001 - report is best-effort
+                pass
+            store._append_event_locked(
+                job_id=job.job_id,
+                event_type=JOB_EVENT_COMPLETED,
+                status=JOB_STATUS_COMPLETED,
+                spec=job.spec,
+                attempt=job.attempt,
+                attempt_metadata=job.attempt_metadata,
+                unless_terminal=True,
+                run_id=saved.run_id,
+                output=saved.output,
+                provider_id=saved.provider_id,
+                model=saved.model,
+            )
+            return JOB_STATUS_COMPLETED
     store._append_event_locked(
         job_id=job.job_id,
         event_type=JOB_EVENT_STARTED,
@@ -705,7 +793,11 @@ def _execute_job(
             refreshed_after = store.get(job.job_id)
             if refreshed_after is not None and refreshed_after.is_terminal:
                 return refreshed_after.status
-            record = recipes_module.write_recipe_record(result, store=record_store)
+            record = recipes_module.write_recipe_record(
+                result,
+                store=record_store,
+                metadata={"job_id": job.job_id, "job_attempt": attempt},
+            )
             try:
                 write_report(record, "md", store=record_store)
             except Exception:  # noqa: BLE001 - report is best-effort
@@ -717,6 +809,7 @@ def _execute_job(
                 spec=job.spec,
                 attempt=attempt,
                 attempt_metadata=attempt_metadata,
+                unless_terminal=True,
                 run_id=record.run_id,
                 output=result.output,
                 provider_id=result.provider_id,
@@ -736,6 +829,7 @@ def _execute_job(
                 spec=job.spec,
                 attempt=attempt,
                 attempt_metadata=attempt_metadata,
+                unless_terminal=True,
                 output=reply.text,
                 provider_id=reply.provider_id,
                 model=reply.model,
@@ -754,29 +848,46 @@ def _execute_job(
             spec=job.spec,
             attempt=attempt,
             attempt_metadata=attempt_metadata,
+            unless_terminal=True,
             error=_safe_error(exc),
         )
         return JOB_STATUS_FAILED
     return None  # pragma: no cover - defensive
 
 
+def _saved_run_record(record_store: Any, job_id: str, attempt: int) -> Any | None:
+    """The completed run record saved for this job attempt, if there is one.
+
+    Raises ``OSError`` when the records file exists but cannot be read."""
+    for record in reversed(record_store.records(strict=True)):
+        if (
+            record.status == "completed"
+            and record.metadata.get("job_id") == job_id
+            and record.metadata.get("job_attempt") == attempt
+        ):
+            return record
+    return None
+
+
 def _execute_recipe_job(
     job: Job, *, pool_factory: Callable[[], Any], recipes_module: Any
 ) -> Any:
     recipe = recipes_module.get_recipe(job.spec["recipe"])
+    # Relative inputs are read from the directory the job was queued from.
+    # Jobs queued before that was recorded read from the runner's directory.
+    cwd = job.spec.get("cwd")
     input_text, path = recipes_module.collect_recipe_input(
         recipe,
         prompt=job.spec.get("prompt", "") or "",
         stdin="",
         input_file=job.spec.get("input"),
         path=job.spec.get("path"),
+        cwd=cwd,
     )
     validation_output = job.spec.get("validation_output")
     validation_output_file = job.spec.get("validation_output_file")
     if validation_output_file:
-        validation_output = Path(validation_output_file).read_text(
-            encoding="utf-8"
-        )
+        validation_output = recipes_module.read_input_file(validation_output_file, cwd=cwd)
     pool = pool_factory()
     return recipes_module.run_recipe(
         pool,
@@ -791,24 +902,51 @@ def _execute_recipe_job(
     )
 
 
-def _execute_ask_job(job: Job, *, pool_factory: Callable[[], Any]) -> Reply:
-    pool = pool_factory()
-    role_name = job.spec.get("role")
-    system = job.spec.get("system")
-    if role_name and system is None:
-        from .roles import get_role
+def ask_job_role(name: str | None) -> RoleSpec | None:
+    """The role preset a queued ask job runs with (None without one).
 
-        role = get_role(role_name)
-        if role is not None:
-            system = role.system_prefix
+    Raises ``JobError`` for an unknown role, and for ``second-opinion``: that
+    role asks a panel of models, while an ask job sends one request, so it is
+    queued as the recipe of the same name instead.
+    """
+    if not name:
+        return None
+    role = get_role(name)
+    if role is None:
+        raise JobError(f"unknown role {name!r}; see `freellmpool roles`")
+    if role.name == "second-opinion":
+        raise JobError(
+            "role 'second-opinion' asks a panel of models; queue it with "
+            "`freellmpool jobs add --recipe second-opinion \"<prompt>\"`"
+        )
+    return role
+
+
+def _execute_ask_job(job: Job, *, pool_factory: Callable[[], Any]) -> Reply:
+    # The role fills in what the job leaves unset, as `freellmpool ask --role` does.
+    role = ask_job_role(job.spec.get("role"))
+    system = job.spec.get("system")
+    if system is None and role is not None:
+        system = role.system_prefix
+    max_tokens = job.spec.get("max_tokens")
+    if max_tokens is None:
+        max_tokens = role.max_tokens if role is not None and role.max_tokens is not None else 1024
+    temperature = job.spec.get("temperature")
+    if temperature is None:
+        temperature = (
+            role.temperature if role is not None and role.temperature is not None else 0.0
+        )
+    pool = pool_factory()
     reply = pool.ask(
         job.spec.get("prompt", "") or "",
         system=system,
-        max_tokens=job.spec.get("max_tokens") or 1024,
-        temperature=job.spec.get("temperature", 0.0),
+        max_tokens=max_tokens,
+        temperature=temperature,
         timeout=float(job.spec.get("timeout", 90.0)),
+        routing=role.routing if role is not None else None,
+        task=role.task if role is not None else None,
     )
-    return reply
+    return cast(Reply, reply)
 
 
 def _safe_error(exc: BaseException) -> str:
@@ -843,13 +981,10 @@ def _import_recipes() -> Any:
 def _default_pool_factory(pool_module: Any | None) -> Callable[[], Any]:
     if pool_module is not None:
 
-        def _make_factory() -> Callable[[], Any]:
-            def _factory() -> Any:
-                return pool_module.Pool.from_default_config()
+        def _module_factory() -> Any:
+            return pool_module.Pool.from_default_config()
 
-            return _factory
-
-        return _make_factory()
+        return _module_factory
     from .router import Pool
 
     def _factory() -> Any:
@@ -880,36 +1015,6 @@ def _first_event_seq(job: Job) -> int:
     return min(event.seq for event in job.events)
 
 
-def _is_retryable(job: Job) -> bool:
-    """A job is retryable when it is not yet terminal.
-
-    This covers both newly queued (pending) jobs and jobs whose last
-    event is a stranded ``started``/``running`` event from a crashed
-    previous run. The runner will append a fresh ``started`` event with
-    an incremented attempt before doing the actual work.
-    """
-    return not job.is_terminal
-
-
-def _stranded_jobs(jobs: Iterable[Job]) -> list[Job]:
-    """Return jobs whose last event is a non-terminal ``started``/``running``.
-
-    This is the crash signature: the JSONL ends with ``started`` (or any
-    other non-terminal running-state event) and never reached
-    ``completed``, ``failed``, or ``cancelled``. The runner re-runs these
-    by appending a new ``started`` event with an incremented attempt
-    before doing the real work.
-    """
-    stranded: list[Job] = []
-    for job in jobs:
-        if not job.events:
-            continue
-        last = job.events[-1]
-        if last.event in {JOB_EVENT_STARTED} and not job.is_terminal:
-            stranded.append(job)
-    return stranded
-
-
 def _materialize_event(event: JobEvent, prior: Job | None) -> Job:
     """Reduce an event onto the materialized job view."""
     # Terminal events (completed, failed, cancelled) freeze the materialized
@@ -919,20 +1024,10 @@ def _materialize_event(event: JobEvent, prior: Job | None) -> Job:
     # first terminal event's status, attempt metadata, error, run_id, output,
     # provider_id, and model across trailing events.
     if prior is not None and prior.is_terminal:
-        return Job(
-            job_id=prior.job_id,
-            kind=prior.kind,
-            created_at=prior.created_at,
-            spec=prior.spec,
-            status=prior.status,
-            attempt=prior.attempt,
+        return replace(
+            prior,
             events=(*prior.events, event),
             attempt_metadata=dict(prior.attempt_metadata),
-            last_error=prior.last_error,
-            run_id=prior.run_id,
-            output=prior.output,
-            provider_id=prior.provider_id,
-            model=prior.model,
         )
     spec = dict(event.spec) if prior is None else dict(prior.spec)
     if event.spec:
@@ -1080,6 +1175,11 @@ def render_run_summary(outcome: RunOutcome) -> str:
         f"cancelled: {len(outcome.cancelled)}",
         f"pending:   {len(outcome.pending)}",
     ]
+    if outcome.deferred:
+        lines.append(
+            f"deferred:  {len(outcome.deferred)} (run records could not be read; "
+            "run again to finish recovery)"
+        )
     if outcome.halted_by_max_failures:
         lines.append("halted: --max-failures reached")
     return "\n".join(lines)

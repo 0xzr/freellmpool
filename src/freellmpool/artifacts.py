@@ -7,7 +7,7 @@ import json
 import os
 import re
 import threading
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,7 +16,7 @@ from typing import Any
 try:
     import fcntl  # POSIX advisory file locks
 except ImportError:  # pragma: no cover - non-POSIX (Windows)
-    fcntl = None
+    fcntl = None  # type: ignore[assignment]
 
 RUN_RECORD_SCHEMA_VERSION = "1.0.0"
 RUN_RECORD_KINDS = frozenset({"ask", "second-opinion", "battle", "recipe", "job"})
@@ -183,9 +183,11 @@ class RunRecordStore:
             self._append_locked(record)
         return record
 
-    def records(self) -> list[RunRecord]:
+    def records(self, *, strict: bool = False) -> list[RunRecord]:
+        """Valid records in append order. ``strict=True`` raises ``OSError`` when
+        the file exists but cannot be read, instead of reporting no records."""
         out: list[RunRecord] = []
-        for data in _read_jsonl_dicts(self.path):
+        for data in _read_jsonl_dicts(self.path, strict=strict):
             with contextlib.suppress(RunRecordError):
                 out.append(RunRecord.from_dict(data))
         return out
@@ -222,11 +224,13 @@ class RunRecordStore:
     def _append_locked(self, record: RunRecord) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as fh:
+            if lacks_final_newline(self.path):
+                fh.write("\n")
             json.dump(record.to_dict(), fh, sort_keys=True)
             fh.write("\n")
 
     @contextlib.contextmanager
-    def _file_lock(self):
+    def _file_lock(self) -> Iterator[None]:
         if fcntl is None:
             yield
             return
@@ -293,7 +297,29 @@ def _suffix_for_format(fmt: str) -> str:
     raise RunRecordError(f"unsupported report format: {fmt!r}")
 
 
-def _read_jsonl_dicts(path: Path) -> list[dict[str, Any]]:
+def lacks_final_newline(path: Path) -> bool:
+    """True when the non-empty JSONL file at ``path`` ends mid-line.
+
+    A write cut short (a crash, a full disk) leaves a last line with no
+    newline. An object appended straight after it would join that line, and
+    readers would drop both as one malformed line, so appenders start a new
+    line first. The fragment itself stays (the file is append-only) and is
+    skipped on read. A tail that cannot be read counts as unterminated: the
+    worst case is a blank line, which readers skip.
+    """
+    try:
+        with path.open("rb") as tail:
+            if tail.seek(0, os.SEEK_END) == 0:
+                return False
+            tail.seek(-1, os.SEEK_END)
+            return tail.read(1) != b"\n"
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _read_jsonl_dicts(path: Path, *, strict: bool = False) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     try:
         with path.open("r", encoding="utf-8") as fh:
@@ -307,7 +333,11 @@ def _read_jsonl_dicts(path: Path) -> list[dict[str, Any]]:
                     continue
                 if isinstance(data, dict):
                     rows.append(data)
+    except FileNotFoundError:
+        return []
     except OSError:
+        if strict:
+            raise
         return []
     return rows
 

@@ -231,9 +231,20 @@ def test_async_feature_cache_hit_is_rejected_after_conformance_regression(
         classification="unsupported",
     )
 
+    # The cached reply came from a target now recorded as unsupported, so it must not
+    # be served; the request goes to an eligible (unverified) target instead.
+    second = asyncio.run(pool.achat([{"role": "user", "content": "answer"}], tools=tools))
+    assert second.cached is False
+    assert second.model != model.name
+    assert len(calls) == 2
+
+    for other in provider.models:
+        store.record(
+            provider, other.name, FEATURE_TOOLS, status=STATUS_UNSUPPORTED, classification="unsupported"
+        )
     with pytest.raises(NoProvidersConfigured):
         asyncio.run(pool.achat([{"role": "user", "content": "answer"}], tools=tools))
-    assert len(calls) == 1
+    assert len(calls) == 2
 
 
 def test_cache_preserves_tool_calls(providers, env, quota, tmp_path):
@@ -286,3 +297,171 @@ def test_cache_disabled_by_default(providers, env, quota):
     pool.ask("hello")
     pool.ask("hello")
     assert len(post.calls) == 2  # both hit the provider
+
+
+def test_cache_key_changes_with_entry_version(monkeypatch):
+    import freellmpool.cache as cache_module
+
+    args = ([{"role": "user", "content": "hi"}], None, None, 16, 0.0, None)
+    current = Cache.make_key(*args)
+    monkeypatch.setattr(cache_module, "_ENTRY_VERSION", 1)
+    assert Cache.make_key(*args) != current
+
+
+def test_cached_answer_from_a_removed_target_is_not_served(providers, env, quota, tmp_path):
+    cache = Cache(ttl=999.0, path=tmp_path / "c.db")
+    first = Pool(providers[:1], quota=quota, env=env, post=make_post({}), cache=cache)
+    assert first.ask("hello").provider_id == "alpha"
+
+    post = make_post({})
+    second = Pool(providers[1:2], quota=quota, env=env, post=post, cache=cache)
+    reply = second.ask("hello")
+
+    assert reply.provider_id == "beta" and not reply.cached
+    assert len(post.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"text": None, "provider_id": "alpha", "model": "alpha-small"},
+        {"text": "ok", "provider_id": "alpha", "model": "alpha-small", "message": "x"},
+        {"text": "ok", "provider_id": 3, "model": "alpha-small"},
+    ],
+)
+def test_malformed_cache_entries_are_misses(providers, env, quota, tmp_path, entry):
+    cache = Cache(ttl=999.0, path=tmp_path / "c.db")
+    pool = Pool(providers[:1], quota=quota, env=env, post=make_post({}), cache=cache)
+    pool.ask("hello")
+    [key] = _keys(cache)
+    cache.put(key, entry)
+    assert not pool.ask("hello").cached
+
+
+def test_cached_string_usage_counters_are_normalized(providers, env, quota, tmp_path):
+    cache = Cache(ttl=999.0, path=tmp_path / "c.db")
+    pool = Pool(providers[:1], quota=quota, env=env, post=make_post({}), cache=cache)
+    pool.ask("hello")
+    key = next(iter(_keys(cache)))
+    stored = cache.get(key)
+    cache.put(key, {**stored, "prompt_tokens": "7", "completion_tokens": "x"})
+    reply = pool.ask("hello")
+    assert reply.cached and reply.prompt_tokens == 7 and reply.completion_tokens is None
+
+
+def _keys(cache):
+    with sqlite3.connect(cache.path) as conn:
+        return [row[0] for row in conn.execute("SELECT key FROM cache")]
+
+
+def test_cache_entry_is_not_replayed_after_the_endpoint_changes(providers, env, quota, tmp_path):
+    """Same provider id and model, different base URL: the old answer came from
+    another endpoint and must not be served."""
+    import dataclasses
+
+    cache = Cache(ttl=999.0, path=tmp_path / "c.db")
+    first = Pool(providers[:1], quota=quota, env=env, post=make_post({}), cache=cache)
+    first.ask("hello")
+    assert first.ask("hello").cached
+
+    moved = dataclasses.replace(providers[0], base_url="https://alpha-new.test/v1")
+    second = Pool([moved], quota=quota, env=env, post=make_post({}), cache=cache)
+    assert not second.ask("hello").cached
+
+
+def test_cache_entry_without_an_endpoint_fingerprint_is_ignored(providers, env, quota, tmp_path):
+    cache = Cache(ttl=999.0, path=tmp_path / "c.db")
+    pool = Pool(providers[:1], quota=quota, env=env, post=make_post({}), cache=cache)
+    pool.ask("hello")
+    [key] = _keys(cache)
+    stored = cache.get(key)
+    stored.pop("target")
+    cache.put(key, stored)
+    assert not pool.ask("hello").cached
+
+
+def test_cloudflare_accounts_sharing_a_cache_do_not_share_answers(quota, tmp_path):
+    """Same catalog entry, different CLOUDFLARE_ACCOUNT_ID: each account is its
+    own endpoint, so one account's answer is never replayed for another."""
+    from freellmpool.models import Model, Provider
+
+    cf = Provider(
+        id="cloudflare",
+        label="Cloudflare",
+        adapter="cloudflare",
+        base_url="https://api.cloudflare.test/client/v4/accounts/{account_id}/ai/v1",
+        key_env="CLOUDFLARE_API_TOKEN",
+        models=(Model("@cf/meta/llama"),),
+    )
+    cache = Cache(ttl=999.0, path=tmp_path / "c.db")
+    env_a = {"CLOUDFLARE_API_TOKEN": "t", "CLOUDFLARE_ACCOUNT_ID": "acct-a"}
+    env_b = {"CLOUDFLARE_API_TOKEN": "t", "CLOUDFLARE_ACCOUNT_ID": "acct-b"}
+    first = Pool([cf], quota=quota, env=env_a, post=make_post({}), cache=cache)
+    first.ask("hello")
+    assert first.ask("hello").cached
+    post_b = make_post({})
+    second = Pool([cf], quota=quota, env=env_b, post=post_b, cache=cache)
+    assert not second.ask("hello").cached
+    assert "acct-b" in post_b.calls[0]["url"]
+
+
+def test_registered_adapter_answers_are_not_cached(quota, tmp_path):
+    """A plugin adapter's implementation can change without the catalog entry
+    changing, so its answers bypass the response cache."""
+    from freellmpool import plugins
+    from freellmpool.models import Model, Provider, Reply
+
+    calls = []
+
+    def adapter(provider, model, messages, **kw):
+        calls.append(model)
+        return Reply(text=f"plugin-{len(calls)}", provider_id=provider.id, model=model, raw={})
+
+    plugins._reset_for_tests()
+    try:
+        plugins.register_adapter("openai", adapter)
+        prov = Provider(
+            id="p",
+            label="P",
+            adapter="openai",
+            base_url="https://p.test/v1",
+            auth="none",
+            models=(Model("p-1"),),
+        )
+        cache = Cache(ttl=999.0, path=tmp_path / "c.db")
+        pool = Pool([prov], quota=quota, env={}, post=make_post({}), cache=cache)
+        assert pool.ask("hello").text == "plugin-1"
+        second = pool.ask("hello")
+        assert second.text == "plugin-2" and not second.cached
+        assert _keys(cache) == []
+    finally:
+        plugins._reset_for_tests()
+
+
+def test_default_pool_reads_conformance_evidence_for_its_own_cloudflare_account(tmp_path):
+    """Evidence recorded for one Cloudflare account is what that account's pool
+    sees, and another account's pool does not inherit it."""
+    from freellmpool.conformance import (
+        FEATURE_TOOLS,
+        STATUS_UNSUPPORTED,
+        ConformanceStore,
+    )
+
+    path = tmp_path / "conformance.json"
+    base = {
+        "CLOUDFLARE_API_TOKEN": "t",
+        "FREELLMPOOL_CONFORMANCE_FILE": str(path),
+        "FREELLMPOOL_CONFIG_FILE": str(tmp_path / "none.toml"),
+    }
+    env_a = {**base, "CLOUDFLARE_ACCOUNT_ID": "acct-a"}
+    env_b = {**base, "CLOUDFLARE_ACCOUNT_ID": "acct-b"}
+    pool_a = Pool.from_default_config(env=env_a, quota=None)
+    [cf] = [p for p in pool_a.providers if p.id == "cloudflare"]
+    model = next(m.name for m in cf.models if m.enabled)
+    ConformanceStore(path, env=env_a).record(
+        cf, model, FEATURE_TOOLS, status=STATUS_UNSUPPORTED, classification="unsupported"
+    )
+
+    assert pool_a.conformance.evidence(cf, model)
+    pool_b = Pool.from_default_config(env=env_b, quota=None)
+    assert pool_b.conformance.evidence(cf, model) == {}

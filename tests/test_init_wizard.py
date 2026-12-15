@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from freellmpool.models import Model, Provider
 from freellmpool.tailnet import STATE_CLI_MISSING, STATE_USABLE, TailnetStatus
 
@@ -271,3 +273,54 @@ def test_init_unknown_agent_errors(monkeypatch, tmp_path, capsys):
 
     assert main(["init", "--yes", "--agent", "bogus"]) == 3
     assert "unknown agent" in capsys.readouterr().err
+
+
+def test_init_plan_carries_a_custom_port_into_profile_commands(monkeypatch, tmp_path, capsys):
+    from freellmpool.cli import main
+
+    _isolated_env(monkeypatch, tmp_path)
+    _patch_init(monkeypatch, tailnet=True)
+
+    assert main(["init", "--yes", "--agent", "opencode", "--port", "9090"]) == 0
+
+    out = capsys.readouterr().out
+    setup, foreground, client = _terminal_blocks(out)
+    assert _commands(setup) == ["freellmpool profile install opencode --base-url http://127.0.0.1:9090"]
+    assert _commands(foreground) == ["freellmpool proxy --port 9090"]
+    assert "freellmpool profile doctor opencode --dry-run --base-url http://127.0.0.1:9090" in client
+    # The OpenCode plugins' tools and toast find the proxy through this variable.
+    assert "export FREELLMPOOL_PROXY_URL=http://127.0.0.1:9090" in _commands(client)
+    assert "8080" not in out
+
+
+@pytest.mark.parametrize("source", ["env", "config"])
+def test_init_local_plan_names_the_proxy_key_variable_when_auth_is_configured(
+    source, monkeypatch, tmp_path, capsys
+):
+    from freellmpool.cli import main
+
+    config, _providers = _isolated_env(monkeypatch, tmp_path)
+    if source == "env":
+        monkeypatch.setenv("FREELLMPOOL_PROXY_KEY", "sentinel-init-proxy-key")
+    else:
+        config.write_text('[settings]\nproxy_key = "sentinel-init-proxy-key"\n', encoding="utf-8")
+    _patch_init(monkeypatch, tailnet=True)
+
+    assert main(["init", "--yes", "--agent", "opencode"]) == 0
+
+    out = capsys.readouterr().out
+    _setup, _foreground, client = _terminal_blocks(out)
+    assert 'export OPENAI_API_KEY="$FREELLMPOOL_PROXY_KEY"' in client
+    assert "OPENAI_API_KEY=anything" not in out
+    assert "sentinel-init-proxy-key" not in out
+
+
+def test_init_local_plan_keeps_a_placeholder_key_without_proxy_auth(monkeypatch, tmp_path, capsys):
+    from freellmpool.cli import main
+
+    _isolated_env(monkeypatch, tmp_path)
+    _patch_init(monkeypatch, tailnet=True)
+
+    assert main(["init", "--yes", "--agent", "opencode"]) == 0
+
+    assert "export OPENAI_API_KEY=anything" in capsys.readouterr().out

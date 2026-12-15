@@ -210,6 +210,7 @@ def test_stale_and_corrupt_state_are_ignored(tmp_path):
         clock=lambda: now[0],
         stale_after=10.0,
         failure_threshold=1,
+        base_cooldown=5.0,  # the circuit has closed again by the time it is stale
     )
     store.record_failure("alpha/model", "availability")
     now[0] = 1_011.0

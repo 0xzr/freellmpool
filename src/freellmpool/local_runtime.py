@@ -790,11 +790,47 @@ def import_runtime(runtime: LocalRuntime, *, path: Path | None = None) -> Path:
         if match is not None:
             updated = existing[: match.start()] + block + existing[match.end() :]
         else:
-            separator = "" if not existing else ("\n" if existing.endswith("\n") else "\n\n")
-            updated = existing + separator + block
+            updated = _append_block(existing, block)
+        _require_provider(updated, runtime.provider_id)
         # Re-assert the private-file contract even for an idempotent re-import.
         _atomic_write(access, updated)
     return path
+
+
+def append_provider(provider_id: str, block: str, *, path: Path | None = None) -> bool:
+    """Atomically append one ``[[provider]]`` block unless the id already exists.
+
+    Uses the same lock, validation and private atomic replace as
+    :func:`import_runtime`. Returns False when the catalog already has the id.
+    """
+
+    path = path or default_local_catalog_path()
+    with _catalog_lock(path) as access:
+        existing = _read_catalog(access)
+        if provider_id in _provider_ids(existing):
+            return False
+        updated = _append_block(existing, block)
+        _require_provider(updated, provider_id)
+        _atomic_write(access, updated)
+    return True
+
+
+def _append_block(existing: str, block: str) -> str:
+    separator = "" if not existing else ("\n" if existing.endswith("\n") else "\n\n")
+    return existing + separator + block
+
+
+def _require_provider(updated: str, provider_id: str) -> None:
+    # An existing ``provider = []`` or ``[provider]`` table cannot take a
+    # ``[[provider]]`` entry; never replace a valid file with invalid TOML.
+    try:
+        written = _provider_ids(updated)
+    except ValueError:
+        written = ()
+    if provider_id not in written:
+        raise ValueError(
+            "existing provider catalog does not use [[provider]] entries; refusing import"
+        )
 
 
 def remove_runtime(provider_id: str, *, path: Path | None = None) -> bool:

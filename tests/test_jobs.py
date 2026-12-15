@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from freellmpool import jobs
+from freellmpool import recipes as real_recipes
 from freellmpool.artifacts import RunRecordStore
 from freellmpool.jobs import (
     JOB_EVENT_CANCELLED,
@@ -42,6 +43,19 @@ from freellmpool.jobs import (
     run_pending_jobs,
 )
 from freellmpool.models import Reply
+
+
+@pytest.fixture(autouse=True)
+def _restore_jobs_module():
+    """Several tests below replace jobs-module hooks directly; put them back so
+    they cannot leak into later tests (other files run recipe jobs for real)."""
+    saved = {name: getattr(jobs, name) for name in _JOBS_HOOKS}
+    yield
+    for name, value in saved.items():
+        setattr(jobs, name, value)
+
+
+_JOBS_HOOKS = ("write_report", "_default_pool_factory", "_import_recipes")
 
 # ---- helpers --------------------------------------------------------
 
@@ -100,7 +114,7 @@ def _fake_recipes_module(behaviour: Callable[[Job], _FakeRecipeRun] | None = Non
         def get_recipe(self, name: str):
             return _StubRecipe(name)
 
-        def collect_recipe_input(self, recipe, *, prompt, stdin, input_file, path):
+        def collect_recipe_input(self, recipe, *, prompt, stdin, input_file, path, cwd=None):
             return prompt or "stub-input", path
 
         def run_recipe(self, pool, recipe, *, input_text, path, **kwargs):
@@ -108,7 +122,7 @@ def _fake_recipes_module(behaviour: Callable[[Job], _FakeRecipeRun] | None = Non
                 return behaviour(recipe)
             return _FakeRecipeRun(output=f"ran:{recipe.name}:{input_text}")
 
-        def write_recipe_record(self, run, *, store=None):
+        def write_recipe_record(self, run, *, store=None, metadata=None):
             s = store or RunRecordStore()
             return s.append_new(
                 kind="recipe",
@@ -413,7 +427,7 @@ def test_failed_jobs_preserve_error_and_do_not_block_others(tmp_path):
         return _FakeRecipeRun(output=f"ok:{recipe.name}:{input_text}")
 
     recipes.run_recipe = boom_recipe  # type: ignore[assignment]
-    recipes.write_recipe_record = lambda run, *, store=None: store.append_new(  # type: ignore[assignment]
+    recipes.write_recipe_record = lambda run, *, store=None, metadata=None: store.append_new(  # type: ignore[assignment]
         kind="recipe", title="t", prompt=run.prompt, output=run.output, recipe="pr-review"
     )
 
@@ -537,7 +551,7 @@ def test_max_failures_halts_after_n_consecutive(tmp_path):
 
     recipes = _fake_recipes_module()
     recipes.run_recipe = always_fail  # type: ignore[assignment]
-    recipes.write_recipe_record = lambda run, *, store=None: store.append_new(  # type: ignore[assignment]
+    recipes.write_recipe_record = lambda run, *, store=None, metadata=None: store.append_new(  # type: ignore[assignment]
         kind="recipe", title="t", prompt=run.prompt, output="unused", recipe="pr-review"
     )
 
@@ -587,7 +601,7 @@ def test_max_failures_one_aborts_immediately(tmp_path):
 
     recipes = _fake_recipes_module()
     recipes.run_recipe = always_fail  # type: ignore[assignment]
-    recipes.write_recipe_record = lambda run, *, store=None: store.append_new(  # type: ignore[assignment]
+    recipes.write_recipe_record = lambda run, *, store=None, metadata=None: store.append_new(  # type: ignore[assignment]
         kind="recipe", title="t", prompt=run.prompt, output="unused", recipe="pr-review"
     )
 
@@ -629,7 +643,7 @@ def test_max_failures_resets_after_success(tmp_path):
 
     recipes = _fake_recipes_module()
     recipes.run_recipe = maybe_fail  # type: ignore[assignment]
-    recipes.write_recipe_record = lambda run, *, store=None: store.append_new(  # type: ignore[assignment]
+    recipes.write_recipe_record = lambda run, *, store=None, metadata=None: store.append_new(  # type: ignore[assignment]
         kind="recipe", title="t", prompt=run.prompt, output=run.output, recipe="pr-review"
     )
 
@@ -908,7 +922,7 @@ def test_cli_jobs_run_returns_5_when_halted_by_max_failures(
 
     recipes = _fake_recipes_module()
     recipes.run_recipe = always_fail  # type: ignore[assignment]
-    recipes.write_recipe_record = lambda run, *, store=None: store.append_new(  # type: ignore[assignment]
+    recipes.write_recipe_record = lambda run, *, store=None, metadata=None: store.append_new(  # type: ignore[assignment]
         kind="recipe", title="t", prompt=run.prompt, output="unused", recipe="pr-review"
     )
 
@@ -1656,7 +1670,7 @@ def test_recipe_job_cancelled_during_execution_does_not_complete(tmp_path):
         def get_recipe(self, _name):
             return _StubCancelRecipe()
 
-        def collect_recipe_input(self, _recipe, *, prompt, stdin, input_file, path):
+        def collect_recipe_input(self, _recipe, *, prompt, stdin, input_file, path, cwd=None):
             return prompt or "stub-input", path
 
         def run_recipe(self, _pool, _recipe, *, input_text, path, **kwargs):
@@ -1665,7 +1679,7 @@ def test_recipe_job_cancelled_during_execution_does_not_complete(tmp_path):
             store.cancel(job.job_id)
             return _FakeRecipeRun(output="ran-after-cancel")
 
-        def write_recipe_record(self, run, *, store=None):
+        def write_recipe_record(self, run, *, store=None, metadata=None):
             s = store or RunRecordStore()
             return s.append_new(
                 kind="recipe",
@@ -1716,14 +1730,14 @@ def test_recipe_job_cancelled_before_exception_does_not_fail(tmp_path):
         def get_recipe(self, _name):
             return _StubCancelRecipe()
 
-        def collect_recipe_input(self, _recipe, *, prompt, stdin, input_file, path):
+        def collect_recipe_input(self, _recipe, *, prompt, stdin, input_file, path, cwd=None):
             return prompt or "stub-input", path
 
         def run_recipe(self, _pool, _recipe, *, input_text, path, **kwargs):
             store.cancel(job.job_id)
             raise RuntimeError("provider exploded after cancel")
 
-        def write_recipe_record(self, run, *, store=None):
+        def write_recipe_record(self, run, *, store=None, metadata=None):
             s = store or RunRecordStore()
             return s.append_new(
                 kind="recipe",
@@ -2153,3 +2167,128 @@ def test_run_after_partial_trailing_fragment_appends_valid_event(tmp_path):
     parsed = [json.loads(line) for line in raw_lines if line != "{not json"]
     events = [row["event"] for row in parsed]
     assert events == [JOB_EVENT_QUEUED, JOB_EVENT_STARTED, JOB_EVENT_COMPLETED]
+
+
+# ---- Relative recipe inputs ------------------------------------------
+
+
+def test_queued_recipe_reads_relative_inputs_from_where_it_was_queued(tmp_path, monkeypatch):
+    """`jobs add --input/--path/--validation-output-file` with relative paths
+    must not read another project's files when the queue runs elsewhere."""
+    from freellmpool.cli import main
+
+    queued_from, runner_dir = tmp_path / "queued-from", tmp_path / "runner-dir"
+    for directory in (queued_from, runner_dir):
+        directory.mkdir()
+        (directory / "notes.md").write_text(f"notes in {directory.name}", encoding="utf-8")
+        (directory / "checks.txt").write_text(f"checks in {directory.name}", encoding="utf-8")
+    jobs_path = tmp_path / "jobs.jsonl"
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(jobs_path))
+    monkeypatch.chdir(queued_from)
+    for argv in (
+        ["--recipe", "pr-review", "--input", "notes.md"],
+        ["--recipe", "repo-summary", "--path", "*.md"],
+        ["--recipe", "metaswarm-worker-review", "summary", "--validation-output-file", "checks.txt"],
+    ):
+        assert main(["jobs", "add", *argv]) == 0
+
+    monkeypatch.chdir(runner_dir)
+    pool = _FakePool(["a", "b", "c"])
+    outcome = run_pending_jobs(
+        JobStore(jobs_path),
+        pool_factory=_pool_factory(pool),
+        record_store=RunRecordStore(tmp_path / "runs.jsonl", reports_dir=tmp_path / "reports"),
+        recipes_module=real_recipes,
+    )
+
+    assert len(outcome.completed) == 3
+    prompts = [call["prompt"] for call in pool.calls]
+    assert "notes in queued-from" in prompts[0]
+    assert "notes in queued-from" in prompts[1]
+    assert "checks in queued-from" in prompts[2]
+    assert not any("runner-dir" in prompt for prompt in prompts)
+
+
+def test_recipe_job_queued_without_a_directory_reads_from_the_runner(tmp_path, monkeypatch):
+    (tmp_path / "notes.md").write_text("notes in runner", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    store = _store(tmp_path)
+    store.add(
+        JobSpec(
+            kind=JOB_KIND_RECIPE,
+            payload={"kind": "recipe", "recipe": "pr-review", "input": "notes.md"},
+        )
+    )
+    pool = _FakePool(["a"])
+
+    outcome = run_pending_jobs(
+        store,
+        pool_factory=_pool_factory(pool),
+        record_store=RunRecordStore(tmp_path / "runs.jsonl", reports_dir=tmp_path / "reports"),
+        recipes_module=real_recipes,
+    )
+
+    assert len(outcome.completed) == 1
+    assert "notes in runner" in pool.calls[0]["prompt"]
+
+
+# ---- Ask-job roles ----------------------------------------------------
+
+
+def test_queued_ask_job_uses_its_roles_defaults(tmp_path, monkeypatch):
+    """A queued `--role` ask gets the role's token budget, routing, temperature
+    and task, as `freellmpool ask --role` does; an explicit --max-tokens wins."""
+    from freellmpool.cli import main
+
+    jobs_path = tmp_path / "jobs.jsonl"
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(jobs_path))
+    assert main(["jobs", "add", "--role", "summarizer", "summarize this"]) == 0
+    assert main(["jobs", "add", "--role", "critic", "review this", "--max-tokens", "300"]) == 0
+    assert main(["jobs", "add", "--role", "grounded-reader", "read this"]) == 0
+    pool = _FakePool(["a", "b", "c"])
+
+    outcome = run_pending_jobs(JobStore(jobs_path), pool_factory=_pool_factory(pool))
+
+    assert len(outcome.completed) == 3
+    options = [
+        {name: call["kwargs"][name] for name in ("max_tokens", "routing", "temperature", "task")}
+        for call in pool.calls
+    ]
+    assert options == [
+        {"max_tokens": 768, "routing": "spread", "temperature": 0.0, "task": None},
+        {"max_tokens": 300, "routing": "quality", "temperature": 0.1, "task": None},
+        {"max_tokens": 1024, "routing": "quality", "temperature": 0.0, "task": "grounded-reading"},
+    ]
+    assert "summarize" in pool.calls[0]["kwargs"]["system"].lower()
+
+
+@pytest.mark.parametrize(
+    ("role", "message"),
+    [("no-such-role", "unknown role"), ("second-opinion", "--recipe second-opinion")],
+)
+def test_cli_jobs_add_refuses_roles_an_ask_job_cannot_run(
+    tmp_path, monkeypatch, capsys, role, message
+):
+    from freellmpool.cli import main
+
+    jobs_path = tmp_path / "jobs.jsonl"
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(jobs_path))
+
+    assert main(["jobs", "add", "--role", role, "a prompt"]) == 2
+
+    assert message in capsys.readouterr().err
+    assert JobStore(jobs_path).jobs() == []
+
+
+def test_ask_job_queued_with_an_unknown_role_fails_without_a_call(tmp_path):
+    store = _store(tmp_path)
+    job = store.add(
+        JobSpec(kind=JOB_KIND_ASK, payload={"kind": "ask", "role": "no-such-role", "prompt": "x"})
+    )
+    pool = _FakePool(["never"])
+
+    outcome = run_pending_jobs(store, pool_factory=_pool_factory(pool))
+
+    assert [failed.job_id for failed in outcome.failed] == [job.job_id]
+    assert "unknown role" in (store.get(job.job_id).last_error or "")
+    assert pool.calls == []

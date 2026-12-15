@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 
 import pytest
 
@@ -404,3 +406,67 @@ def test_load_external_catalog_ignores_invalid_provider_container(tmp_path):
     cache.write_text('{"providers": 7}', encoding="utf-8")
 
     assert load_external_catalog(cache) == []
+
+
+def test_cli_create_provider_with_no_discovered_model_reports_error(tmp_path, monkeypatch, capsys):
+    import argparse
+
+    from freellmpool import catalog, cli
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr(cli, "_load_or_sync_external_catalog", lambda: [])
+    monkeypatch.setattr(catalog, "suggest_external_provider", lambda *a, **k: None)
+    monkeypatch.setattr(catalog, "discover_openai_models", lambda *a, **k: [])
+    args = argparse.Namespace(yes=True, base_url="http://localhost:9/v1", model=None, value=None)
+    assert cli._import_or_create_provider("NoModels", args) is None
+    assert "model is required" in capsys.readouterr().err
+
+
+_UNAPPENDABLE_CATALOGS = (
+    "provider = []\n",
+    "[provider]\nid = 'other'\nadapter = 'openai'\n",
+    "provider = 'nope'\n",
+)
+
+
+@pytest.mark.parametrize("existing", _UNAPPENDABLE_CATALOGS)
+def test_create_user_provider_stub_never_writes_invalid_toml(tmp_path, monkeypatch, existing):
+    user_catalog = tmp_path / "providers.toml"
+    user_catalog.write_text(existing, encoding="utf-8")
+    monkeypatch.setenv("FREELLMPOOL_CONFIG", str(user_catalog))
+
+    with pytest.raises(ValueError, match=r"\[\[provider\]\]"):
+        create_user_provider_stub(name="Local", base_url="http://localhost:11434/v1", model="m")
+
+    assert user_catalog.read_text(encoding="utf-8") == existing
+
+
+@pytest.mark.parametrize("existing", _UNAPPENDABLE_CATALOGS)
+def test_external_import_never_writes_invalid_toml(tmp_path, monkeypatch, existing):
+    _write_cache(tmp_path, monkeypatch, "https://api.example.test/v1")
+    user_catalog = tmp_path / "providers.toml"
+    user_catalog.write_text(existing, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"\[\[provider\]\]"):
+        import_external_provider_to_user_catalog("P")
+
+    assert user_catalog.read_text(encoding="utf-8") == existing
+
+
+def test_user_provider_writers_detect_existing_ids_from_parsed_records(tmp_path, monkeypatch):
+    import tomllib
+
+    user_catalog = tmp_path / "providers.toml"
+    # Only a comment mentions the id, so the provider does not exist yet.
+    user_catalog.write_text('# id = "local"\n', encoding="utf-8")
+    monkeypatch.setenv("FREELLMPOOL_CONFIG", str(user_catalog))
+
+    for _ in range(2):
+        assert create_user_provider_stub(
+            name="Local", base_url="http://localhost:11434/v1", model="m"
+        ) == "local"
+
+    rows = tomllib.loads(user_catalog.read_text(encoding="utf-8"))["provider"]
+    assert [row["id"] for row in rows] == ["local"]
+    if hasattr(os, "fchmod"):
+        assert stat.S_IMODE(user_catalog.stat().st_mode) == 0o600

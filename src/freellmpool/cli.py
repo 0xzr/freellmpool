@@ -13,16 +13,15 @@ import argparse
 import os
 import shlex
 import sys
-from pathlib import Path
+from typing import Any, cast
 
 from . import __version__
 from .config import (
     configured_providers,
     effective_env,
     load_catalog,
-    resolve_alias,
+    resolve_model_selection,
     settings,
-    split_provider_model,
 )
 from .conformance import (
     FEATURE_ANTHROPIC_MESSAGES,
@@ -48,12 +47,14 @@ from .mode import (
     declared_targets,
     is_wise_enabled,
     render_quota_wise_status,
+    shared_allowance,
+    target_remaining,
     targets_with_declared_headroom,
 )
 from .panel import render_panel_markdown, run_panel
 from .quota import QuotaStore
 from .roles import format_roles, get_role
-from .router import Pool
+from .router import Pool, Target, _parsed_json
 from .routing_modes import PUBLIC_ROUTING_ALIASES, routing_override
 from .savings import format_saved
 from .task_quality import TASK_HINTS
@@ -65,15 +66,12 @@ def _read_stdin() -> str:
     return sys.stdin.read()
 
 
-def _runtime_catalog():
+def _runtime_catalog() -> Any:
     """Built-in plus registered/entry-point providers, merged by provider id."""
 
-    from .plugins import registered_providers
+    from .plugins import with_registered_providers
 
-    by_id = {provider.id: provider for provider in load_catalog()}
-    for provider in registered_providers():
-        by_id[provider.id] = provider
-    return list(by_id.values())
+    return with_registered_providers(load_catalog())
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
@@ -95,20 +93,6 @@ def cmd_ask(args: argparse.Namespace) -> int:
         print(format_roles(), file=sys.stderr)
         return 2
 
-    # Support `--model provider/model` as a shorthand for picking an exact
-    # model on an exact provider (in addition to `--providers` + bare `--model`).
-    # Common OpenAI/Anthropic names (gpt-4o-mini, ...) resolve to a free target.
-    model_filter = resolve_alias(args.model) if args.model else None
-    if model_filter == "auto":
-        model_filter = None
-    provider_filter = args.providers.split(",") if args.providers else None
-    if model_filter and "/" in model_filter:
-        # Only treat the prefix as a provider when it's a real provider id; otherwise keep the
-        # full slash-containing model name (e.g. huggingface/Qwen ids, openrouter :free ids).
-        prov, mdl = split_provider_model(model_filter, {p.id for p in configured_providers()})
-        if prov is not None:
-            provider_filter, model_filter = prov, mdl
-
     system = args.system
     if system is None and role is not None and role.system_prefix is not None:
         system = role.system_prefix
@@ -117,7 +101,18 @@ def cmd_ask(args: argparse.Namespace) -> int:
         system = f"{system}\n{json_rule}" if system else json_rule
 
     pool = Pool.from_default_config()
-    pool_env = getattr(pool, "env", os.environ)
+
+    # `--model provider/model` is shorthand for `--providers provider --model model`
+    # (any provider id in this pool counts as a prefix). With `--providers`, the model
+    # is used literally on those providers.
+    provider_filter, model_filter = resolve_model_selection(
+        args.model or None,
+        args.providers.split(",") if args.providers else None,
+        {p.id for p in pool.providers} if args.model else None,
+        catalog=pool.providers if args.model else (),
+    )
+
+    pool_env = cast("dict[str, str]", getattr(pool, "env", os.environ))
     mode_settings = settings(pool_env)
     has_routing_config = bool(pool_env.get("FREELLMPOOL_ROUTING") or mode_settings.get("routing"))
     wise = is_wise_enabled(pool_env, override=args.mode, settings=mode_settings)
@@ -144,10 +139,36 @@ def cmd_ask(args: argparse.Namespace) -> int:
     task = args.task if args.task is not None else (role.task if role is not None else None)
 
     second_opinion = bool(args.second_opinion or (role is not None and role.name == "second-opinion"))
+    if second_opinion and args.json:
+        print("freellmpool: --json is not supported with --second-opinion", file=sys.stderr)
+        return 2
+
+    # Unless a target is pinned, wise mode spends only declared free quota, for a
+    # single answer and a second-opinion panel alike. "Pinned" means the resolved
+    # selection names a provider or model: `--model auto` or an alias for it is not.
+    wise_snapshot = None
+    if wise and provider_filter is None and model_filter is None:
+        messages = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+        targets = pool.rank_targets(
+            messages,
+            routing=routing,
+            model=model_filter,
+            providers=provider_filter,
+            task=task,
+        )
+        wise_snapshot = pool.quota.snapshot()
+        if declared_quota_exhausted(targets, wise_snapshot):
+            print(
+                "freellmpool: declared local free quota is exhausted in wise mode; "
+                "rerun with an explicit --model or --providers if you want to override.",
+                file=sys.stderr,
+            )
+            return 4
+
     if second_opinion:
-        if args.json:
-            print("freellmpool: --json is not supported with --second-opinion", file=sys.stderr)
-            return 2
         result = run_panel(
             pool,
             prompt=prompt,
@@ -160,6 +181,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
             timeout=args.timeout,
             synthesize=args.synthesize,
             task=task,
+            quota_snapshot=wise_snapshot,
         )
         if not result.answers:
             print("freellmpool: no providers configured", file=sys.stderr)
@@ -167,27 +189,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
         print(render_panel_markdown(result, title="freellmpool second opinion panel"))
         return 0 if result.successful_answers else 4
 
-    if wise and not args.model and not args.providers:
-        messages = []
-        if system:
-            messages.append({"role": "system", "content": system})
-        messages.append({"role": "user", "content": prompt})
-        targets = pool.rank_targets(
-            messages,
-            routing=routing,
-            model=model_filter,
-            providers=provider_filter,
-            task=task,
-        )
-        snapshot = pool.quota.snapshot()
-        if declared_quota_exhausted(targets, snapshot):
-            print(
-                "freellmpool: declared local free quota is exhausted in wise mode; "
-                "rerun with an explicit --model or --providers if you want to override.",
-                file=sys.stderr,
-            )
-            return 4
-        headroom_targets = targets_with_declared_headroom(targets, snapshot)
+    if wise_snapshot is not None:
+        headroom_targets = targets_with_declared_headroom(targets, wise_snapshot)
         if headroom_targets:
             target = headroom_targets[0]
             provider_filter = [target.provider.id]
@@ -221,6 +224,15 @@ def cmd_ask(args: argparse.Namespace) -> int:
             f"\n[served by {reply.provider_id}/{reply.model} · {saved}]",
             file=sys.stderr,
         )
+    if reply.finish_reason:
+        hint = "; raise --max-tokens for a longer answer" if reply.finish_reason == "length" else ""
+        print(
+            f"freellmpool: the answer stopped early ({reply.finish_reason}) and is incomplete{hint}",
+            file=sys.stderr,
+        )
+    if args.json and not _parsed_json(text)[0]:  # standard JSON: no NaN/Infinity
+        print("freellmpool: the answer is not valid JSON", file=sys.stderr)
+        return 4
     return 0
 
 
@@ -236,8 +248,16 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
     swarm. By default its returned answers are synthesized into one answer. The
     genuine rainbow animation runs on a real terminal.
     """
-    from .tokenmax import HARD_CAP, RAINBOW_BANNER, RainbowThrob, fan_out, select_targets
+    from .tokenmax import RAINBOW_BANNER, RainbowThrob, fan_out, parse_max_models, select_targets
 
+    try:
+        max_models = parse_max_models(args.max_models)
+    except ValueError:
+        print(
+            f"freellmpool: --max-models must be a positive integer, got {args.max_models}",
+            file=sys.stderr,
+        )
+        return 3
     stdin = _read_stdin()
     prompt = args.prompt or ""
     if stdin:
@@ -260,7 +280,7 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
         msgs.append({"role": "system", "content": args.system})
     msgs.append({"role": "user", "content": prompt})
 
-    pool_env = getattr(pool, "env", os.environ)
+    pool_env = cast("dict[str, str]", getattr(pool, "env", os.environ))
     mode_settings = settings(pool_env)
     has_routing_config = bool(pool_env.get("FREELLMPOOL_ROUTING") or mode_settings.get("routing"))
     wise = is_wise_enabled(pool_env, override=args.mode, settings=mode_settings)
@@ -288,17 +308,20 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
         headroom_targets = targets_with_declared_headroom(candidates, snapshot)
         if headroom_targets:
             candidates = headroom_targets
-        max_models = args.max_models
-        if max_models is None:
-            max_models = WISE_TOKENMAX_DEFAULT_MODELS
-        limit = max(1, min(HARD_CAP, int(max_models)))
-        picks = candidates[:limit]
+        limit = WISE_TOKENMAX_DEFAULT_MODELS if max_models is None else max_models
+        take = shared_allowance(snapshot)
+        picks: list[Any] = []
+        for target in candidates:
+            if len(picks) >= limit:
+                break
+            if take(target):
+                picks.append(target)
         n_providers = len({target.provider.id for target in picks})
     else:
         if routing_for_mode is None:
-            picks, n_providers = select_targets(pool, msgs, args.max_models)
+            picks, n_providers = select_targets(pool, msgs, max_models)
         else:
-            picks, n_providers = select_targets(pool, msgs, args.max_models, routing=routing_for_mode)
+            picks, n_providers = select_targets(pool, msgs, max_models, routing=routing_for_mode)
     if not picks:
         print("freellmpool: no models available to blast", file=sys.stderr)
         return 3
@@ -327,8 +350,11 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
     if failed:
         shown = ", ".join(failed[:30]) + ("…" if len(failed) > 30 else "")
         print(f"({len(failed)} unavailable: {shown})\n", file=sys.stderr)
+    if not answered:
+        print("freellmpool: no model answered", file=sys.stderr)
+        return 4
 
-    if not args.no_synthesize and answered:
+    if not args.no_synthesize:
         blob = "\n\n".join(f"[{lbl}]\n{txt}" for lbl, txt in answered)
         syn_prompt = (
             "Below are many models' answers to the same question. Synthesize the single "
@@ -412,7 +438,7 @@ def cmd_models(args: argparse.Namespace) -> int:
 
     catalog = _runtime_catalog()
     configured = {p.id for p in configured_providers(catalog)}
-    conformance = ConformanceStore()
+    conformance = ConformanceStore(env=effective_env())
     conformance_snapshot = conformance.snapshot()
     only = set(args.providers.split(",")) if args.providers else None
     if args.json:
@@ -572,7 +598,7 @@ def cmd_badge(args: argparse.Namespace) -> int:
     return 0
 
 
-def _format_capacity_row(row) -> str:
+def _format_capacity_row(row: Any) -> str:
     quota = "?" if row.quota_hint <= 0 else str(row.quota_hint)
     key = "keyless" if row.keyless else (row.key_env or "-")
     expiry = f" expires={row.expires_at}" if row.expires_at else ""
@@ -614,7 +640,7 @@ def cmd_keys_checklist(args: argparse.Namespace) -> int:
     return 0
 
 
-def _choose_provider(catalog, provider_id: str | None):
+def _choose_provider(catalog: Any, provider_id: str | None) -> Any:
     providers = [p for p in catalog if p.key_env]
     if provider_id:
         needle = provider_id.lower()
@@ -647,7 +673,7 @@ def _yes(raw: str) -> bool:
     return raw.strip().lower() in {"y", "yes"}
 
 
-def _load_or_sync_external_catalog():
+def _load_or_sync_external_catalog() -> Any:
     from .catalog import load_external_catalog, sync_external_catalog
 
     external = load_external_catalog()
@@ -686,7 +712,11 @@ def _import_or_create_provider(provider_name: str, args: argparse.Namespace) -> 
                 )
             )
         ):
-            local_id = import_external_provider_to_user_catalog(suggestion.provider.name)
+            try:
+                local_id = import_external_provider_to_user_catalog(suggestion.provider.name)
+            except ValueError as exc:
+                print(f"Could not import provider: {exc}", file=sys.stderr)
+                return None
             print(
                 f"Imported external provider '{suggestion.provider.name}' as local provider '{local_id}'."
             )
@@ -724,7 +754,7 @@ def _import_or_create_provider(provider_name: str, args: argparse.Namespace) -> 
         if not model and not args.yes:
             model = input("Default model id: ").strip()
     try:
-        local_id = create_user_provider_stub(name=provider_name, base_url=base_url, model=model)
+        local_id = create_user_provider_stub(name=provider_name, base_url=base_url, model=model or "")
     except ValueError as exc:
         print(f"Could not create provider: {exc}", file=sys.stderr)
         return None
@@ -756,12 +786,7 @@ def cmd_keys_add(args: argparse.Namespace) -> int:
     from datetime import date
 
     from .config import load_catalog, load_config_file
-    from .key_inventory import (
-        KeyRecord,
-        append_inventory_record,
-        default_config_path,
-        upsert_config_key,
-    )
+    from .key_inventory import KeyRecord, default_config_path, save_key
 
     if getattr(args, "provider_arg", None) and not args.provider:
         args.provider = args.provider_arg
@@ -788,6 +813,10 @@ def cmd_keys_add(args: argparse.Namespace) -> int:
         return 3
 
     existing_keys = load_config_file().get("keys", {})
+    # A `keys` entry that is not a table is refused by save_key below, with
+    # a message to add the key by hand.
+    if not isinstance(existing_keys, dict):
+        existing_keys = {}
     known_env = {str(k): str(v) for k, v in existing_keys.items() if v}
     known_env.update(os.environ)
     extra_values: dict[str, str] = {}
@@ -807,21 +836,23 @@ def cmd_keys_add(args: argparse.Namespace) -> int:
             print("Cancelled.")
             return 1
 
-    config_path = upsert_config_key(provider.key_env, value)
-    for env_var, extra_value in extra_values.items():
-        config_path = upsert_config_key(env_var, extra_value)
-
-    written_names = [str(provider.key_env), *extra_values]
-    inventory_path = append_inventory_record(
-        KeyRecord(
-            provider=provider.id,
-            env_var=provider.key_env,
-            label=args.label or "manual",
-            created_at=date.today().isoformat(),
-            commercial_allowed=args.commercial_allowed,
-            notes=args.notes or "added with freellmpool keys add",
+    try:
+        # Both files are checked before either is written.
+        config_path, inventory_path = save_key(
+            {provider.key_env: value, **extra_values},
+            KeyRecord(
+                provider=provider.id,
+                env_var=provider.key_env,
+                label=args.label or "manual",
+                created_at=date.today().isoformat(),
+                commercial_allowed=args.commercial_allowed,
+                notes=args.notes or "added with freellmpool keys add",
+            ),
         )
-    )
+    except (OSError, ValueError) as exc:
+        print(f"freellmpool: {exc}", file=sys.stderr)
+        return 3
+    written_names = [str(provider.key_env), *extra_values]
 
     print(f"Added {provider.id} key metadata.")
     print(f"Wrote: {', '.join(written_names)}")
@@ -840,7 +871,7 @@ def cmd_capacity_status(args: argparse.Namespace) -> int:
     from .catalog import load_external_catalog, match_local_provider, sync_external_catalog
     from .key_inventory import load_inventory
 
-    external = []
+    external: list[Any] = []
     cache_note = None
     if args.refresh:
         try:
@@ -991,10 +1022,8 @@ def cmd_local_import(args: argparse.Namespace) -> int:
             [
                 "freellmpool",
                 "ask",
-                "--providers",
-                runtime.provider_id,
                 "--model",
-                runtime.models[0],
+                f"{runtime.provider_id}/{runtime.models[0]}",
                 "hello",
             ]
         )
@@ -1114,7 +1143,8 @@ def cmd_conformance_run(args: argparse.Namespace) -> int:
         )
         return 2
     configured = configured_providers(catalog, env)
-    targets = []
+    quota = QuotaStore()
+    targets: list[tuple[Any, str]] = []
     if args.include_disabled:
         if not args.provider or not args.model or args.providers or args.all_models:
             print(
@@ -1150,41 +1180,76 @@ def cmd_conformance_run(args: argparse.Namespace) -> int:
             )
             return 2
         only = {part.strip() for part in args.providers.split(",")} if args.providers else None
+        snapshot = quota.snapshot()
+        exhausted = 0
         for provider in configured:
             if only is not None and provider.id not in only:
                 continue
+            # Without --model, probe only models automatic routing may use: a
+            # pin-only model (for example one spending trial credits) needs --model.
             models = [
                 model
                 for model in provider.models
-                if model.enabled and (args.model is None or model.name == args.model)
+                if model.enabled
+                and (model.auto if args.model is None else model.name == args.model)
             ]
+            if args.model is None:
+                # Spend no probes on a target whose declared daily allowance is used up.
+                with_quota = [
+                    model
+                    for model in models
+                    if target_remaining(Target(provider, model.name, model.rpd), snapshot) != 0
+                ]
+                exhausted += len(models) - len(with_quota)
+                models = with_quota
             if not args.all_models:
                 models = models[:1]
             targets.extend((provider, model.name) for model in models)
         targets = targets[: args.max_targets]
+        if exhausted:
+            print(
+                f"freellmpool: skipped {exhausted} model(s) whose declared daily quota is used up",
+                file=sys.stderr,
+            )
     if not targets:
         print("freellmpool: no configured provider/model matched the conformance filters", file=sys.stderr)
         return 3
 
-    store = ConformanceStore()
-    rows = []
-    for provider, model in targets:
+    store = ConformanceStore(env=env)
+    rows: list[dict[str, Any]] = []
+    for target_provider, target_model in targets:
         results = run_target_canaries(
-            provider,
-            model,
+            target_provider,
+            target_model,
             env=env,
             features=features,
             timeout=args.timeout,
+            quota=quota,
         )
-        for feature, result in results.items():
-            store.record(
-                provider,
-                model,
-                feature,
-                status=result["status"],
-                classification=result["classification"],
+        try:
+            for feature, result in results.items():
+                store.record(
+                    target_provider,
+                    target_model,
+                    feature,
+                    status=result["status"],
+                    classification=result["classification"],
+                )
+        except OSError as exc:
+            # The store refuses to save over evidence it could not read.
+            print(
+                f"freellmpool: could not save conformance evidence to {store.path} "
+                f"({exc.strerror or type(exc).__name__}); earlier evidence was kept",
+                file=sys.stderr,
             )
-        rows.append({"provider": provider.id, "model": model, "features": results})
+            return 1
+        if len(results) < len(features):
+            print(
+                f"freellmpool: {target_provider.id}/{target_model}: stopped after "
+                f"{len(results)} of {len(features)} canaries; its daily quota is used up",
+                file=sys.stderr,
+            )
+        rows.append({"provider": target_provider.id, "model": target_model, "features": results})
     if args.json:
         print(json.dumps(rows, separators=(",", ":"), sort_keys=True))
     else:
@@ -1195,7 +1260,7 @@ def cmd_conformance_run(args: argparse.Namespace) -> int:
     return 0
 
 
-def _conformance_env(catalog) -> dict[str, str]:
+def _conformance_env(catalog: Any) -> dict[str, str]:
     """Merge a bounded workflow secret map, restricted to catalog-declared names."""
 
     import json
@@ -1251,7 +1316,7 @@ def cmd_conformance_status(args: argparse.Namespace) -> int:
     return 0
 
 
-def _in_table(name: str, table) -> bool:
+def _in_table(name: str, table: Any) -> bool:
     from .capability import normalize_model_name
 
     return normalize_model_name(name) in table
@@ -1261,7 +1326,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     from .cache import default_cache_path, default_max_entries
     from .catalog import default_external_catalog_path, load_external_catalog
     from .catalog_validation import validate_catalog
-    from .config import config_diagnostics, effective_env, settings
+    from .config import config_diagnostics, effective_env, settings, user_catalog_error
     from .key_inventory import default_config_path
 
     env = effective_env()
@@ -1283,6 +1348,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if age_hours > 24 * 7:
             external_note += ", stale"
     errors = validate_catalog()
+    # The runtime loader drops an unreadable or malformed user catalog silently.
+    catalog_error = user_catalog_error()
+    if catalog_error:
+        errors.insert(0, catalog_error)
 
     print(f"freellmpool {__version__}")
     print(f"python: {sys.version.split()[0]}")
@@ -1457,36 +1526,13 @@ def _run_tailnet_serve(
         # subprocess stderr (it can include MagicDNS hostnames and other
         # text the user may not want echoed back), and we never print
         # provider API keys.
-        if status.state == STATE_CLI_MISSING:
-            print(
-                "freellmpool: cannot start Tailnet serving — "
-                f"{status.detail}",
-                file=sys.stderr,
-            )
-        elif status.state == STATE_LOGGED_OUT:
-            print(
-                "freellmpool: cannot start Tailnet serving — "
-                f"{status.detail}",
-                file=sys.stderr,
-            )
-        elif status.state == STATE_NO_IPV4:
-            print(
-                "freellmpool: cannot start Tailnet serving — "
-                f"{status.detail}",
-                file=sys.stderr,
-            )
-        elif status.state == STATE_MALFORMED:
-            print(
-                "freellmpool: cannot start Tailnet serving — "
-                f"{status.detail}",
-                file=sys.stderr,
-            )
-        else:  # pragma: no cover - defensive
-            print(
-                "freellmpool: cannot start Tailnet serving — "
-                f"unknown Tailscale state: {status.state}",
-                file=sys.stderr,
-            )
+        known = (STATE_CLI_MISSING, STATE_LOGGED_OUT, STATE_NO_IPV4, STATE_MALFORMED)
+        reason = (
+            status.detail
+            if status.state in known
+            else f"unknown Tailscale state: {status.state}"
+        )
+        print(f"freellmpool: cannot start Tailnet serving — {reason}", file=sys.stderr)
         print(
             "\nHint: `freellmpool proxy` on loopback (127.0.0.1) still works "
             "without Tailscale.",
@@ -1503,7 +1549,7 @@ def _run_tailnet_serve(
         or None
     )
 
-    bind_host = status.ipv4  # type: ignore[assignment]  # safe: usable=True
+    bind_host = cast(str, status.ipv4)  # safe: usable=True
 
     # Non-Tailnet LAN binds need --allow-lan; even Tailnet binds need
     # auth unless --allow-no-auth is passed. assert_bind_safe enforces
@@ -1808,9 +1854,7 @@ def cmd_playground(args: argparse.Namespace) -> int:
     import urllib.error
     import urllib.request
 
-    class _NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            return None
+    from .profiles import _NoRedirect
 
     base = f"http://127.0.0.1:{args.port}"
     try:
@@ -1865,6 +1909,7 @@ def cmd_recipe_run(args: argparse.Namespace) -> int:
         RecipeError,
         collect_recipe_input,
         get_recipe,
+        read_input_file,
         run_recipe,
     )
 
@@ -1880,7 +1925,7 @@ def cmd_recipe_run(args: argparse.Namespace) -> int:
         )
         validation_output = args.validation_output
         if args.validation_output_file:
-            validation_output = Path(args.validation_output_file).read_text(encoding="utf-8")
+            validation_output = read_input_file(args.validation_output_file)
         result = run_recipe(
             Pool.from_default_config(),
             recipe,
@@ -1904,7 +1949,7 @@ def cmd_recipe_run(args: argparse.Namespace) -> int:
 
 def cmd_jobs_add(args: argparse.Namespace) -> int:
     """Queue a recipe or ask job to the local JSONL store."""
-    from .jobs import JOB_KIND_ASK, JOB_KIND_RECIPE, JobError, JobSpec, JobStore
+    from .jobs import JOB_KIND_ASK, JOB_KIND_RECIPE, JobError, JobSpec, JobStore, ask_job_role
 
     try:
         if args.recipe:
@@ -1912,6 +1957,9 @@ def cmd_jobs_add(args: argparse.Namespace) -> int:
                 "kind": JOB_KIND_RECIPE,
                 "recipe": args.recipe,
                 "prompt": args.prompt or "",
+                # Relative --input, --path and --validation-output-file are
+                # read from here when the job runs, wherever the runner is.
+                "cwd": os.getcwd(),
             }
             if args.input:
                 spec_payload["input"] = args.input
@@ -1934,9 +1982,14 @@ def cmd_jobs_add(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 2
+            try:
+                role = ask_job_role(args.role)
+            except JobError as exc:
+                print(f"freellmpool jobs add: {exc}", file=sys.stderr)
+                return 2
             spec_payload = {
                 "kind": JOB_KIND_ASK,
-                "role": args.role,
+                "role": role.name if role is not None else None,
                 "prompt": args.prompt or "",
             }
             if args.max_tokens is not None:
@@ -2138,12 +2191,18 @@ def cmd_profile_show(args: argparse.Namespace) -> int:
 
 
 def cmd_profile_install(args: argparse.Namespace) -> int:
-    from .profiles import get_profile, render_profile_quickstart
+    from .profiles import get_profile, profile_with_base_url, render_profile_quickstart
 
     profile = get_profile(args.name)
     if profile is None:
         print(f"freellmpool: unknown profile '{args.name}'", file=sys.stderr)
         return 3
+    if args.base_url:
+        try:
+            profile = profile_with_base_url(profile, args.base_url)
+        except (TypeError, ValueError):
+            print("freellmpool profile install: invalid --base-url", file=sys.stderr)
+            return 3
     print(render_profile_quickstart(profile))
     print("\nConfig snippets:")
     for label, snippet in sorted(profile.config_snippets.items()):
@@ -2872,6 +2931,11 @@ def build_parser() -> argparse.ArgumentParser:
         "install", help="print copy-pastable setup snippets for a profile"
     )
     p_profile_install.add_argument("name", help="profile name")
+    p_profile_install.add_argument(
+        "--base-url",
+        default=None,
+        help="proxy base URL to put in the snippets (default http://localhost:8080)",
+    )
     p_profile_install.set_defaults(func=cmd_profile_install)
 
     p_profile_doctor = profile_sub.add_parser("doctor", help="check a profile setup")
@@ -2915,7 +2979,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        return args.func(args)
+        return cast(int, args.func(args))
     except (EOFError, KeyboardInterrupt):
         # No input on a non-TTY/piped stdin (or Ctrl-D/Ctrl-C at a prompt) —
         # exit cleanly instead of dumping a traceback.

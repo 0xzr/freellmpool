@@ -19,7 +19,7 @@ def test_release_metadata_versions_match_package() -> None:
     demo = (ROOT / "assets" / "demo.svg").read_text()
     readme = (ROOT / "README.md").read_text()
 
-    assert version == "0.13.0"
+    assert version == "0.14.0"
     assert __version__ == version
     assert server["version"] == version
     assert server["packages"][0]["version"] == version
@@ -54,7 +54,8 @@ def test_runtime_dependencies_guard_stdlib_first_contract() -> None:
 def test_build_backend_is_reproducibly_pinned() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
 
-    assert pyproject["build-system"]["requires"] == ["hatchling==1.32.4"]
+    (requirement,) = pyproject["build-system"]["requires"]
+    assert re.fullmatch(r"hatchling==\d+(\.\d+)+", requirement)
 
 
 def test_readme_has_copy_pastable_tailnet_and_metaswarm_paths() -> None:
@@ -140,7 +141,7 @@ def test_public_docs_describe_the_current_release() -> None:
             encoding="utf-8"
         ),
     ):
-        assert "registry-readiness hardening" in text
+        assert "OpenCode v2" in text
 
 
 def test_vercel_acceptance_claims_match_the_recorded_evidence() -> None:
@@ -300,24 +301,24 @@ def test_pages_dates_match_current_documentation_pass() -> None:
     opencode_guide = (ROOT / "docs" / "run-opencode-on-free-models.html").read_text(
         encoding="utf-8"
     )
-    assert "Page updated 2026-08-29" in index
-    assert "Updated 2026-08-29" in agent_guide
-    assert "Updated 2026-08-29" in opencode_guide
+    assert "Page updated 2026-12-15" in index
+    assert "Updated 2026-12-15" in agent_guide
+    assert "Updated 2026-12-15" in opencode_guide
     assert (
         "<loc>https://0xzr.github.io/freellmpool/</loc>"
-        "<lastmod>2026-08-29</lastmod>"
+        "<lastmod>2026-12-15</lastmod>"
     ) in sitemap
     assert (
         "<loc>https://0xzr.github.io/freellmpool/run-coding-agents-on-free-models.html</loc>"
-        "<lastmod>2026-08-29</lastmod>"
+        "<lastmod>2026-12-15</lastmod>"
     ) in sitemap
     assert (
         "<loc>https://0xzr.github.io/freellmpool/run-opencode-on-free-models.html</loc>"
-        "<lastmod>2026-08-29</lastmod>"
+        "<lastmod>2026-12-15</lastmod>"
     ) in sitemap
     assert (
         "<loc>https://0xzr.github.io/freellmpool/free-llm-api-providers-list.html</loc>"
-        "<lastmod>2026-08-29</lastmod>"
+        "<lastmod>2026-12-15</lastmod>"
     ) in sitemap
 
 
@@ -347,8 +348,11 @@ def test_compose_matches_catalog_credentials_and_persists_runtime_state() -> Non
     }
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 
+    # A bare name passes a credential only when the host sets it. An empty
+    # default (`NAME: ${NAME:-}`) would hide a key saved in the data volume.
     for name in credential_names:
-        assert f"{name}: ${{{name}:-}}" in compose
+        assert f"      - {name}\n" in compose
+    assert ":-}" not in compose
     for retired in ("GITHUB_TOKEN", "LONGCAT_API_KEY"):
         assert retired not in compose
     assert "freellmpool-data:/home/freellmpool/.config/freellmpool" in compose
@@ -380,7 +384,7 @@ def test_pypi_metadata_has_launch_surfaces() -> None:
     assert len(project["description"]) <= 120
     assert f"> {project['description']}" in discovery
     assert (
-        "Catalog on `main`: 23 cataloged providers, 178 enabled chat routes, 443"
+        "Catalog on `main`: 23 cataloged providers, 115 enabled chat routes, 463"
         in promotion
     )
 

@@ -571,8 +571,14 @@ def verify(
         )
         if selected["zero_price"] and cost != 0:
             raise VerificationError("nonzero_returned_cost")
-        prompt_tokens = _usage_token_count(reply.prompt_tokens)
-        completion_tokens = _usage_token_count(reply.completion_tokens)
+        # Judge the provider's own usage object: the client already drops
+        # malformed counters to None, which would hide a hostile report here.
+        usage = raw.get("usage") if isinstance(raw, dict) else None
+        if usage is not None and not isinstance(usage, dict):
+            raise VerificationError("invalid_usage")
+        usage = usage or {}
+        prompt_tokens = _usage_token_count(usage.get("prompt_tokens"))
+        completion_tokens = _usage_token_count(usage.get("completion_tokens"))
         attempts.append(
             {
                 "attempt": attempt,

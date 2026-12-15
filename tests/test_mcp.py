@@ -475,6 +475,62 @@ def test_ask_failover_in_tool(providers, env, quota):
     assert resp["result"]["isError"] is True
 
 
+def test_ask_named_provider_keeps_model_literal(quota):
+    """An MCP provider + model pair is used literally: no prefix re-split, no alias."""
+    from freellmpool.models import Model, Provider
+
+    providers = [
+        Provider(
+            id="requesty",
+            label="Requesty",
+            adapter="openai",
+            base_url="https://requesty.test/v1",
+            auth="none",
+            models=(Model("nvidia/muse-glimmer-30b"),),
+        ),
+        Provider(
+            id="nvidia",
+            label="NVIDIA",
+            adapter="openai",
+            base_url="https://nvidia.test/v1",
+            auth="none",
+            models=(Model("muse-glimmer-30b"),),
+        ),
+        Provider(
+            id="cerebras",
+            label="Cerebras",
+            adapter="openai",
+            base_url="https://cerebras.test/v1",
+            auth="none",
+            models=(Model("llama3.1-8b"), Model("gpt-oss-120b", auto=False)),
+        ),
+    ]
+    post = make_post({})
+    pool = Pool(providers, quota=quota, env={}, post=post)
+    for provider, model in (
+        ("requesty", "nvidia/muse-glimmer-30b"),
+        ("cerebras", "gpt-oss-120b"),  # looks like an OpenAI alias; pin-only on Cerebras
+    ):
+        resp = handle_message(
+            pool,
+            {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "free_llm_ask",
+                    "arguments": {"prompt": "hi", "provider": provider, "model": model},
+                },
+            },
+        )
+        assert resp["result"]["isError"] is False, resp
+    served = [(call["url"].split("/")[2], call["body"]["model"]) for call in post.calls]
+    assert served == [
+        ("requesty.test", "nvidia/muse-glimmer-30b"),
+        ("cerebras.test", "gpt-oss-120b"),
+    ]
+
+
 def test_parse_error_returns_neg32700():
     # serve_stdio emits a JSON-RPC parse error for invalid JSON
     import io
@@ -635,12 +691,27 @@ def test_tools_call_second_opinion_clamps_count(providers, env, quota):
     assert text.count("###") == 5
 
 
-def test_tools_call_second_opinion_reuses_panel_helper(providers, env, quota):
+def test_tools_call_second_opinion_reuses_panel_helper(providers, env, quota, monkeypatch):
     """Second-opinion must reuse the panel behavior, not duplicate it."""
     import freellmpool.mcp_server as mcp
 
-    # After import, the second_opinion handler is the same function object as panel.
-    assert mcp._tool_second_opinion is mcp._tool_panel
+    pool = _pool(providers, env, quota)
+    seen = []
+    monkeypatch.setattr(
+        mcp, "_tool_panel", lambda _pool, args: seen.append(args) or mcp._text("panel")
+    )
+    for name in ("free_llm_panel", "free_llm_second_opinion"):
+        resp = handle_message(
+            pool,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": {"prompt": "hi"}},
+            },
+        )
+        assert resp["result"]["content"][0]["text"] == "panel"
+    assert seen == [{"prompt": "hi"}, {"prompt": "hi"}]
 
 
 def test_tools_call_second_opinion_missing_prompt_is_tool_error(providers, env, quota):
@@ -931,3 +1002,274 @@ def test_tools_call_quota_wise_never_leaks_keys_or_tokens(providers, env, quota)
     text = resp["result"]["content"][0]["text"]
     for needle in ("GROQ_API_KEY", "CEREBRAS_API_KEY", "bearer", "Authorization:"):
         assert needle not in text
+
+
+def test_tools_call_recipe_path_outside_project_root_is_rejected(
+    providers, env, quota, tmp_path, monkeypatch
+):
+    """#155 (@ujjwalD16): a model-supplied glob must not read files outside the project."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_text("INSIDE_MARKER = 1\n", encoding="utf-8")
+    outside = tmp_path / "private.txt"
+    outside.write_text("OUTSIDE_MARKER\n", encoding="utf-8")
+    monkeypatch.chdir(project)
+    monkeypatch.delenv("FREELLMPOOL_PROJECT_ROOT", raising=False)
+    sent: list[dict] = []
+
+    def post(url, headers, body, timeout):
+        sent.append(body)
+        return make_post({})(url, headers, body, timeout)
+
+    pool = _pool(providers, env, quota, post=post)
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 136,
+            "method": "tools/call",
+            "params": {
+                "name": "free_llm_recipe",
+                "arguments": {"name": "repo-summary", "path": str(outside)},
+            },
+        },
+    )
+    assert resp["result"]["isError"] is True
+    assert "outside the project root" in resp["result"]["content"][0]["text"]
+    assert not sent, "no provider call may happen for a rejected path"
+
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 137,
+            "method": "tools/call",
+            "params": {"name": "free_llm_recipe", "arguments": {"name": "repo-summary", "path": "*.py"}},
+        },
+    )
+    assert resp["result"]["isError"] is False
+    assert any("INSIDE_MARKER" in str(body) for body in sent)
+    assert not any("OUTSIDE_MARKER" in str(body) for body in sent)
+
+
+@pytest.mark.parametrize("bad", ["two", True, 0, -1, None])
+def test_tokenmax_rejects_invalid_max_models(providers, env, quota, bad):
+    post = make_post({})
+    pool = _pool(providers, env, quota, post=post)
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {"name": "tokenmax", "arguments": {"prompt": "hi", "max_models": bad}},
+        },
+    )
+    assert resp["result"]["isError"] is True
+    assert "max_models must be a positive integer" in resp["result"]["content"][0]["text"]
+    assert post.calls == []  # nothing was sent to any provider
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("free_llm_panel", {"prompt": "hi", "n": 2}),
+        ("free_llm_second_opinion", {"prompt": "hi", "n": 2}),
+        ("free_llm_battle", {"prompt": "hi", "n": 2}),
+        ("tokenmax", {"prompt": "hi"}),
+    ],
+)
+def test_multi_model_tools_report_error_when_every_model_fails(env, quota, tool, arguments):
+    from freellmpool.models import Model, Provider
+
+    providers = [
+        Provider(
+            id=pid,
+            label=pid.title(),
+            adapter="openai",
+            base_url=f"https://{pid}.test/v1",
+            auth="none",
+            models=(Model(f"{pid}-model"),),
+        )
+        for pid in ("alpha", "beta")
+    ]
+    pool = _pool(providers, env, quota, post=make_post({"test": (400, {"error": "bad"})}))
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        },
+    )
+    assert resp["result"]["isError"] is True
+    text = resp["result"]["content"][0]["text"]
+    assert "alpha/alpha-model" in text and "beta/beta-model" in text  # per-model detail kept
+
+
+def test_tools_call_ask_resolves_a_provider_only_alias(providers, env, quota, monkeypatch):
+    pool = _pool(providers, {**env, "FREELLMPOOL_ALIAS_QUICK": "beta"}, quota)
+    captured = {}
+
+    def fake_chat(messages, **kwargs):
+        captured.update(kwargs)
+        return Reply(text="ok", provider_id="beta", model="beta-1", raw={})
+
+    monkeypatch.setattr(pool, "chat", fake_chat)
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 32,
+            "method": "tools/call",
+            "params": {"name": "free_llm_ask", "arguments": {"prompt": "hi", "model": "quick"}},
+        },
+    )
+
+    assert resp["result"]["isError"] is False
+    assert captured["providers"] == ["beta"]
+    assert captured["model"] is None
+
+
+def test_tools_call_recipe_missing_variable_fails_before_any_provider_call(
+    providers, env, quota
+):
+    post = make_post({})
+    pool = _pool(providers, env, quota, post=post)
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 136,
+            "method": "tools/call",
+            "params": {
+                "name": "free_llm_recipe",
+                "arguments": {"name": "metaswarm-worker-review", "prompt": "worker summary"},
+            },
+        },
+    )
+    assert resp["result"]["isError"] is True
+    text = resp["result"]["content"][0]["text"]
+    assert text.startswith("MissingRecipeVariableError: ")
+    assert "validation_output" in text
+    assert post.calls == []
+
+
+@pytest.mark.parametrize(
+    ("envelope", "reply_id"),
+    [
+        ({"jsonrpc": "1.0", "id": 7}, 7),
+        ({"id": 7}, 7),  # jsonrpc missing
+        ({"jsonrpc": "2.0", "id": {"nested": 1}}, None),
+        ({"jsonrpc": "2.0", "id": [7]}, None),
+        ({"jsonrpc": "2.0", "id": True}, None),
+        ({"jsonrpc": "2.0", "id": None}, None),
+    ],
+)
+def test_malformed_envelope_is_an_invalid_request_and_runs_nothing(
+    providers, env, quota, envelope, reply_id
+):
+    post = make_post({})
+    pool = _pool(providers, env, quota, post)
+    msg = {
+        **envelope,
+        "method": "tools/call",
+        "params": {"name": "free_llm_ask", "arguments": {"prompt": "hi"}},
+    }
+    resp = handle_message(pool, msg)
+    assert resp["error"]["code"] == -32600
+    assert resp["id"] == reply_id
+    assert post.calls == []
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        ["free_llm_ask"],
+        {"name": "free_llm_ask", "arguments": ["hi"]},
+        {"name": "free_llm_ask", "arguments": "prompt=hi"},
+        # empty or false values are not objects either
+        [],
+        False,
+        {"name": "free_llm_ask", "arguments": []},
+        {"name": "free_llm_ask", "arguments": False},
+    ],
+)
+def test_tools_call_rejects_params_that_are_not_objects(providers, env, quota, params):
+    post = make_post({})
+    pool = _pool(providers, env, quota, post)
+    resp = handle_message(
+        pool, {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": params}
+    )
+    assert resp["error"]["code"] == -32602
+    assert resp["id"] == 3
+    assert post.calls == []
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("free_llm_ask", {"model": ["alpha/alpha-small"]}),
+        ("free_llm_ask", {"provider": 7}),
+        ("free_llm_ask", {"routing": {"mode": "fast"}}),
+        ("free_llm_panel", {"routing": ["quality"]}),
+        ("free_llm_battle", {"routing": 1}),
+    ],
+)
+def test_wrongly_typed_target_arguments_are_tool_errors_not_auto_routing(
+    providers, env, quota, tool, arguments
+):
+    post = make_post({})
+    pool = _pool(providers, env, quota, post)
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": {"prompt": "hi", **arguments}},
+        },
+    )
+    assert resp["result"]["isError"] is True
+    (key,) = arguments
+    assert f"'{key}' must be a string" in resp["result"]["content"][0]["text"]
+    assert post.calls == []
+
+
+@pytest.mark.parametrize(
+    ("requested", "negotiated"),
+    [
+        ("2025-06-18", "2025-06-18"),
+        ("2024-11-05", "2024-11-05"),
+        ("2099-12-01", "2025-06-18"),
+        (None, "2025-06-18"),
+        (["2024-11-05"], "2025-06-18"),
+    ],
+)
+def test_initialize_negotiates_a_supported_protocol_version(
+    providers, env, quota, requested, negotiated
+):
+    pool = _pool(providers, env, quota)
+    params = {} if requested is None else {"protocolVersion": requested}
+    resp = handle_message(
+        pool, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params}
+    )
+    assert resp["result"]["protocolVersion"] == negotiated
+
+
+def test_a_non_object_meta_does_not_crash_tools_call(providers, env, quota):
+    post = make_post({})
+    pool = _pool(providers, env, quota, post)
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "free_llm_ask", "arguments": {"prompt": "hi"}, "_meta": ["x"]},
+        },
+        send_notification=lambda message: None,
+    )
+    assert "error" not in resp, resp
+    assert resp["result"]["isError"] is False

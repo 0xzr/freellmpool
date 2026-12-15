@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from helpers import make_post, make_stream_post
 
 from freellmpool import capability as _capability
@@ -651,3 +652,22 @@ def test_achat_routing_override_end_to_end(tmp_path, monkeypatch, quota):
     apool = AsyncPool(pool, apost=apost)
     assert asyncio.run(apool.achat(_HARD, routing="quality")).model == "big"
     assert pool.routing == "fast"
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        (402, "Purchase pre-paid credits to continue using Inference Providers."),
+        (402, "Add usage credits or subscribe and save up to 66%: https://ollama.com/plans"),
+        (402, "You need a subscription to access this API."),
+        (402, "Payment required to access this resource. Visit your billing tab."),
+    ],
+)
+def test_observed_account_billing_messages_back_off_the_whole_provider(status, message):
+    from freellmpool.errors import ProviderHTTPError
+    from freellmpool.router import _is_account_quota_exhaustion
+
+    assert _is_account_quota_exhaustion(ProviderHTTPError(status, message, retryable=False))
+    assert not _is_account_quota_exhaustion(
+        ProviderHTTPError(402, "This model requires a paid plan.", retryable=False)
+    )

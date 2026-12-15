@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import glob
+import itertools
 import json
+import os
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -15,6 +17,30 @@ from .roles import RoleSpec, get_role
 from .router import Pool
 
 RECIPE_SCHEMA_VERSION = "1.0.0"
+
+# Bounds for ``--path`` recipes. The text is pasted into a prompt for a third-party
+# provider, so a broad glob must not read a whole disk or an unbounded file.
+_MAX_PATH_MATCHES = 500
+_MAX_PATH_FILES = 200
+_MAX_PATH_FILE_BYTES = 256 * 1024
+_MAX_PATH_TOTAL_BYTES = 1024 * 1024
+# Credential-shaped files that are never pasted into a prompt, whatever the glob says.
+_SECRET_FILE_NAMES = frozenset(
+    {
+        ".netrc",
+        ".pgpass",
+        ".git-credentials",
+        ".npmrc",
+        ".pypirc",
+        "credentials",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+    }
+)
+_SECRET_DIR_NAMES = frozenset({".ssh", ".gnupg", ".aws", ".docker", ".kube"})
+_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
 
 
 class RecipeError(ValueError):
@@ -29,6 +55,11 @@ class UnknownRecipeError(RecipeError):
 
 class MissingRecipeInputError(RecipeError):
     pass
+
+
+class RecipePathError(RecipeError):
+    """A ``--path`` glob reached outside the approved root or only matched secrets,
+    or an explicitly named input file is a credential file."""
 
 
 class MissingRecipeVariableError(RecipeError):
@@ -142,16 +173,27 @@ def collect_recipe_input(
     stdin: str = "",
     input_file: str | None = None,
     path: str | None = None,
+    path_root: Path | None = None,
+    cwd: str | Path | None = None,
 ) -> tuple[str, str | None]:
+    """Collect a recipe's input text.
+
+    ``path_root`` confines a path-input glob to one directory tree (symlinks are
+    resolved first). The MCP tool passes :func:`project_root`; the CLI and local
+    job queue run with the user's own authority and pass ``None``. Credential
+    files and the freellmpool config directory are skipped either way.
+    A relative ``input_file`` or glob is read from ``cwd`` (default: the current
+    directory); a queued job passes the directory it was queued from.
+    """
     if recipe.input_mode == "path":
         if not path:
             raise MissingRecipeInputError(
                 f"recipe '{recipe.name}' requires --path <glob>; prompt/stdin/--input are not enough"
             )
-        return _path_payload(path), path
+        return _path_payload(path, root=path_root, cwd=cwd), path
 
     if input_file:
-        return Path(input_file).read_text(encoding="utf-8"), None
+        return read_input_file(input_file, cwd=cwd), None
     if stdin.strip():
         return stdin, None
     if prompt.strip():
@@ -202,6 +244,16 @@ def run_recipe(
             timeout=timeout,
             synthesize=synthesize,
         )
+        if not result.successful_answers:
+            # A report headed "0 free models" is not a result; callers (MCP,
+            # CLI, jobs) turn RecipeError into a failure instead of a success.
+            reasons = "; ".join(
+                f"{answer.provider_id}/{answer.model}: {answer.error}"
+                for answer in result.answers
+                if answer.error
+            )
+            detail = reasons[:500] if reasons else "no eligible provider"
+            raise RecipeError(f"no free model answered ({detail})")
         return RecipeRun(recipe=recipe, output=render_panel_markdown(result), prompt=prompt)
 
     reply = pool.ask(
@@ -221,7 +273,10 @@ def run_recipe(
     )
 
 
-def write_recipe_record(run: RecipeRun, *, store=None):
+def write_recipe_record(
+    run: RecipeRun, *, store: Any = None, metadata: dict[str, Any] | None = None
+) -> Any:
+    """Append the run record; ``metadata`` adds fields such as the job id and attempt."""
     from .artifacts import RunRecordStore
 
     store = store or RunRecordStore()
@@ -238,6 +293,7 @@ def write_recipe_record(run: RecipeRun, *, store=None):
             "recipe_version": run.recipe.version,
             "input_mode": run.recipe.input_mode,
             "output_mode": run.recipe.output_mode,
+            **(metadata or {}),
         },
     )
 
@@ -258,22 +314,118 @@ def _load_recipe(path: Any) -> Recipe:
         return Recipe.from_dict(json.load(fh))
 
 
-def _path_payload(pattern: str) -> str:
-    matches = [Path(p) for p in sorted(glob.glob(pattern, recursive=True))]
+def project_root(env: dict[str, str] | None = None) -> Path:
+    """The directory MCP recipe globs may read: ``FREELLMPOOL_PROJECT_ROOT`` or the cwd."""
+    env = env if env is not None else dict(os.environ)
+    configured = env.get("FREELLMPOOL_PROJECT_ROOT", "").strip()
+    return Path(configured).expanduser().resolve() if configured else Path.cwd().resolve()
+
+
+def _config_locations() -> tuple[Path, ...]:
+    """freellmpool's config directory plus any override files: they hold keys.
+
+    Override files are listed individually, so pointing one at a file inside a
+    project does not hide the rest of that project from recipes.
+    """
+    locations = [Path.home() / ".config" / "freellmpool"]
+    for name in ("FREELLMPOOL_CONFIG_FILE", "FREELLMPOOL_CONFIG", "FREELLMPOOL_KEYS_PATH"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            locations.append(Path(value).expanduser())
+    resolved = []
+    for location in locations:
+        try:
+            resolved.append(location.resolve())
+        except OSError:
+            continue
+    return tuple(resolved)
+
+
+def _is_secret_path(path: Path, config_dirs: tuple[Path, ...]) -> bool:
+    name = path.name.lower()
+    if name == ".env" or name.startswith(".env.") or name in _SECRET_FILE_NAMES:
+        return True
+    if name.endswith(_SECRET_SUFFIXES):
+        return True
+    if any(part.lower() in _SECRET_DIR_NAMES for part in path.parts):
+        return True
+    return any(path.is_relative_to(directory) for directory in config_dirs)
+
+
+def read_input_file(name: str, *, cwd: str | Path | None = None) -> str:
+    """Read an explicitly named recipe file (``--input``, ``--validation-output-file``).
+
+    Like a CLI or job ``--path`` glob it is not confined to a project root, but
+    credential files are never read and the text is capped at the glob's total
+    byte limit. A missing or unreadable file raises ``OSError``.
+    """
+    path = Path(cwd or "", name)
+    config_dirs = _config_locations()
+    if _is_secret_path(path, config_dirs) or _is_secret_path(path.resolve(), config_dirs):
+        raise RecipePathError(f"{name} is a credential file, which is never read")
+    return _read_capped(path, _MAX_PATH_TOTAL_BYTES)
+
+
+def _read_capped(path: Path, limit: int) -> str:
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    truncated = len(data) > limit
+    try:
+        text = data[:limit].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if exc.start < limit - 4:  # not just a multi-byte character cut at the cap
+            return "<binary file skipped>"
+        text = data[: exc.start].decode("utf-8")
+    return text + ("\n<truncated>" if truncated else "")
+
+
+def _path_payload(
+    pattern: str, *, root: Path | None = None, cwd: str | Path | None = None
+) -> str:
+    base = root if root is not None else (Path(cwd) if cwd else None)
+    matches = sorted(
+        itertools.islice(
+            glob.iglob(pattern, root_dir=base, recursive=True), _MAX_PATH_MATCHES
+        )
+    )
     if not matches:
         raise MissingRecipeInputError(f"--path matched no files: {pattern}")
+    config_dirs = _config_locations()
     parts: list[str] = []
-    for path in matches:
-        if path.is_dir():
-            continue
+    total = 0
+    outside = secret = 0
+    for match in matches:
+        shown = Path(match)
+        path = base / shown if base is not None and not shown.is_absolute() else shown
         try:
-            text = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            text = "<binary file skipped>"
+            real = path.resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if root is not None and not real.is_relative_to(root):
+            outside += 1
+            continue
+        if not real.is_file():
+            continue
+        if _is_secret_path(real, config_dirs) or _is_secret_path(path, config_dirs):
+            secret += 1
+            continue
+        if len(parts) >= _MAX_PATH_FILES or total >= _MAX_PATH_TOTAL_BYTES:
+            parts.append(f"<stopped after {len(parts)} files / {total} bytes>")
+            break
+        try:
+            text = _read_capped(real, min(_MAX_PATH_FILE_BYTES, _MAX_PATH_TOTAL_BYTES - total))
         except OSError as exc:
-            text = f"<could not read: {exc}>"
-        parts.append(f"--- {path} ---\n{text}")
+            text = f"<could not read: {exc.strerror or type(exc).__name__}>"
+        total += len(text.encode("utf-8"))
+        parts.append(f"--- {shown} ---\n{text}")
     if not parts:
+        if outside:
+            raise RecipePathError(
+                f"--path matched only files outside the project root {root} "
+                "(set FREELLMPOOL_PROJECT_ROOT to allow another directory)"
+            )
+        if secret:
+            raise RecipePathError("--path matched only credential files, which are never read")
         raise MissingRecipeInputError(f"--path matched no readable files: {pattern}")
     return "\n\n".join(parts)
 

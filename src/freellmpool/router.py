@@ -8,11 +8,13 @@ and per-day budgets as it goes.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,7 +39,12 @@ from .config import (
     load_transcribers,
     settings,
 )
-from .conformance import ConformanceStore, default_conformance_path, required_features
+from .conformance import (
+    ConformanceStore,
+    default_conformance_path,
+    required_features,
+    target_fingerprint,
+)
 from .context import context_limit_from_error, estimate_input_tokens
 from .errors import (
     AllProvidersExhausted,
@@ -46,6 +53,7 @@ from .errors import (
     ProviderHTTPError,
 )
 from .metrics import Metrics, score_stat
+from .mode import target_remaining
 from .models import EmbedReply, Provider, Reply, TranscribeReply
 from .observe import EventHook, emit
 from .quota import QuotaStore
@@ -125,6 +133,189 @@ def _is_health_failure(exc: Exception) -> bool:
     return True  # connection error, timeout, etc.
 
 
+_JSON_FENCE = re.compile(r"\A```(?:json)?[ \t]*\n(.*)\n```\Z", re.DOTALL)
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not standard JSON")
+
+
+def _parsed_json(text: str) -> tuple[bool, Any]:
+    """Parse standard JSON only: NaN and Infinity are rejected."""
+    try:
+        return True, json.loads(text, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return False, None
+
+
+def _tool_call_problem(
+    calls: list[Any], tools: Any, tool_choice: Any, finish_reason: str | None
+) -> str | None:
+    """Why a reply's tool calls must not be executed, or None if they can."""
+    if not tools:
+        return "tool call without any offered tool"
+    if tool_choice == "none":
+        return "tool call although tool_choice is none"
+    if finish_reason in ("length", "content_filter"):
+        return f"tool call stopped early ({finish_reason})"
+    offered = {
+        tool["function"]["name"]
+        for tool in tools
+        if isinstance(tool, dict)
+        and tool.get("type", "function") == "function"
+        and isinstance(tool.get("function"), dict)
+        and isinstance(tool["function"].get("name"), str)
+    }
+    forced = None
+    if isinstance(tool_choice, dict) and isinstance(tool_choice.get("function"), dict):
+        forced = tool_choice["function"].get("name")
+    for call in calls:
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict):
+            return "malformed tool call"
+        name = function.get("name")
+        if not isinstance(name, str) or name not in offered:
+            return "tool call for a function that was not offered"
+        if forced and name != forced:
+            return "tool call for a different function than tool_choice requires"
+        arguments = function.get("arguments")
+        ok, value = _parsed_json(arguments) if isinstance(arguments, str) else (False, None)
+        if not ok or not isinstance(value, dict):
+            return "tool call arguments are not a JSON object"
+    return None
+
+
+def _cache_identity(target: Target, env: dict[str, str]) -> str | None:
+    """The endpoint a cached answer came from, as conformance evidence names it
+    (the URL requests really go to, Cloudflare's account id filled in). None
+    for a plugin adapter, whose implementation has no stable identity."""
+    from .plugins import registered_adapters  # lazy: avoids import cycle
+
+    if target.provider.adapter in registered_adapters():
+        return None
+    return target_fingerprint(target.provider, target.model, env=env)
+
+
+def _cache_entry(reply: Reply, target: Target, env: dict[str, str]) -> dict[str, Any] | None:
+    """What the response cache stores for a reply, including which endpoint
+    answered (a changed base URL, account or adapter must not replay old
+    answers); None when the answer must not be cached."""
+    identity = _cache_identity(target, env)
+    if identity is None:
+        return None
+    return {
+        "target": identity,
+        "text": reply.text,
+        "provider_id": reply.provider_id,
+        "model": reply.model,
+        "prompt_tokens": reply.prompt_tokens,
+        "completion_tokens": reply.completion_tokens,
+        "message": reply.message,
+    }
+
+
+def _cached_reply(
+    hit: dict[str, Any] | None, candidates: Iterable[Target], env: dict[str, str]
+) -> Reply | None:
+    """A cache hit as a Reply, or None when it cannot serve this request: the
+    entry must be well formed and its target must still be a candidate (it may
+    have been disabled, removed, or excluded by a feature requirement since),
+    with the same provider endpoint and adapter that produced the answer."""
+    if not isinstance(hit, dict):
+        return None
+    text, provider_id, model = hit.get("text"), hit.get("provider_id"), hit.get("model")
+    message = hit.get("message")
+    if not (
+        isinstance(text, str)
+        and isinstance(provider_id, str)
+        and isinstance(model, str)
+        and (message is None or isinstance(message, dict))
+    ):
+        return None
+    fingerprint = hit.get("target")
+    if not any(
+        t.provider.id == provider_id
+        and t.model == model
+        and fingerprint is not None
+        and fingerprint == _cache_identity(t, env)
+        for t in candidates
+    ):
+        return None
+    return Reply(
+        text=text,
+        provider_id=provider_id,
+        model=model,
+        raw={},
+        prompt_tokens=_client._token_count(hit.get("prompt_tokens")),
+        completion_tokens=_client._token_count(hit.get("completion_tokens")),
+        message=message,
+        cached=True,
+    )
+
+
+def _exhausted(
+    attempts: list[tuple[str, str]],
+    client_error: ProviderHTTPError | None,
+    *,
+    context_only: bool = False,
+    est_tokens: int = 0,
+) -> Exception:
+    """The error for a request no target could serve: a pure context overflow,
+    else the first non-retryable client error, else plain exhaustion."""
+    if context_only:
+        return ContextWindowExceeded(attempts, est_tokens=est_tokens)
+    if client_error is not None:
+        return AllProvidersExhausted(
+            attempts, client_status=client_error.status, client_message=str(client_error)
+        )
+    return AllProvidersExhausted(attempts)
+
+
+def _reply_problem(
+    reply: Reply, tool_choice: Any, response_format: Any = None, tools: Any = None
+) -> str | None:
+    """Why a decoded reply must not count as a success, or None if it can.
+
+    Tool calls must target an offered function with JSON-object arguments
+    (and the forced one, if any). For a JSON ``response_format`` the text must
+    be standard JSON (an object for ``json_object``). A reply wrapped in one
+    Markdown code fence is unwrapped in place, since many free models add the
+    fence even in JSON mode.
+    """
+    tool_calls = reply.message.get("tool_calls") if reply.message else None
+    if tool_calls and reply.message is not None:
+        # Plugin adapters build ``message`` themselves: keep only the normalized
+        # list (ids, ``type``, text arguments) that every protocol converter reads.
+        normalized = _client._valid_tool_calls(tool_calls)
+        if not isinstance(tool_calls, list) or len(normalized) != len(tool_calls):
+            return "malformed tool call"
+        reply.message["tool_calls"] = tool_calls = normalized
+    has_tool_calls = bool(tool_calls)
+    if not reply.text and not has_tool_calls:
+        return "empty completion"
+    required = tool_choice == "required" or (
+        isinstance(tool_choice, dict) and tool_choice.get("type") == "function"
+    )
+    if required and not has_tool_calls:
+        return "no tool call for a required tool_choice"
+    if has_tool_calls:
+        problem = _tool_call_problem(tool_calls or [], tools, tool_choice, reply.finish_reason)
+        if problem is not None:
+            return problem
+    kind = response_format.get("type") if isinstance(response_format, dict) else None
+    if kind in ("json_object", "json_schema") and not has_tool_calls:
+        text = reply.text.strip()
+        ok, value = _parsed_json(text)
+        fenced = None if ok else _JSON_FENCE.match(text)
+        if fenced:
+            ok, value = _parsed_json(fenced.group(1))
+        if not ok or (kind == "json_object" and not isinstance(value, dict)):
+            return "reply is not the requested JSON"
+        if fenced:
+            reply.text = fenced.group(1).strip()
+    return None
+
+
 def _is_account_quota_exhaustion(
     exc: ProviderHTTPError,
     provider_id: str | None = None,
@@ -144,6 +335,12 @@ def _is_account_quota_exhaustion(
             "quota exhausted",
             "quota has been exhausted",
             "credit balance",
+            # Observed in the 2026-12-15 refresh: account-level, not per model.
+            "purchase pre-paid credits",  # Hugging Face
+            "add usage credits",  # Ollama Cloud
+            "subscription to access this api",  # Mistral free mode
+            "payment required to access this resource",  # Cerebras
+            "free-models-per-day",  # OpenRouter: one daily allowance per account
         )
     )
 
@@ -189,8 +386,9 @@ class Target:
 class _ChatAttempt:
     target: Target
     allow_defer: bool = False
-    retry_error: Exception | None = None
     lease: HealthLease | None = None
+    # Set only on a deferred retry: the clock time it becomes eligible.
+    retry_at: float | None = None
 
 
 def _provider_first_wave(targets: list[Target]) -> tuple[list[Target], list[Target]]:
@@ -239,28 +437,17 @@ class Pool:
         conformance: ConformanceStore | None = None,
     ):
         self.providers = providers
-        targets: list[Target] = []
+        # Auto-routable targets, plus every target by model name for explicit pins.
         enabled_targets: list[Target] = []
-        targets_by_provider: dict[str, list[Target]] = {}
-        enabled_by_provider: dict[str, list[Target]] = {}
         targets_by_model: dict[str, list[Target]] = {}
-        enabled_by_model: dict[str, list[Target]] = {}
         for provider in providers:
             for model_obj in provider.models:
                 target = Target(provider, model_obj.name, model_obj.rpd, model_obj.context)
-                targets.append(target)
-                targets_by_provider.setdefault(provider.id, []).append(target)
                 targets_by_model.setdefault(model_obj.name, []).append(target)
                 if model_obj.enabled and model_obj.auto:
                     enabled_targets.append(target)
-                    enabled_by_provider.setdefault(provider.id, []).append(target)
-                    enabled_by_model.setdefault(model_obj.name, []).append(target)
-        self._targets = tuple(targets)
         self._enabled_targets = tuple(enabled_targets)
-        self._targets_by_provider = {k: tuple(v) for k, v in targets_by_provider.items()}
-        self._enabled_targets_by_provider = {k: tuple(v) for k, v in enabled_by_provider.items()}
         self._targets_by_model = {k: tuple(v) for k, v in targets_by_model.items()}
-        self._enabled_targets_by_model = {k: tuple(v) for k, v in enabled_by_model.items()}
         self.embedders = embedders or []
         self.transcribers = transcribers or []
         self.env = env if env is not None else dict(os.environ)
@@ -282,7 +469,9 @@ class Pool:
         self._clock = clock or time.monotonic
         self.metrics = metrics or Metrics()
         self.route_health = route_health
-        self.conformance = conformance
+        # Evidence is per endpoint (a Cloudflare account id is part of one), so a
+        # store passed in without an environment reads under this pool's.
+        self.conformance = conformance.bound_to(self.env) if conformance is not None else None
         # "fair"   — least-used provider first, then least-used model in provider.
         # "fast"   — lowest measured provider latency / failure penalty first.
         # "quality"— match prompt difficulty to model capability (benchmark-scored),
@@ -319,7 +508,7 @@ class Pool:
         if self._stats_store is not None:
             self._stats_store.add(**deltas)
 
-    def stats_snapshot(self) -> dict:
+    def stats_snapshot(self) -> dict[str, Any]:
         """A consistent copy of the session stats counters, read under the lock so
         readers (/status, MCP, CLI) never see a torn requests/tokens pair."""
         with self._stats_lock:
@@ -332,7 +521,7 @@ class Pool:
             if callable(flush):
                 flush()
 
-    def _chat_post_once(self, url: str, headers: dict, body: dict, timeout: float):
+    def _chat_post_once(self, url: str, headers: dict[str, Any], body: dict[str, Any], timeout: float) -> Any:
         """Use one built-in transport attempt while preserving injected post APIs."""
         if self._post is default_post:
             return default_post(url, headers, body, timeout, max_attempts=1)
@@ -355,14 +544,14 @@ class Pool:
                 result[provider_id] = max(result.get(provider_id, 0.0), remaining)
         return result
 
-    def lifetime_stats(self) -> dict:
+    def lifetime_stats(self) -> dict[str, Any]:
         """Persistent lifetime totals (+ first_seen), or the in-memory session
         totals if no persistent store is wired."""
         if self._stats_store is not None:
             return self._stats_store.snapshot()
         return {**self.stats_snapshot(), "first_seen": None}
 
-    def route_health_snapshot(self):
+    def route_health_snapshot(self) -> Any:
         """Persistent health rows for status surfaces, or an empty mapping."""
         return self.route_health.snapshot() if self.route_health is not None else {}
 
@@ -370,7 +559,7 @@ class Pool:
         """Persistent per-model circuit reset times for readiness surfaces."""
         return self.route_health.route_cooldowns() if self.route_health is not None else {}
 
-    def conformance_snapshot(self) -> dict:
+    def conformance_snapshot(self) -> dict[str, Any]:
         """Sanitized per-model protocol evidence for status/model surfaces."""
 
         return self.conformance.snapshot() if self.conformance is not None else {
@@ -464,6 +653,16 @@ class Pool:
                 (f"{target.provider.id}/*", target.name), lease=lease
             )
 
+    def _record_dispatch_failure(
+        self, target: Target, exc: Exception, lease: HealthLease
+    ) -> None:
+        """Record a failed dispatch, unless our own connection pool was saturated
+        and the request never reached the provider."""
+        if _client._is_local_pool_timeout(exc):
+            self._release_local_saturation(target, lease)
+        else:
+            self._record_route_failure(target, exc, lease)
+
     def rank_targets(
         self,
         messages: list[dict[str, Any]],
@@ -555,18 +754,11 @@ class Pool:
         post: PostFn = default_post,
         on_event: EventHook | None = None,
     ) -> Pool:
-        from .plugins import registered_providers  # lazy: avoids import cycle
+        from .plugins import with_registered_providers  # lazy: avoids import cycle
 
         # Merge config.toml [keys] underneath the real environment.
         env = effective_env(env)
-        # Merge plugin providers by id (a plugin reusing a built-in id overrides
-        # it, same as user-catalog overrides) — never two providers with one id,
-        # which would split quota/metrics/cooldown.
-        by_id = {p.id: p for p in load_catalog()}
-        for p in registered_providers():
-            by_id[p.id] = p
-        catalog = list(by_id.values())
-        providers = configured_providers(catalog, env)
+        providers = configured_providers(with_registered_providers(load_catalog()), env)
         embedders = configured_embedders(load_embedders(), env)
         transcribers = configured_transcribers(load_transcribers(), env)
         cfg = settings(env)
@@ -611,7 +803,7 @@ class Pool:
                     _SUCCESS_FLUSH_INTERVAL,
                 ),
             ),
-            conformance=ConformanceStore(default_conformance_path(env)),
+            conformance=ConformanceStore(default_conformance_path(env), env=env),
         )
 
     def embed(
@@ -626,17 +818,20 @@ class Pool:
         inputs = [texts] if isinstance(texts, str) else list(texts)
         if not self.embedders:
             raise NoProvidersConfigured(
-                "no embedder configured; set a key for one of: cohere, github, "
-                "cloudflare, mistral, nvidia (see docs/ACCOUNTS.md)"
+                "no embedder configured; set a key for one of: cohere, "
+                "cloudflare, nvidia (see docs/ACCOUNTS.md)"
             )
         include = {p.strip() for p in providers} if providers else None
+        # Like chat, an exact provider+model pin may use a row that is disabled
+        # for automatic selection (e.g. a paid-plan route).
+        exact_pin = model is not None and include is not None and len(include) == 1
         attempts: list[tuple[str, str]] = []
         client_error: ProviderHTTPError | None = None
         for emb in self.embedders:
             if include is not None and emb.id not in include:
                 continue
             for m in emb.models:
-                if not m.enabled:
+                if not m.enabled and not exact_pin:
                     continue
                 if model is not None and m.name != model:
                     continue
@@ -658,7 +853,7 @@ class Pool:
                     )
                 except Exception as exc:  # noqa: BLE001 — try the next embedder
                     attempts.append((target.name, f"{type(exc).__name__}: {exc}"))
-                    self._record_route_failure(target, exc, lease)
+                    self._record_dispatch_failure(target, exc, lease)
                     if (
                         isinstance(exc, ProviderHTTPError)
                         and not exc.retryable
@@ -679,13 +874,7 @@ class Pool:
                 return reply
         if not attempts:  # provider/model pins matched no configured embedder
             raise NoProvidersConfigured("no candidate embedder/model matched the given filters")
-        if client_error is not None:
-            raise AllProvidersExhausted(
-                attempts,
-                client_status=client_error.status,
-                client_message=str(client_error),
-            )
-        raise AllProvidersExhausted(attempts)
+        raise _exhausted(attempts, client_error)
 
     def transcribe(
         self,
@@ -704,13 +893,14 @@ class Pool:
                 "no transcriber configured; set a key for one of: groq (see docs/ACCOUNTS.md)"
             )
         include = {p.strip() for p in providers} if providers else None
+        exact_pin = model is not None and include is not None and len(include) == 1
         attempts: list[tuple[str, str]] = []
         client_error: ProviderHTTPError | None = None
         for tr in self.transcribers:
             if include is not None and tr.id not in include:
                 continue
             for m in tr.models:
-                if not m.enabled:
+                if not m.enabled and not exact_pin:
                     continue
                 if model is not None and m.name != model:
                     continue
@@ -735,7 +925,7 @@ class Pool:
                     )
                 except Exception as exc:  # noqa: BLE001 — try the next transcriber
                     attempts.append((target.name, f"{type(exc).__name__}: {exc}"))
-                    self._record_route_failure(target, exc, lease)
+                    self._record_dispatch_failure(target, exc, lease)
                     if (
                         isinstance(exc, ProviderHTTPError)
                         and not exc.retryable
@@ -754,13 +944,7 @@ class Pool:
                 return reply
         if not attempts:  # provider/model pins matched no configured transcriber
             raise NoProvidersConfigured("no candidate transcriber/model matched the given filters")
-        if client_error is not None:
-            raise AllProvidersExhausted(
-                attempts,
-                client_status=client_error.status,
-                client_message=str(client_error),
-            )
-        raise AllProvidersExhausted(attempts)
+        raise _exhausted(attempts, client_error)
 
     # ---- candidate ordering -------------------------------------------
 
@@ -782,12 +966,87 @@ class Pool:
         *,
         exact_pin: bool,
     ) -> list[Target]:
-        """Restrict feature requests to verified targets while preserving exact pins."""
+        """Drop targets recorded as rejecting a required feature; keep exact pins."""
 
         wanted = frozenset(features)
         if not wanted or exact_pin or self.conformance is None:
             return targets
-        return self.conformance.verified_targets(targets, wanted)
+        return self.conformance.eligible_targets(targets, wanted)
+
+    def _retry_at(self, exc: Exception) -> float:
+        """When a deferred retry of a failed attempt may run (Retry-After or backoff)."""
+        retry_after = exc.retry_after if isinstance(exc, ProviderHTTPError) else None
+        wait = retry_after if retry_after is not None else _client._RETRY_BACKOFF_S
+        return self._clock() + max(0.0, wait)
+
+    def _verified_set(
+        self,
+        targets: list[Target],
+        features: Iterable[str],
+        *,
+        exact_pin: bool,
+    ) -> frozenset[Target]:
+        """Targets with passing conformance evidence for every wanted feature."""
+
+        wanted = frozenset(features)
+        if not wanted or exact_pin or self.conformance is None or not targets:
+            return frozenset()
+        return frozenset(self.conformance.verified_targets(targets, wanted))
+
+    def _prefer_verified(
+        self,
+        targets: list[Target],
+        features: Iterable[str],
+        *,
+        exact_pin: bool,
+    ) -> list[Target]:
+        """Stable-partition an ordered route list: conformance-verified targets first."""
+
+        verified = self._verified_set(targets, features, exact_pin=exact_pin)
+        if not verified:
+            return targets
+        return [t for t in targets if t in verified] + [t for t in targets if t not in verified]
+
+    def _attempt_queues(
+        self,
+        targets: list[Target],
+        verified: frozenset[Target],
+        *,
+        exact_pin: bool,
+    ) -> tuple[deque[_ChatAttempt], deque[_ChatAttempt]]:
+        """Plan the failover order for one buffered chat (shared by sync and async).
+
+        Providers that are cooling down or backed off go last, not skipped, so a
+        transient 429 never fails a request outright; each target's state is read
+        once so a concurrent 429 cannot put it in both buckets. Among the rest,
+        conformance-verified targets come first. With several usable providers,
+        each tier tries one target per provider (those may defer a Retry-After)
+        before a second model of the same provider.
+        """
+        now = self._clock()
+        targets = [t for t in targets if t in verified] + [t for t in targets if t not in verified]
+        cooled = {
+            t
+            for t in targets
+            if self._cooled(t.provider.id, now) or self._account_backed_off(t.provider.id, now)
+        }
+        sequence = [t for t in targets if t not in cooled] + [t for t in targets if t in cooled]
+        usable = {
+            t.provider.id
+            for t in sequence
+            if t.provider.keyless or t.provider.api_key(self.env) is not None
+        }
+        if exact_pin or len(usable) <= 1:
+            return deque(_ChatAttempt(t) for t in sequence), deque()
+        lead = [t for t in sequence if t in verified and t not in cooled]
+        pending: deque[_ChatAttempt] = deque()
+        if lead:
+            first, rest = _provider_first_wave(lead)
+            pending.extend(_ChatAttempt(t, allow_defer=True) for t in first)
+            pending.extend(_ChatAttempt(t) for t in rest)
+        first, rest = _provider_first_wave([t for t in sequence if t not in lead])
+        pending.extend(_ChatAttempt(t, allow_defer=True) for t in first)
+        return pending, deque(_ChatAttempt(t) for t in rest)
 
     def _order(
         self,
@@ -837,12 +1096,12 @@ class Pool:
             return int(snap.get(f"{t.provider.id}::{t.model}", 0))
 
         def over_of(t: Target) -> int:
-            return 1 if (t.rpd > 0 and used_of(t) >= t.rpd) else 0
+            return 1 if target_remaining(t, snap) == 0 else 0
 
-        def stat_of(t: Target):
+        def stat_of(t: Target) -> Any:
             return msnap.get(t.name)
 
-        def health_of(t: Target):
+        def health_of(t: Target) -> Any:
             return hsnap.get(t.name)
 
         def failing_of(t: Target) -> bool:
@@ -915,7 +1174,7 @@ class Pool:
                     latency = health.ewma_ms if health is not None else None
                 if latency is None:
                     return _QUALITY_UNKNOWN_LAT
-                return min(latency / 1000.0, _QUALITY_SLOW_S) / _QUALITY_SLOW_S
+                return float(min(latency / 1000.0, _QUALITY_SLOW_S) / _QUALITY_SLOW_S)
 
             def quality_key(t: Target) -> tuple[int, int, float, int]:
                 # over-budget, then known-failing sink to the back (still reachable);
@@ -983,7 +1242,7 @@ class Pool:
                 return (1 if stats.all_over else 0, stats.best_score, stats.used)
 
             provider_order = sorted(by_provider, key=provider_fast_key)
-            target_key = target_fast_key
+            target_key: Callable[[Target], tuple[Any, ...]] = target_fast_key
         elif mode == "spread":
 
             def provider_spread_key(provider_id: str) -> tuple[int, int, int, float]:
@@ -1029,8 +1288,8 @@ class Pool:
         max_tokens: int = 1024,
         temperature: float = 0.0,
         timeout: float = 90.0,
-        tools: list | None = None,
-        tool_choice=None,
+        tools: list[Any] | None = None,
+        tool_choice: Any = None,
         routing: str | None = None,
         task: str | None = None,
     ) -> Reply:
@@ -1067,9 +1326,9 @@ class Pool:
         max_tokens: int = 1024,
         temperature: float = 0.0,
         timeout: float = 90.0,
-        tools: list | None = None,
-        tool_choice=None,
-        response_format=None,
+        tools: list[Any] | None = None,
+        tool_choice: Any = None,
+        response_format: Any = None,
         protocol: str | None = None,
         routing: str | None = None,
         task: str | None = None,
@@ -1122,33 +1381,11 @@ class Pool:
                 protocol=protocol,
                 task=resolved_task,
             )
-            hit = self._cache.get(cache_key)
-            feature_cache_eligible = (
-                hit is not None
-                and (
-                    not features
-                    or exact_pin
-                    or self.conformance is None
-                    or any(
-                        target.provider.id == hit.get("provider_id")
-                        and target.model == hit.get("model")
-                        for target in candidates
-                    )
-                )
-            )
-            if hit is not None and feature_cache_eligible:
+            cached = _cached_reply(self._cache.get(cache_key), candidates, self.env)
+            if cached is not None:
                 emit(self._on_event, "cache_hit", key=cache_key)
                 self._bump_stats(cache_hits=1)
-                return Reply(
-                    text=hit.get("text", ""),
-                    provider_id=hit.get("provider_id", "cache"),
-                    model=hit.get("model", "?"),
-                    raw={},
-                    prompt_tokens=hit.get("prompt_tokens"),
-                    completion_tokens=hit.get("completion_tokens"),
-                    message=hit.get("message"),
-                    cached=True,
-                )
+                return cached
             emit(self._on_event, "cache_miss", key=cache_key)
 
         difficulty = prompt_difficulty(messages, max_tokens, tools) if eff == "quality" else None
@@ -1160,45 +1397,18 @@ class Pool:
         )
         if not targets:
             raise NoProvidersConfigured("no candidate (provider, model) matched the given filters")
-
-        # Providers recently rate-limited (429) are tried last, not skipped — so
-        # a transient cooldown never makes a request fail outright. Read each
-        # target's cooldown state exactly once so a concurrent 429 can't place the
-        # same target in both buckets.
-        now = self._clock()
-        deadline = now + max(0.0, timeout)
-        states = [
-            (
-                t,
-                self._cooled(t.provider.id, now)
-                or self._account_backed_off(t.provider.id, now),
-            )
-            for t in targets
-        ]
-        sequence = [t for t, c in states if not c] + [t for t, c in states if c]
-
-        usable_provider_ids = {
-            target.provider.id
-            for target in sequence
-            if target.provider.keyless or target.provider.api_key(self.env) is not None
-        }
-        diversity_retry = not exact_pin and len(usable_provider_ids) > 1
-        if diversity_retry:
-            first_wave, later_targets = _provider_first_wave(sequence)
-            pending = deque(_ChatAttempt(target, allow_defer=True) for target in first_wave)
-            fallback = deque(_ChatAttempt(target) for target in later_targets)
-        else:
-            pending = deque(_ChatAttempt(target) for target in sequence)
-            fallback = deque()
+        verified = self._verified_set(targets, features, exact_pin=exact_pin)
+        deadline = self._clock() + max(0.0, timeout)
+        pending, fallback = self._attempt_queues(targets, verified, exact_pin=exact_pin)
         deferred: deque[_ChatAttempt] = deque()
 
         attempts: list[tuple[str, str]] = []
         unavailable_providers: set[str] = set()  # provider-wide quota failures this request
+        exhausted_accounts: set[str] = set()  # account-wide exhaustion this request
         client_error: ProviderHTTPError | None = None  # first non-retryable 4xx seen
         # Context-window awareness: estimate the request size once, skip models we
         # already know are too small, and fail loudly if nothing fits.
         est_tokens = estimate_input_tokens(messages, tools)
-        needed = est_tokens + max_tokens
         ctx_overflow = False
         non_ctx_failure = False
         while pending or deferred or fallback:
@@ -1209,15 +1419,15 @@ class Pool:
             else:
                 attempt = fallback.popleft()
             target = attempt.target
-            is_deferred = attempt.retry_error is not None
-            if is_deferred:
-                retry_after = (
-                    attempt.retry_error.retry_after
-                    if isinstance(attempt.retry_error, ProviderHTTPError)
-                    else None
-                )
+            is_deferred = attempt.retry_at is not None
+            if is_deferred and target.provider.id in exhausted_accounts:
+                # The account ran out after this retry was queued; waiting is pointless.
+                attempts.append((target.name, "skipped (provider account exhausted this request)"))
+                continue
+            if attempt.retry_at is not None:
+                # Only the part of the wait that other attempts have not used up.
                 delay = _client._retry_delay_seconds(
-                    retry_after,
+                    max(0.0, attempt.retry_at - self._clock()),
                     0,
                     deadline,
                     self._clock,
@@ -1237,6 +1447,7 @@ class Pool:
                 attempts.append((target.name, "missing api key"))
                 continue
             cap = self._effective_context(target)
+            needed = est_tokens + _client.effective_max_tokens(target.model, max_tokens)
             if cap is not None and needed > cap:
                 attempts.append(
                     (target.name, f"skipped (context ~{cap} < needed ~{needed} tokens)")
@@ -1302,6 +1513,7 @@ class Pool:
                 if account_exhausted:
                     self._mark_account_backoff(target.provider.id, self._clock())
                     unavailable_providers.add(target.provider.id)
+                    exhausted_accounts.add(target.provider.id)
                 # Any non-context failure (incl. a rate-limit, which might have fit)
                 # means "too long" isn't provably the whole story — stay generic.
                 non_ctx_failure = True
@@ -1321,8 +1533,8 @@ class Pool:
                     deferred.append(
                         _ChatAttempt(
                             target,
-                            retry_error=exc,
                             lease=self._refresh_route_lease(lease),
+                            retry_at=self._retry_at(exc),
                         )
                     )
                 emit(self._on_event, "error", target=target.name, reason=str(exc))
@@ -1341,25 +1553,25 @@ class Pool:
                     deferred.append(
                         _ChatAttempt(
                             target,
-                            retry_error=exc,
                             lease=(
                                 None
                                 if local_saturation
                                 else self._refresh_route_lease(lease)
                             ),
+                            retry_at=self._retry_at(exc),
                         )
                     )
                 emit(self._on_event, "error", target=target.name, reason=f"{type(exc).__name__}")
                 attempts.append((target.name, f"{type(exc).__name__}: {exc}"))
                 continue
 
-            has_tool_calls = bool(reply.message and reply.message.get("tool_calls"))
-            if not reply.text and not has_tool_calls:
+            problem = _reply_problem(reply, tool_choice, response_format, tools)
+            if problem is not None:
                 non_ctx_failure = True
-                self.metrics.record_failure(target.name, "empty completion")
+                self.metrics.record_failure(target.name, problem)
                 self._record_route_empty(target, lease)
-                emit(self._on_event, "error", target=target.name, reason="empty completion")
-                attempts.append((target.name, "empty completion"))
+                emit(self._on_event, "error", target=target.name, reason=problem)
+                attempts.append((target.name, problem))
                 continue
 
             latency_ms = max(0.0, (self._clock() - started) * 1000.0)
@@ -1379,29 +1591,21 @@ class Pool:
                 prompt_tokens=reply.prompt_tokens or 0,
                 completion_tokens=reply.completion_tokens or 0,
             )
-            if self._cache is not None and cache_key is not None:
-                self._cache.put(
-                    cache_key,
-                    {
-                        "text": reply.text,
-                        "provider_id": reply.provider_id,
-                        "model": reply.model,
-                        "prompt_tokens": reply.prompt_tokens,
-                        "completion_tokens": reply.completion_tokens,
-                        "message": reply.message,
-                    },
-                )
-                emit(self._on_event, "cache_store", key=cache_key, target=target.name)
+            # A cut-off answer is never cached: a hit would replay it as complete.
+            if self._cache is not None and cache_key is not None and not reply.finish_reason:
+                entry = _cache_entry(reply, target, self.env)
+                if entry is not None:
+                    self._cache.put(cache_key, entry)
+                    emit(self._on_event, "cache_store", key=cache_key, target=target.name)
             return reply
 
         emit(self._on_event, "exhausted", attempts=len(attempts))
-        if ctx_overflow and not non_ctx_failure:
-            raise ContextWindowExceeded(attempts, est_tokens=est_tokens)
-        if client_error is not None:
-            raise AllProvidersExhausted(
-                attempts, client_status=client_error.status, client_message=str(client_error)
-            )
-        raise AllProvidersExhausted(attempts)
+        raise _exhausted(
+            attempts,
+            client_error,
+            context_only=ctx_overflow and not non_ctx_failure,
+            est_tokens=est_tokens,
+        )
 
     def stream_chat(
         self,
@@ -1414,11 +1618,14 @@ class Pool:
         timeout: float = 90.0,
         routing: str | None = None,
         task: str | None = None,
-    ):
+        protocol: str | None = None,
+    ) -> Generator[Any, None, None]:
         """Stream content deltas with token-level streaming.
 
         Yields a meta dict ``{"provider", "model"}`` first, then content-delta
-        strings. Failover happens *before* the first token (on a non-200); once
+        strings. If the provider stopped early, the same meta dict gains
+        ``finish_reason`` ("length" or "content_filter") once the stream is
+        drained. Failover happens *before* the first token (on a non-200); once
         tokens flow, freellmpool is committed to that provider. Gemini-adapter
         providers are skipped (no OpenAI-shape stream). ``timeout`` is one
         overall deadline shared by every pre-stream failover attempt.
@@ -1434,18 +1641,25 @@ class Pool:
             resolved_task = TASK_GENERAL
         provider_list = list(providers) if providers else None
         candidates = self._all_targets(include=provider_list, model=model)
-        candidates = self._feature_targets(
-            candidates,
-            required_features(messages, stream=True),
-            exact_pin=model is not None and provider_list is not None and len(provider_list) == 1,
-        )
+        stream_features = required_features(messages, stream=True, protocol=protocol)
+        stream_pin = model is not None and provider_list is not None and len(provider_list) == 1
+        candidates = self._feature_targets(candidates, stream_features, exact_pin=stream_pin)
         targets = self._order(
             candidates,
             difficulty=difficulty,
             routing=eff,
             task=resolved_task,
         )
-        targets = [t for t in targets if t.provider.adapter != "gemini"]
+        targets = self._prefer_verified(targets, stream_features, exact_pin=stream_pin)
+        # Native streaming speaks the OpenAI SSE shape only. Gemini and any
+        # plugin adapter (including one registered over "openai") answer
+        # through the buffered path instead.
+        from .plugins import registered_adapters  # lazy: avoids import cycle
+
+        custom = registered_adapters()
+        targets = [
+            t for t in targets if t.provider.adapter != "gemini" and t.provider.adapter not in custom
+        ]
         if not targets:
             raise NoProvidersConfigured("no streamable (provider, model) matched the filters")
 
@@ -1464,7 +1678,6 @@ class Pool:
         unavailable_providers: set[str] = set()
         client_error: ProviderHTTPError | None = None
         est_tokens = estimate_input_tokens(messages)
-        needed = est_tokens + max_tokens
         ctx_overflow = False
         non_ctx_failure = False
         for target in sequence:
@@ -1477,6 +1690,7 @@ class Pool:
                 attempts.append((target.name, "missing api key"))
                 continue
             cap = self._effective_context(target)
+            needed = est_tokens + _client.effective_max_tokens(target.model, max_tokens)
             if cap is not None and needed > cap:
                 attempts.append(
                     (target.name, f"skipped (context ~{cap} < needed ~{needed} tokens)")
@@ -1496,6 +1710,7 @@ class Pool:
                 emit(self._on_event, "circuit_skip", target=target.name, stream=True)
                 continue
             emit(self._on_event, "attempt", target=target.name, stream=True)
+            outcome: dict[str, Any] = {}
             gen = _client.stream_call(
                 target.provider,
                 target.model,
@@ -1506,6 +1721,7 @@ class Pool:
                 temperature=temperature,
                 timeout=remaining,
                 stream_post=self._stream_post,
+                outcome=outcome,
             )
             try:
                 first = next(gen)  # triggers connection + status check
@@ -1549,41 +1765,37 @@ class Pool:
                 continue
             except Exception as exc:  # noqa: BLE001
                 non_ctx_failure = True
-                self.metrics.record_failure(target.name, f"{type(exc).__name__}: {exc}")
-                self._record_route_failure(target, exc, lease)
+                if not _client._is_local_pool_timeout(exc):
+                    self.metrics.record_failure(target.name, f"{type(exc).__name__}: {exc}")
+                self._record_dispatch_failure(target, exc, lease)
                 emit(self._on_event, "error", target=target.name, reason=f"{type(exc).__name__}")
                 attempts.append((target.name, f"{type(exc).__name__}: {exc}"))
                 continue
 
-            # First byte arrived — count it a success (latency to first token).
+            # First byte arrived. Quota is spent now; the health outcome and the
+            # success event (with this time-to-first-token latency) are recorded
+            # once, when the stream has been read to the end.
             latency_ms = max(0.0, (self._clock() - started) * 1000.0)
-            self.metrics.record_success(target.name, latency_ms)
-            emit(
-                self._on_event,
-                "success",
-                target=target.name,
-                latency_ms=round(latency_ms, 1),
-                stream=True,
-            )
             self.quota.record(target.provider.id, target.model)
             self._bump_stats(requests=1)
-            yield {
+            meta: dict[str, Any] = {
                 "provider": target.provider.id,
                 "model": target.model,
                 "attempts": len(attempts) + 1,
             }
+            yield meta
             # Accumulate the streamed text so we can record token usage when the stream
             # ends. Providers rarely send a usage block on a stream, so without this the
             # session + lifetime token / savings totals — and the dashboard's tok/s — never
             # move for streaming clients (e.g. OpenCode). chars/4 ≈ tokens, matching
             # estimate_tokens; prompt size reuses est_tokens computed above.
-            streamed: list[str] = [first] if isinstance(first, str) else []
+            streamed_chars = len(first) if isinstance(first, str) else 0
             drained = False
             try:
                 yield first
                 for chunk in gen:
                     if isinstance(chunk, str):
-                        streamed.append(chunk)
+                        streamed_chars += len(chunk)
                     yield chunk
             except Exception as exc:
                 self.metrics.record_failure(
@@ -1600,7 +1812,17 @@ class Pool:
                 raise
             else:
                 drained = True
+                if outcome.get("finish_reason"):
+                    meta["finish_reason"] = outcome["finish_reason"]
+                self.metrics.record_success(target.name, latency_ms)
                 self._record_route_success(target, latency_ms, lease)
+                emit(
+                    self._on_event,
+                    "success",
+                    target=target.name,
+                    latency_ms=round(latency_ms, 1),
+                    stream=True,
+                )
             finally:
                 # The manual loop (vs `yield from`) doesn't auto-delegate close(), so on an
                 # early consumer disconnect we must close the upstream stream ourselves to
@@ -1613,15 +1835,14 @@ class Pool:
                 if drained:
                     self._bump_stats(
                         prompt_tokens=max(0, est_tokens),
-                        completion_tokens=max(0, sum(len(s) for s in streamed) // 4),
+                        completion_tokens=streamed_chars // 4,
                     )
             return
 
         emit(self._on_event, "exhausted", attempts=len(attempts))
-        if ctx_overflow and not non_ctx_failure:
-            raise ContextWindowExceeded(attempts, est_tokens=est_tokens)
-        if client_error is not None:
-            raise AllProvidersExhausted(
-                attempts, client_status=client_error.status, client_message=str(client_error)
-            )
-        raise AllProvidersExhausted(attempts)
+        raise _exhausted(
+            attempts,
+            client_error,
+            context_only=ctx_overflow and not non_ctx_failure,
+            est_tokens=est_tokens,
+        )

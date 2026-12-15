@@ -42,10 +42,10 @@ freellmpool proxy --port 8080
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "freellmpool/auto",
-  "provider": {
+  "providers": {
     "freellmpool": {
-      "npm": "@ai-sdk/openai-compatible",
-      "options": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
         "baseURL": "http://localhost:8080/v1",
         "apiKey": "{env:FREELLMPOOL_PROXY_KEY}"
       },
@@ -62,8 +62,8 @@ Then choose:
 - `freellmpool/quality` for stronger free-tier routes when available;
 - `freellmpool/fair` to spread quota.
 
-The current packaged catalog has 23 cataloged providers, 178 enabled chat
-routes, and 443 cataloged chat models. It can start keyless when default
+The current packaged catalog has 23 cataloged providers, 115 enabled chat
+routes, and 463 cataloged chat models. It can start keyless when default
 keyless/key-optional routes are available, and you can add your own provider
 free-tier keys for more capacity.
 

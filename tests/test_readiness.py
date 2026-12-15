@@ -59,6 +59,9 @@ def test_readiness_snapshot_ready_schema_and_unknown_quota() -> None:
             "enabled_models": 1,
             "ready_models": 1,
             "cooldown_remaining_s": 0.0,
+            "used_today": 1,
+            "daily_limit": 2,
+            "remaining": 1,
             "models": [
                 {
                     "id": "alpha/small",
@@ -79,6 +82,9 @@ def test_readiness_snapshot_ready_schema_and_unknown_quota() -> None:
             "enabled_models": 1,
             "ready_models": 1,
             "cooldown_remaining_s": 0.0,
+            "used_today": 0,
+            "daily_limit": None,
+            "remaining": None,
             "models": [
                 {
                     "id": "free/unknown",

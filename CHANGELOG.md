@@ -6,7 +6,41 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-15
+
+Thank you to everyone who contributed to this release.
+[Marcos Hebestreit](https://github.com/mafph) ported the OpenCode plugins to
+OpenCode v2 (#149, #150). [Sara Salem](https://github.com/SaraSalemAI)
+contributed the Claude Code plugin and marketplace (#151), whole-package strict
+typing, and a container CA fix (#152).
+[@ujjwalD16](https://github.com/ujjwalD16) reported the MCP recipe file-read
+issue and asked the jail password question that led to clearer docs (#155).
+Dependabot kept the workflow actions and dev tools current (#148, #154).
+
+### Security
+- The MCP `free_llm_recipe` tool's `path` glob now only reads inside the project
+  root (`FREELLMPOOL_PROJECT_ROOT`, else the server's working directory), never
+  reads credential files (`.env*`, SSH/GPG/cloud credential directories,
+  `*.pem`/`*.key`, freellmpool's own config directory), and stops at 200 files
+  or 1 MiB. CLI and job recipe paths keep the credential deny list and caps.
+  Reported by @ujjwalD16 (#155).
+- A proxy without a key now refuses requests that other websites make through
+  the browser: cross-site `Origin`s (including `null`), cross-site fetch
+  metadata, and browser requests addressed to a public DNS name (DNS
+  rebinding). Native clients, local pages and link clicks to the dashboard are
+  unaffected; `FREELLMPOOL_ALLOWED_HOSTS` adds host names, and a proxy key keeps
+  the previous behavior.
+- The Docker image pins certifi 2026.10.23, which drops the emSign roots named
+  in GHSA-6q48-6c7w-9gw2. Contributed by Sara Salem (#152).
+- The metaswarm adapter also scrubs literal provider key values from its raw
+  logs, since some providers echo the key in an error body.
+
 ### Added
+- A Claude Code plugin and marketplace: `claude plugin marketplace add
+  0xzr/freellmpool`, then `claude plugin install freellmpool@freellmpool`. It
+  connects the MCP server and adds `/free-ask`, `/second-opinion`,
+  `/free-panel` and `/free-quota`, a usage skill, and a `free-reviewer` agent.
+  Contributed by Sara Salem (#151).
 - Requesty (`REQUESTY_API_KEY`) as a keyed provider limited to its zero-priced
   models. Five routes with repeat non-empty keyed completions are enabled; two
   zero-priced candidates stay disabled and pin-only until their canaries pass.
@@ -14,6 +48,14 @@ All notable changes to this project are documented here. The format is based on
   price.
 
 ### Changed
+- The OpenCode server and TUI plugins target OpenCode v2 (`@opencode/cli`) and
+  are versioned 0.2.0: provider defaults merge instead of overwriting user
+  config, toasts are hardened, and the jailed config follows the v2 layout.
+  Contributed by Marcos Hebestreit (#149, #150). OpenCode v1 users can keep the
+  v0.13.0 plugin.
+- The whole package is type-checked with strict mypy in CI, which also fixed
+  several Optional and narrowing issues in `cli.py` and `proxy.py`. Contributed
+  by Sara Salem (#152).
 - The catalog-sentinel workflow runs keyless public discovery only. Keyed
   completion probes and catalog refreshes run on a maintainer machine with its
   local key configuration, so no provider key is stored in GitHub;
@@ -25,12 +67,225 @@ All notable changes to this project are documented here. The format is based on
   ([audit](docs/MODEL_ACTIVITY_AUDIT_2026-10-07.md)): 17 routes that returned
   404/410, an invalid-model error, or a paywall or sign-in gate in two passes
   are disabled; 7 recovered routes are re-enabled and 5 new free routes added
-  after three fresh non-empty completions. The catalog now has 23 providers,
+  after three fresh non-empty completions. The catalog then had 23 providers,
   178 enabled chat routes, and 443 cataloged chat models.
-- The metaswarm adapter's default strong-review panel drops five retired or
-  unavailable routes. The five remaining routes all exist in the 0.13.0
-  catalog; four answered in the refresh, and `mistral-medium-latest` was rate
-  limited (429).
+- Catalog refresh from local keyed probes
+  ([audit](docs/MODEL_ACTIVITY_AUDIT_2026-12-15.md)): 47 routes that returned
+  404/410 or an invalid-model error in two or more passes are disabled
+  (including Pollinations' four legacy routes, whose endpoint returns 400 for
+  every model), as are the other 25 Mistral routes (free mode no longer includes
+  API usage; 402 in two passes) and Gemini `gemini-2.5-flash` (doc-based
+  shutdown). Mistral's embedding and transcription rows are disabled too. Ten new free
+  routes were added after three fresh non-empty completions and ten more as
+  disabled pins. OpenRouter `rpd` hints now use the 50/day free floor. The
+  catalog now has 23 providers, 115 enabled chat routes, and 463 cataloged chat
+  models. 402 and 403 account-state results (Hugging Face, Ollama, Vercel,
+  NVIDIA, Cerebras) were documented, not disabled.
+- The metaswarm adapter's default review panel now spans five providers that
+  answered in the 2026-12-15 refresh (OpenRouter and Kilo nemotron-3-ultra,
+  OVHcloud Qwen3.5-397B, Cohere command-a-plus, Groq gpt-oss-120b), replacing
+  four routes that were retired or no longer free.
+- Workflow actions and dev tooling were updated (#148, #154), including zizmor
+  1.32.0; pin tests now check that every pin is immutable rather than matching
+  exact versions.
+
+### Fixed
+- Requests that need tools, streaming, JSON mode, vision, the Responses API or
+  Anthropic Messages no longer fail with "no candidate (provider, model)
+  matched" on installs that have no recorded conformance results, which
+  affected OpenCode, Claude Code gateway mode and Codex since 0.12.0. A route
+  is skipped only when it was recorded as unsupported, and verified routes are
+  tried first.
+- The metaswarm adapter forwarded only Mistral, NVIDIA and OpenRouter keys to
+  its child process; it now forwards every catalog credential variable, and
+  `health` reports ready only when `review` would run.
+- The OpenAI-style stream parser skips non-object keep-alive events instead of
+  failing mid-stream, and an error event followed by `[DONE]` is reported as a
+  retryable failure instead of a complete answer.
+- The catalog cache notices a same-size config rewrite within one filesystem
+  timestamp tick (it now keys on file content).
+- The Claude Code plugin's reviewer agent uses the plugin-scoped MCP tool names
+  so its tools resolve when the plugin is installed.
+- Proxy `/status` recent-request entries carry timestamps, which the OpenCode
+  dashboard uses (#150).
+- The OpenCode jail docs state that the `--serve` password is readable inside
+  the jail and grants nothing beyond it (#155).
+- `freellmpool keys add` no longer overwrites a `config.toml` or key inventory
+  it cannot parse, which dropped every other key and setting; it stops with an
+  error before writing. A `config.toml` that is not UTF-8 is reported as a
+  config diagnostic instead of crashing every command. It also keeps dotted
+  and colon alias keys intact, refuses a layout it cannot rewrite unchanged,
+  replaces both files atomically at mode 0600, and never drops existing
+  inventory records; provider add refuses a catalog it would make invalid.
+
+The fixes below came from five rounds of independent audit of this release
+by GPT-6.3 Astra.
+
+- Answers cut off at the token limit or by a content filter are reported as
+  such on every protocol (`finish_reason: length`, Anthropic `max_tokens` or
+  `refusal`, Responses `incomplete`), streamed or not, and are not cached.
+- Responses `text.format` `json_object` and `json_schema` reach the provider
+  as `response_format` (unknown formats get a 400), and a JSON request only
+  succeeds with an answer that parses; one surrounding code fence is removed.
+- OpenRouter's free allowance is one 50/day cap per account. A new
+  provider-level catalog `rpd` counts it once in headroom, wise mode, routing
+  and `/status` (instead of 50 per model), and its `free-models-per-day` 429
+  backs off the whole provider. More account-wide exhaustion messages are
+  recognized too.
+- Routing aliases apply only to bare names or `freellmpool/…`, so an explicit
+  `provider/model` pin is never rerouted.
+- Malformed tool calls are dropped, and a reply with no text and no tool call,
+  or no tool call when `tool_choice` requires one, fails over instead of
+  counting as a success. So does a call to a tool that was not offered (even
+  with a malformed `tools` list), a forced function the model did not call,
+  arguments that are not a JSON object, a tool call cut off at the token limit
+  or by a content filter, or any call under Anthropic `tool_choice: none`.
+  Plugin tool calls are normalized before they are converted. JSON answers
+  parse strictly, and cache entries from older versions, removed routes, or
+  an endpoint whose URL or adapter has changed are not replayed.
+- Embedding vectors are matched to inputs by index, and a count mismatch fails
+  over. Malformed usage counters no longer turn a good reply into an error,
+  and async chat accepts multipart text like sync chat.
+- The Responses bridge keeps the assistant's own earlier answers in later
+  turns. Anthropic image blocks become image parts (inline data for Gemini; a
+  remote image URL is rejected there instead of dropped), and tool results
+  come before follow-up text in the same message.
+- Verified routes come before provider diversity; live Responses and
+  Anthropic streams check protocol conformance; a deferred retry waits only
+  for the rest of its `Retry-After`.
+- One interrupted stream records one failure, a stream counts as a success
+  (in events, route health and `/status`) only once it is fully read and
+  delivered (replayed tool streams included), and local connection-pool
+  saturation is not blamed on the provider. An explicit upstream error fails
+  the attempt, in a stream or in a buffered reply (`finish_reason: error` or
+  an `error` object).
+- An explicit model-and-provider pin can use a disabled embedding or
+  transcription route.
+- Two concurrent job runners no longer run the same job; quota and stats keep
+  their counters through a transient read error; route-health cleanup keeps
+  long cooldowns; a conformance canary makes one request at most; valid JSON
+  with wrong field types no longer breaks the stores; and stores flush once at
+  exit.
+- A project-local config file no longer blocks ordinary project files from
+  recipes, and `second-opinion` fails when no model answered.
+- The metaswarm adapter works when the optional config path variables are
+  unset.
+- The OpenCode served-model toast only names the reply it belongs to, and
+  stays quiet for other providers, for messages without a provider id, or
+  when the match is ambiguous (builds on #150).
+- A deferred retry is dropped once its account runs out of credit. A streamed
+  request falls back to a buffered answer when its streamable routes fail
+  before anything is sent (Gemini-only pools returned 503, and a context
+  overflow returned 413 even when a larger buffered-only route existed).
+  Parallel Responses function calls replay as one assistant turn, and
+  multipart text outputs are kept. Plugin adapters, including one registered
+  over a built-in name, are used by the async pool and never streamed
+  natively.
+- Images inside Anthropic `tool_result` blocks reach the model (after the tool
+  results, labelled with their tool call, routed to a vision model) instead of
+  becoming empty text; an image source the pool cannot carry is a 400.
+  Chunked request bodies get a 411 instead of being read as empty.
+- Shared daily caps count once in readiness, capacity, the dashboard and
+  `/v1/providers` (which now has provider `used_today`, `daily_limit` and
+  `remaining`); usage summaries count unmetered models too; a model with no
+  cap of its own can use what a shared allowance has left; and wise-mode
+  TOKENMAX and second opinions stop picking a provider whose shared allowance
+  is spent.
+- An invalid `max_models`, including an explicit `null`, is rejected instead
+  of fanning out to every model.
+  The MCP panel, second-opinion, battle and TOKENMAX tools report an error
+  when every model fails, and CLI `tokenmax` exits 4.
+- `ask --model provider/model` accepts every provider in the running pool,
+  including plugins, and a model paired with a named provider (CLI
+  `--providers` or MCP) is used exactly as given, even when its name contains
+  a slash; `local import` prints a pin that works.
+- `providers health` probes only enabled catalog models, with an exact
+  8-token budget for reasoning models too, and lists a provider with nothing
+  to probe as skipped. A quota lock that cannot be set up no longer fails a
+  completed request, and quota snapshots are copies.
+- Release tooling: the wheel smoke test checks the installed wheel rather
+  than the checkout, catalog vetting calls a model retired only on removal
+  evidence (not rate limits, plan or parameter errors), and the catalog
+  sentinel's first successful listing sets its baseline.
+- The job runner refuses to run when it cannot take its lock (with a Windows
+  lock as well), a job cancelled during its final step counts as cancelled,
+  and a recipe job interrupted after saving its result finishes from that
+  record instead of calling the provider again, waiting if that record cannot
+  be read yet. `local import` never writes a
+  catalog it cannot parse back, and route health and conformance never save
+  over state they failed to read.
+- Two `keys add` runs at once no longer lose a key, and a `keys` entry that is
+  not a table gets the "add it by hand" message instead of a traceback.
+  `doctor` reports a user provider catalog that is not valid TOML or UTF-8.
+- `providers health` without `-m` never spends a pin-only model (such as a
+  trial credit), and a run record appended after a cut-off line is kept.
+- Queued recipe jobs read relative `--input` and `--path` files from the
+  directory they were queued in, and queued ask jobs use their whole role
+  (tokens, routing, temperature, task); an unknown role, or the
+  `second-opinion` panel role, is refused when queued.
+- Wise mode treats `--model auto` (and aliases for it) as unpinned, so its
+  shared-allowance checks apply. A provider-only alias (`quick = "llm7"`)
+  means any model on that provider in the CLI and MCP, as in the proxy.
+- `init` and `profile install --base-url` carry a custom port or address into
+  every setup snippet, and name `FREELLMPOOL_PROXY_KEY` when the proxy needs
+  a key; the Codex profile check accepts its probe's expected 400 with a key.
+- Cached answers are keyed by the endpoint actually called (two Cloudflare
+  accounts no longer share answers), and plugin adapters are not cached.
+- Tool calls get unique ids, non-function tools are refused (400) and never
+  authorize a call, and `parallel_tool_calls: false` (or Anthropic
+  `disable_parallel_tool_use`) keeps one call. The Responses bridge returns a
+  400 for inputs it cannot carry (`previous_response_id`, item references,
+  files, audio) instead of dropping them.
+- NVIDIA's own `nvidia/...` model names work as bare model ids. Embedding
+  vectors must be finite numbers of one length or the provider fails over;
+  `encoding_format: base64` is supported, and `dimensions` gets a 400. A
+  truncated-JSON or HTML "success" from a transcription provider fails over
+  instead of becoming the transcript.
+- A model name that is in the catalog (`gpt-oss-120b`) is kept instead of
+  being rerouted to `auto` like other `gpt-` names, in the CLI, MCP and every
+  proxy protocol.
+- The Responses bridge returns a 400 for a `conversation` reference, a
+  function call or output without its `call_id`, and hosted-tool items,
+  instead of answering without them; `developer` messages become system
+  messages. Live Responses streams report `parallel_tool_calls` as sent.
+- Anthropic server tools (`web_search_20250305` and similar) are no longer
+  offered to pooled models as empty functions; a request with only server
+  tools gets a 400. A `tool_choice` that no offered tool can meet, or a
+  function choice that names no function, is a 400 on every protocol,
+  streamed or not.
+- Reasoning models get the same token headroom whether a request is
+  buffered, streamed or async, and the context-window check counts it.
+- Transcription reads the response media type properly (no error objects,
+  problem reports or binary bodies as transcripts), and `verbose_json` keeps
+  language, duration, segments and words.
+- Recipe files named with `--input` or `--validation-output-file` (CLI and
+  queued jobs) get the same credential deny list and 1 MiB cap as `--path`.
+- `conformance run` without `--model` never spends a pin-only model, counts
+  every canary answer against the daily quota, and stops a target once its
+  allowance is spent. Conformance evidence (and the response cache) follow
+  the Cloudflare account in use.
+- Key writers lock both `config.toml` and `keys.toml`, a journal whose last
+  line cannot be read still gets a separator before the next record, and
+  `doctor` reports a catalog it cannot even inspect. Catalog vetting no
+  longer treats data-policy, plan, account, access or parameter errors, or
+  temporary outages (maintenance, retry later), as retirement.
+- The OpenCode plugin's tools and toast use the configured `freellmpool`
+  provider's address and key (its own `Authorization` header, then its
+  `apiKey`, then `FREELLMPOOL_PROXY_KEY`), so they reach the same proxy as
+  the chats (builds on #150). `profile install opencode` writes the OpenCode v2
+  `providers`/`package`/`settings` config the plugin documents and exports
+  `FREELLMPOOL_PROXY_URL`; the metaswarm Tailnet snippet follows
+  `--base-url`, HTTPS included.
+- `ask` says when an answer stopped early, and `ask --json` exits 4 when the
+  answer is not standard JSON (NaN and Infinity included); MCP `free_llm_ask`
+  flags a cut-off answer as an error. The MCP server rejects malformed
+  JSON-RPC requests (non-object params or arguments too) and wrongly typed
+  model, provider or routing arguments instead of running them, and
+  negotiates a protocol version it supports.
+- Docker Compose passes provider keys only when they are set on the host, so
+  keys saved in the mounted config are no longer hidden by empty values.
+  `/v1/models?ready=true` lists routing aliases only while automatic routing
+  can serve, and the dashboard counts ready models from the provider list.
 
 ## [0.13.0] — 2026-08-29
 

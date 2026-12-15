@@ -76,15 +76,37 @@ def test_profile_install_prints_quickstart_and_snippets(capsys):
 def test_opencode_profile_defaults_to_long_running_agent_route_and_timeouts():
     profile = PROFILES["opencode"]
     config = json.loads(profile.config_snippets["opencode.json"])
-    provider = config["provider"]["freellmpool"]
+    provider = config["providers"]["freellmpool"]
 
     assert profile.model_family == "agent"
     assert config["model"] == "freellmpool/agent"
     assert "agent" in provider["models"]
-    assert provider["options"]["headerTimeout"] >= 600_000
-    assert provider["options"]["timeout"] >= 600_000
-    assert provider["options"]["chunkTimeout"] >= 60_000
-    assert provider["options"]["apiKey"] == "{env:FREELLMPOOL_PROXY_KEY}"
+    assert provider["settings"]["headerTimeout"] >= 600_000
+    assert provider["settings"]["timeout"] >= 600_000
+    assert provider["settings"]["chunkTimeout"] >= 60_000
+    assert provider["settings"]["apiKey"] == "{env:FREELLMPOOL_PROXY_KEY}"
+
+
+def test_opencode_profile_generates_the_v2_setup_the_plugin_documents():
+    """The generated config has the provider shape the OpenCode v2 plugin documents,
+    and the env exports name the proxy address its tools and toast read."""
+    from pathlib import Path
+
+    readme = (
+        Path(__file__).resolve().parents[1] / "integrations" / "opencode" / "README.md"
+    ).read_text(encoding="utf-8")
+    block = readme.split("copy the provider block", 1)[1].split("```jsonc", 1)[1]
+    documented = json.loads(block.split("```", 1)[0])["providers"]["freellmpool"]
+
+    profile = profile_with_base_url(PROFILES["opencode"], "http://100.64.0.42:9090")
+    provider = json.loads(profile.config_snippets["opencode.json"])["providers"]["freellmpool"]
+
+    assert provider["package"] == documented["package"]
+    assert set(documented["settings"]) <= set(provider["settings"])
+    assert provider["settings"]["baseURL"] == "http://100.64.0.42:9090/v1"
+    assert set(provider["models"]) == set(documented["models"])
+    exports = profile.config_snippets["env exports"].splitlines()
+    assert "export FREELLMPOOL_PROXY_URL=http://100.64.0.42:9090" in exports
 
 
 def test_hermes_profile_uses_supported_custom_endpoint(capsys):
@@ -409,3 +431,101 @@ def test_run_doctor_check_sanitizes_malformed_url_construction():
     assert "invalid endpoint" in message
     assert "sentinel-url-secret" not in message
     assert "sentinel-proxy-secret" not in message
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_profile_install_carries_a_custom_base_url_through_every_snippet(name, capsys):
+    assert main(["profile", "install", name, "--base-url", "http://127.0.0.1:9090"]) == 0
+    out = capsys.readouterr().out
+    assert "localhost:8080" not in out
+    assert "freellmpool proxy --port 9090" in out
+    assert "http://127.0.0.1:9090" in out
+
+
+def test_profile_install_rejects_an_invalid_base_url(capsys):
+    assert main(["profile", "install", "opencode", "--base-url", "ftp://example.test"]) == 3
+    assert "invalid --base-url" in capsys.readouterr().err
+
+
+def test_shell_snippets_use_the_proxy_key_variable_instead_of_a_dummy_key():
+    """With proxy authentication on, a dummy key is rejected; the shell snippets
+    read the key from FREELLMPOOL_PROXY_KEY (by name) and fall back to a dummy."""
+    claude = profile_with_base_url(PROFILES["claude"], "http://127.0.0.1:9090")
+    shell = claude.config_snippets["shell"]
+    assert "export ANTHROPIC_BASE_URL=http://127.0.0.1:9090\n" in shell
+    assert 'export ANTHROPIC_AUTH_TOKEN="${FREELLMPOOL_PROXY_KEY:-anything}"' in shell
+    assert 'export ANTHROPIC_API_KEY="${FREELLMPOOL_PROXY_KEY:-anything}"' in shell
+    assert "dummy" not in shell
+    for name, label in (("opencode", "env exports"), ("codex", "shell"), ("aider", "shell")):
+        snippet = PROFILES[name].config_snippets[label]
+        assert 'export OPENAI_API_KEY="${FREELLMPOOL_PROXY_KEY:-anything}"' in snippet
+
+
+@pytest.mark.parametrize(
+    ("configured_key", "expected_code"),
+    [("codex-doctor-proxy-secret", 0), ("wrong-codex-doctor-key", 3), (None, 1)],
+)
+def test_profile_doctor_codex_against_the_real_proxy(
+    configured_key, expected_code, providers, env, quota, tmp_path, monkeypatch, capsys
+):
+    """The minimal Responses probe draws the proxy's expected 400 once it passes
+    authentication; that counts as reachable with or without a configured key, while
+    a rejected key still fails."""
+    from helpers import make_post
+
+    from freellmpool.proxy import serve
+    from freellmpool.router import Pool
+
+    monkeypatch.setattr("freellmpool.profiles.shutil.which", lambda name: f"/fake/{name}")
+    monkeypatch.delenv("FREELLMPOOL_PROXY_KEY", raising=False)
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f'[settings]\nproxy_key = "{configured_key}"\n' if configured_key else "",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(config))
+    post = make_post({})
+    pool = Pool(providers, quota=quota, env=env, post=post)
+    httpd = serve(pool, host="127.0.0.1", port=0, api_key="codex-doctor-proxy-secret")
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        code = main(["profile", "doctor", "codex", "--base-url", base_url])
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    out = capsys.readouterr().out
+    assert code == expected_code
+    assert post.calls == []
+    responses_line = next(line for line in out.splitlines() if "proxy /v1/responses" in line)
+    if configured_key == "codex-doctor-proxy-secret":
+        assert responses_line.startswith("  [ok]")
+        assert "All required checks passed" in out
+    elif configured_key:
+        assert "configured authentication rejected (HTTP 401)" in responses_line
+    else:
+        assert "authentication unverified (HTTP 401)" in responses_line
+    assert "codex-doctor-proxy-secret" not in out
+
+
+def test_metaswarm_tailnet_snippet_follows_the_requested_base_url(capsys):
+    assert main(["profile", "install", "metaswarm", "--base-url", "http://100.64.0.42:9090"]) == 0
+    out = capsys.readouterr().out
+    snippet = out.split("--- Tailnet remote agent ---", 1)[1].split("---", 1)[0]
+    assert "freellmpool tailnet connect 100.64.0.42 --port 9090" in snippet
+    assert "export OPENAI_BASE_URL=http://100.64.0.42:9090/v1" in snippet
+    assert 'export OPENAI_API_KEY="${FREELLMPOOL_PROXY_KEY:-anything}"' in snippet
+    assert ":8080" not in out
+    assert "<" not in snippet and ">" not in snippet  # placeholders are not valid shell
+
+
+def test_metaswarm_tailnet_snippet_keeps_https(capsys):
+    """`tailnet connect` prints http:// setup, so an https proxy gets the
+    exports alone rather than a helper that would drop TLS."""
+    assert main(["profile", "install", "metaswarm", "--base-url", "https://agents.example.test"]) == 0
+    out = capsys.readouterr().out
+    snippet = out.split("--- Tailnet remote agent ---", 1)[1].split("---", 1)[0]
+    assert "tailnet connect" not in snippet
+    assert "export OPENAI_BASE_URL=https://agents.example.test/v1" in snippet
+    assert "http://" not in snippet

@@ -17,10 +17,9 @@ model setting untouched — just set the base URL and any API key.
 
 ## Release status
 
-Latest release: 0.13.0. GitHub and PyPI both provide the Hermes profile, the
-readiness/provider operations APIs, refreshed providers, Vercel AI Gateway
-support, `spread` routing, and registry-readiness hardening for the existing
-repository-local OpenCode plugins. Install it with
+Latest release: 0.14.0. GitHub and PyPI both provide the Claude Code plugin,
+the OpenCode v2 plugins, the Hermes profile, the readiness/provider operations
+APIs, `spread` routing, and the 2026-12-15 provider refresh. Install it with
 `python -m pip install freellmpool`.
 
 ---
@@ -127,11 +126,11 @@ catalog returned by the proxy's `/v1/models` endpoint.
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "provider": {
+  "providers": {
     "freellmpool": {
       "name": "freellmpool (free pool)",
-      "npm": "@ai-sdk/openai-compatible",
-      "options": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
         "baseURL": "http://localhost:8080/v1",
         "apiKey": "{env:FREELLMPOOL_PROXY_KEY}",
         "headerTimeout": 600000,
@@ -159,7 +158,7 @@ routing (`agent` = strongest healthy capability tier with quota spreading;
 
 **Registry publication status: pending.** The intended package names are
 `opencode-freellmpool` and `opencode-freellmpool-tui`; CI packs, clean-installs,
-and loads both, but neither name is published on npm as of 2026-08-29. Do not use
+and loads both, but neither name is published on npm as of 2026-12-15. Do not use
 an npm install command until the registry versions are verified. The local-file
 commands above are the current working path.
 

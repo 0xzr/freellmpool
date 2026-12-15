@@ -4,11 +4,11 @@
 
 ![freellmpool tokenmax terminal demo](assets/demo.svg)
 
-![178 enabled chat routes, 23 LLM providers cataloged, keyless start when available](assets/tokenmax-results.svg)
+![115 enabled chat routes, 23 LLM providers cataloged, keyless start when available](assets/tokenmax-results.svg)
 
 freellmpool catalogs 23 LLM providers as distinct groups spanning recurring
 free tiers, keyless endpoints, finite trials, pin-only routes, and disabled
-candidates. It exposes 178 enabled chat routes and 443 cataloged chat models,
+candidates. It exposes 115 enabled chat routes and 463 cataloged chat models,
 and automatically pools only
 enabled routes you can access behind one OpenAI-compatible endpoint — as a CLI,
 a Python library, or a local proxy. It can start without credentials when an
@@ -23,15 +23,15 @@ enabled keyless route is available.
 
 ## Release and distribution status
 
-- **Latest release: 0.13.0.** The GitHub release and PyPI package are both
-  0.13.0; `pip install freellmpool` and `uvx freellmpool` install the audited
-  provider catalog, bounded streaming and sentinel hardening, Hermes profile,
-  proxy readiness/provider APIs, `spread` routing, and OpenCode
-  registry-readiness hardening.
+- **Latest release: 0.14.0.** The GitHub release and PyPI package are both
+  0.14.0; `pip install freellmpool` and `uvx freellmpool` install the Claude
+  Code plugin, the OpenCode v2 plugins, the Requesty provider, the keyless
+  proxy's browser guard, MCP recipe path confinement, and the 2026-12-15
+  catalog refresh.
 
 - **Registry publication status: pending.** `opencode-freellmpool` and
   `opencode-freellmpool-tui` are tested but not published on npm as of
-  2026-08-29. Use their repository-local installation instructions for now.
+  2026-12-15. Use their repository-local installation instructions for now.
 
 ## 30-second quickstart
 
@@ -62,7 +62,7 @@ explicit finite-trial or disabled candidates. Eligibility and limits differ by
 provider. freellmpool automatically uses only enabled routes you can access,
 fails over when one is rate limited or down, and tracks local per-day usage.
 
-Several providers (Pollinations, OVHcloud, and Kilo Gateway) need no API key,
+Several providers (OVHcloud and Kilo Gateway) need no API key,
 and LLM7 works without one, so the quickstart can answer without signup when a
 keyless provider is available.
 
@@ -179,6 +179,18 @@ CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1 \
 claude
 ```
 
+To keep Claude as your main model and hand side tasks to free ones instead,
+install the **Claude Code plugin** contributed by Sara Salem. It adds the
+freellmpool MCP tools, `/free-ask`, `/second-opinion`, `/free-panel` and
+`/free-quota` commands, and a `free-reviewer` agent that checks free-model
+feedback before acting on it
+([integrations/claude-code](integrations/claude-code)):
+
+```bash
+claude plugin marketplace add 0xzr/freellmpool
+claude plugin install freellmpool@freellmpool
+```
+
 Existing OpenAI-compatible apps work the same way: set
 `OPENAI_BASE_URL=http://localhost:8080/v1` and keep your code unchanged.
 Anthropic-compatible tools can use the experimental bridge with
@@ -196,9 +208,11 @@ estimated savings, tokens served free, provider race, latency), per-request
 **agent routing** via the model picker (`freellmpool/agent|spread|auto|fast|quality|fair`), and `freellmpool_status`
 / `freellmpool_models` tools — see [integrations/opencode-tui](integrations/opencode-tui)
 and the [guide](https://0xzr.github.io/freellmpool/run-opencode-on-free-models.html).
-The plugin registers its routing aliases automatically on supported OpenCode
-versions without rewriting user configuration. Restart OpenCode and check
-`opencode models freellmpool`.
+The plugin registers its routing aliases automatically without rewriting user
+configuration. Restart OpenCode and check `opencode models freellmpool`. Since
+0.14.0 the plugins target OpenCode v2 (`@opencode/cli`), thanks to a port by
+Marcos Hebestreit; OpenCode v1 users can keep the
+[v0.13.0 plugin](https://github.com/0xzr/freellmpool/tree/v0.13.0/integrations/opencode).
 The package tarballs are validated in CI, but npm publication remains pending;
 the linked local-file instructions remain the working install path.
 
@@ -230,7 +244,7 @@ docker volume create freellmpool-data
 docker run --rm -p 127.0.0.1:8080:8080 \
   --volume freellmpool-data:/home/freellmpool/.config/freellmpool \
   --env GROQ_API_KEY \
-  ghcr.io/0xzr/freellmpool:0.13.0
+  ghcr.io/0xzr/freellmpool:0.14.0
 ```
 
 Omit `--env GROQ_API_KEY` if you want a credential-free start; the proxy can
@@ -300,6 +314,14 @@ tool at it. On loopback, any placeholder API key works unless you configured
 `FREELLMPOOL_PROXY_KEY` or passed `--api-key`; Tailnet/LAN serving requires a
 real proxy bearer token by default.
 
+A proxy without a key refuses requests that other websites make through your
+browser: a cross-site `Origin`, or a browser request addressed to a public DNS
+name (how DNS rebinding reaches `127.0.0.1`). Command-line tools, SDKs and
+agents are unaffected whatever host name they use, and browsers work as usual
+on localhost, private IPs and `.local`/`.lan` names. To open a keyless proxy in
+a browser through another hostname, list it in `FREELLMPOOL_ALLOWED_HOSTS`
+(comma-separated), or set a proxy key.
+
 ```bash
 freellmpool proxy
 export OPENAI_BASE_URL=http://localhost:8080/v1
@@ -347,9 +369,11 @@ Release 0.12.0 proxy surfaces:
 - `/v1/messages` — experimental Anthropic-compatible Messages path with the
   same incremental-text / buffered-tool split.
 - `/v1/embeddings` and `/v1/audio/transcriptions` — OpenAI-compatible embedding
-  and Whisper-style multipart transcription.
+  (`float` or `base64` vectors at each model's native size; `dimensions` is not
+  supported) and Whisper-style multipart transcription.
 - `/v1/models` — routing aliases plus concrete `provider/model` ids.
-- `/v1/models?ready=true` — the same shape, limited to locally ready targets.
+- `/v1/models?ready=true` — the same shape, limited to locally ready targets;
+  the routing aliases appear only while automatic routing has a ready target.
 - `/v1/providers` — authenticated, secret-free provider/model readiness details.
 - `/freellmpool/battle` and `/playground` — bounded browser/JSON model comparisons.
 - `/healthz` and `/livez` — public process liveness aliases.
@@ -494,7 +518,9 @@ an append-only JSONL log under your config dir (override with
 one job at a time and records started/completed/failed/cancelled events.
 Completed ask jobs keep their output in the job log; completed recipe jobs also
 write run records and Markdown reports via the same report helpers used by
-`freellmpool report`.
+`freellmpool report`. A recipe job reads relative `--input`, `--path` and
+`--validation-output-file` paths from the directory it was queued from, so
+`jobs run` can run anywhere.
 
 ```bash
 # queue a recipe job
@@ -528,7 +554,10 @@ the same recipe or role while a job is still pending.
 JSON-RPC stdio, so Claude Desktop, Claude Code, or Cursor can hand subtasks to
 free models. It exposes ask, panel/second-opinion, battle, recipe, roles,
 Tailnet-info, quota-wise, route-preview, models, quota, stats, and `tokenmax`
-tools. See [docs/MCP.md](docs/MCP.md). A [`server.json`](server.json) is included
+tools. The recipe tool's `path` argument only reads files inside the project
+root (`FREELLMPOOL_PROJECT_ROOT`, or the directory the server was started in)
+and never reads credential files such as `.env`, SSH keys or freellmpool's own
+config. See [docs/MCP.md](docs/MCP.md). A [`server.json`](server.json) is included
 for the [MCP registry](https://registry.modelcontextprotocol.io/).
 
 ## In Simon Willison's `llm` CLI
@@ -547,7 +576,7 @@ payment-method caveats, are in
 
 | Provider | Env var | Notes |
 |---|---|---|
-| Pollinations | — | no key needed |
+| Pollinations | — | no key needed; routes disabled while its legacy anonymous endpoint returns HTTP 400 |
 | OVHcloud | — | no key needed (anonymous tier) |
 | Kilo Gateway | — | no key needed |
 | LLM7 | `LLM7_API_KEY` | optional |
@@ -558,14 +587,15 @@ payment-method caveats, are in
 | Requesty | `REQUESTY_API_KEY` | zero-priced models only; 200 requests/day per account, no card |
 | Google Gemini | `GEMINI_API_KEY` | |
 | Cloudflare | `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` | |
-| Hugging Face router | `HF_TOKEN` | router free tier |
+| Hugging Face router | `HF_TOKEN` | no monthly credit on free accounts; PRO or purchased credit required |
 | OpenCode Zen | — | cataloged, disabled by default pending opt-in |
 | Aion Labs | `AION_API_KEY` | 20K free tokens/day, no card |
 | ModelScope API Inference | `MODELSCOPE_API_KEY` | 2,000 free calls/day |
 | Morph | `MORPH_API_KEY` | current priced aliases are retained disabled for explicit future verification |
 | Vercel AI Gateway | `AI_GATEWAY_API_KEY` | automatic routing is limited to the publicly price-verified zero-price Poolside route; other routes are pin-only or disabled; set a gateway-side budget |
 | SiliconFlow | `SILICONFLOW_API_KEY` | free models; identity verification required |
-| Mistral, Cohere, SambaNova, Z.ai, Ollama Cloud | see `.env.example` | |
+| Cohere, SambaNova, Z.ai, Ollama Cloud | see `.env.example` | |
+| Mistral | `MISTRAL_API_KEY` | free mode has no API usage; routes are disabled until the key has API access |
 
 A `config.toml` (see [config.toml.example](config.toml.example)) can hold keys,
 model aliases, and settings instead of env vars.
@@ -722,8 +752,9 @@ through the Anthropic bridge. See `freellmpool code <agent>`. (Claude Code path 
 experimental: text + tools, no vision.)
 
 **Do I need an API key?** Not while an enabled keyless route is available:
-Pollinations, OVHcloud, and Kilo Gateway expose keyless routes, and LLM7 is
-key-optional. Add applicable free-tier or trial credentials for more routes and
+OVHcloud and Kilo Gateway expose keyless routes, and LLM7 is
+key-optional. (Pollinations' legacy anonymous endpoint is cataloged but disabled
+while it returns HTTP 400 for every model.) Add applicable free-tier or trial credentials for more routes and
 capacity; availability and terms remain provider-specific.
 
 **Is it free and open source?** Yes, MIT-licensed. More at the

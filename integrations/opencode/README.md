@@ -6,6 +6,9 @@ and control routing quality — all from inside [OpenCode](https://opencode.ai).
 It talks to a running [freellmpool](https://github.com/0xzr/freellmpool) proxy
 (`freellmpool proxy`, default `http://localhost:8080`).
 
+> **Requires OpenCode v2** (`@opencode/cli`). For OpenCode v1 (`opencode-ai`), use the plugin from
+> [freellmpool v0.13.0](https://github.com/0xzr/freellmpool/tree/v0.13.0/integrations/opencode).
+
 ## What it adds
 
 - **`freellmpool_status` tool** — usage and estimated $ saved, per-provider quota /
@@ -48,28 +51,36 @@ aggregate quota matters more than keeping every turn in the strongest tier.
 
 > **Registry publication status: pending.** `opencode-freellmpool` and its
 > companion `opencode-freellmpool-tui` are pack/install/load-tested in CI, but
-> neither package was published on npm as of 2026-08-29.
-> Repository-local plugin sources are included in 0.12.0 with registry-readiness hardening
-> and corrected defaults. Use the local-file path below until verified registry
-> versions exist.
+> neither package was published on npm as of 2026-12-15.
+> The OpenCode v2 plugin sources (0.2.0) are included in freellmpool 0.14.0.
+> Use the local-file path below until verified registry versions exist.
 
 **Option A — local package (recommended until registry publication):**
 
 ```sh
 cd /absolute/path/to/integrations/opencode
 npm pack
-npm install --prefix ~/.config/opencode ./opencode-freellmpool-0.1.0.tgz
-mkdir -p ~/.config/opencode/plugin ~/.config/opencode/tools
-cp plugin/freellmpool.js ~/.config/opencode/plugin/
-cp tools/*.js ~/.config/opencode/tools/
+npm install --prefix ~/.config/opencode ./opencode-freellmpool-0.2.0.tgz
 ```
 
-OpenCode auto-discovers the shim in `~/.config/opencode/plugin`; do not add the
-unpublished package name to the `plugin` array, because that can trigger a
-registry lookup. The files copied into `~/.config/opencode/tools` are required for OpenCode
-versions that discover custom tools from that directory rather than from a
-plugin's `tool` hook. Keeping both paths configured preserves the served-model
-toast and exposes all three tools across supported OpenCode versions.
+Then reference the plugin in your `opencode.json` (v2 syntax):
+
+```jsonc
+{
+  "plugins": ["opencode-freellmpool"]
+}
+```
+
+Or copy the single plugin file for zero-install auto-discovery (needs
+`@opencode/plugin` resolvable from `~/.config/opencode`):
+
+```sh
+mkdir -p ~/.config/opencode/plugins
+cp freellmpool.js ~/.config/opencode/plugins/
+```
+
+> **Note:** In OpenCode v2 the auto-discovery directory is `plugins/` (plural).
+> Tools are registered by the plugin itself during setup; no separate tool files exist.
 
 Then make sure the proxy is running (`freellmpool proxy`) and restart OpenCode.
 The plugin's config hook adds the `freellmpool` provider and six routing aliases
@@ -81,24 +92,21 @@ below into its configuration. The plugin never rewrites that file.
 
 ```jsonc
 {
-  "provider": {
+  "providers": {
     "freellmpool": {
       "name": "freellmpool (free pool)",
-      "npm": "@ai-sdk/openai-compatible",
-      "options": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
         "baseURL": "http://localhost:8080/v1",
-        "apiKey": "{env:FREELLMPOOL_PROXY_KEY}",
-        "headerTimeout": 600000,
-        "timeout": 600000,
-        "chunkTimeout": 120000
+        "apiKey": "{env:FREELLMPOOL_PROXY_KEY}"
       },
       "models": {
-        "agent": {},
-        "spread": {},
-        "auto": {},
-        "fast": {},
-        "quality": {},
-        "fair": {}
+        "agent":   { "name": "Agent — strongest healthy tier" },
+        "spread":  { "name": "Spread — maximum pool breadth" },
+        "auto":    { "name": "Auto — proxy default routing" },
+        "fast":    { "name": "Fast — lowest latency" },
+        "quality": { "name": "Quality — capability matched" },
+        "fair":    { "name": "Fair — provider quota spread" }
       }
     }
   }
@@ -112,6 +120,18 @@ below into its configuration. The plugin never rewrites that file.
 | `FREELLMPOOL_PROXY_URL` | `http://localhost:8080` | proxy base URL |
 | `FREELLMPOOL_PROXY_KEY` | _(none)_ | sent as `Authorization: Bearer <key>` if your proxy requires one |
 | `FREELLMPOOL_TOAST` | on | set to `0`/`false`/`off` to silence the served-model toast |
+| `FREELLMPOOL_MODELS_DISCOVERY` | off | set to `1`/`true`/`on` to merge `modelsDiscovery: { enabled: true }` into the provider settings, new or already configured; your own `modelsDiscovery` values win (for `opencode-models-discovery`) |
+
+If a `freellmpool` provider is already configured, the plugin only fills in what is missing
+(package, `baseURL`, `apiKey`, integration) and never overwrites your values. The tools and the
+toast then use that provider's `baseURL` (minus `/v1`) and key, so they reach the same proxy as
+your chats; the variables above apply only where the provider does not set them. An
+`Authorization` entry in the provider's `headers` (any case) wins over its `apiKey`, for chats
+and tools alike. The served-model
+toast matches the proxy's `recent[].ts` timestamps against the message's creation and
+completion times, so it needs the proxy and OpenCode clocks to be roughly in sync. It only
+appears for messages OpenCode attributes to the `freellmpool` provider, and stays quiet when
+no single proxy entry fits the message.
 
 The plugin never throws on a down proxy — the tools return a short message and the
 toast hook stays quiet.

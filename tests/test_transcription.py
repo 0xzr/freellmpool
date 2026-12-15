@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from freellmpool import client as C
@@ -223,3 +225,100 @@ def test_pool_transcribe_classifies_nonretryable_error(
     assert exc_info.value.client_status == expected_client_status
     if expected_client_status is not None:
         assert message in (exc_info.value.client_message or "")
+
+
+def test_pool_transcribe_exact_pin_may_use_a_disabled_row():
+    tr = _transcriber("alpha", "A_KEY")
+    tr = Provider(**{**tr.__dict__, "models": (Model("paid-only", enabled=False),)})
+
+    def post(url, headers, files, data, timeout):
+        return C.HTTPResult(200, {"text": "ok"}, "")
+
+    pool = Pool([], env={"A_KEY": "a"}, transcribers=[tr], transcribe_post=post)
+    reply = pool.transcribe(b"AUDIO", "a.wav", model="paid-only", providers=["alpha"])
+    assert reply.model == "paid-only"
+    with pytest.raises(NoProvidersConfigured):
+        pool.transcribe(b"AUDIO", "a.wav", model="paid-only")
+
+
+def _mock_multipart(monkeypatch, status, content_type, raw):
+    import httpx
+
+    def handler(request):
+        return httpx.Response(status, headers={"content-type": content_type}, content=raw)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(C, "_client", lambda: client)
+
+
+@pytest.mark.parametrize(
+    ("content_type", "raw", "response_format"),
+    [
+        ("application/json", b'{"text":"he', "json"),  # truncated JSON
+        ("application/json", b'["hello"]', "json"),  # JSON, but not an object
+        ("text/html; charset=utf-8", b"<html>sign in</html>", "json"),  # an HTML page
+        ("text/plain", b"hello", "json"),  # plain text when JSON was asked for
+        ("text/html", b"<html>sign in</html>", "text"),  # HTML is never a transcript
+        ("application/problem+json", b'{"title":"quota"}', "text"),  # an error object
+        # a problem report is an error even when it carries a "text" member
+        ("application/problem+json", b'{"status":429,"title":"Quota exceeded","text":"Try again"}', "json"),
+        ("application/problem+json; charset=utf-8", b'{"text":"Try again"}', "verbose_json"),
+        ("application/octet-stream", b"\xff\xfe\x00", "text"),  # binary, not text
+        ("Application/JSON; charset=utf-8", b'{"error":"x"}', "text"),  # JSON, no text
+    ],
+)
+def test_malformed_transcription_success_is_a_failed_provider(
+    monkeypatch, content_type, raw, response_format
+):
+    from freellmpool.errors import ProviderHTTPError
+
+    _mock_multipart(monkeypatch, 200, content_type, raw)
+    t = _transcriber("groq", "GROQ_API_KEY")
+    with pytest.raises(ProviderHTTPError) as exc_info:
+        C.transcribe(
+            t, "whisper-large-v3", b"A", "a.wav", api_key="k", env={},
+            response_format=response_format,
+        )
+    assert exc_info.value.retryable
+
+
+@pytest.mark.parametrize(
+    ("content_type", "raw", "response_format", "expected"),
+    [
+        ("application/json", b'{"text":"hello"}', "json", "hello"),
+        ("application/json", b'{"text":""}', "json", ""),  # silent clip
+        ("text/plain; charset=utf-8", b"hello there\n", "text", "hello there"),
+        ("text/vtt", b"WEBVTT\n\n00:00.000 --> 00:01.000\nhi", "vtt", "WEBVTT"),
+        ("application/json", b'{"text":"json anyway"}', "text", "json anyway"),
+        ("Application/JSON", b'{"text":"mixed case"}', "json", "mixed case"),
+        ("", b"bare server text", "text", "bare server text"),
+    ],
+)
+def test_real_transcription_responses_are_accepted(
+    monkeypatch, content_type, raw, response_format, expected
+):
+    _mock_multipart(monkeypatch, 200, content_type, raw)
+    t = _transcriber("groq", "GROQ_API_KEY")
+    reply = C.transcribe(
+        t, "whisper-large-v3", b"A", "a.wav", api_key="k", env={},
+        response_format=response_format,
+    )
+    assert reply.text.startswith(expected) if expected else reply.text == ""
+
+
+def test_an_error_problem_report_keeps_its_structured_message(monkeypatch):
+    """Only a 200 problem report is kept from becoming a transcript; an error
+    status still reads its JSON so the message and type survive in full."""
+    from freellmpool.errors import ProviderHTTPError
+
+    message = "x" * 300 + " daily quota exhausted"
+    raw = json.dumps(
+        {"title": "Payment required", "error": {"message": message, "type": "insufficient_quota"}}
+    ).encode()
+    _mock_multipart(monkeypatch, 402, "application/problem+json", raw)
+    t = _transcriber("groq", "GROQ_API_KEY")
+    with pytest.raises(ProviderHTTPError) as exc_info:
+        C.transcribe(t, "whisper-large-v3", b"A", "a.wav", api_key="k", env={}, response_format="json")
+    assert exc_info.value.status == 402
+    assert message in str(exc_info.value)
+    assert exc_info.value.error_type == "insufficient_quota"

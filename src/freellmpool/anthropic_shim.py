@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from typing import Any
 
 
-def _flatten_text(blocks) -> str:
+def _flatten_text(blocks: Any) -> str:
     if isinstance(blocks, str):
         return blocks
     if isinstance(blocks, list):
@@ -27,23 +28,23 @@ def _flatten_text(blocks) -> str:
     return ""
 
 
-def _safe_int(value, default: int) -> int:
+def _safe_int(value: Any, default: int) -> int:
     try:
         return int(value)
     except (TypeError, ValueError):
         return default
 
 
-def _safe_float(value, default: float) -> float:
+def _safe_float(value: Any, default: float) -> float:
     try:
         return float(value)
     except (TypeError, ValueError):
         return default
 
 
-def request_to_chat(body: dict) -> dict:
+def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
     """Anthropic Messages request -> kwargs for Pool.chat()."""
-    messages: list[dict] = []
+    messages: list[dict[str, Any]] = []
 
     system = body.get("system")
     sys_text = _flatten_text(system) if system else ""
@@ -61,8 +62,9 @@ def request_to_chat(body: dict) -> dict:
         if not isinstance(content, list):
             continue
         text_parts: list[str] = []
-        tool_calls: list[dict] = []
-        tool_results: list[dict] = []
+        image_parts: list[dict[str, Any]] = []
+        tool_calls: list[dict[str, Any]] = []
+        tool_results: list[dict[str, Any]] = []
         for b in content:
             if not isinstance(b, dict):
                 continue
@@ -82,43 +84,58 @@ def request_to_chat(body: dict) -> dict:
                 )
             elif t == "tool_result":
                 rc = b.get("content")
-                rc = _flatten_text(rc) if isinstance(rc, list) else rc
+                result_images: list[dict[str, Any]] = []
+                if isinstance(rc, list):
+                    result_images = [
+                        _image_part(x.get("source"))
+                        for x in rc
+                        if isinstance(x, dict) and x.get("type") == "image"
+                    ]
+                    rc = _flatten_text(rc)
+                result_text = "" if rc is None else str(rc)
+                call_id = b.get("tool_use_id") or "toolu_0"
+                if result_images:
+                    # Chat tool messages carry text only, so the images ride in
+                    # the user message that follows the tool results, each group
+                    # labelled with the call it belongs to.
+                    image_parts.append(
+                        {"type": "text", "text": f"Images returned by tool call {call_id}:"}
+                    )
+                    image_parts.extend(result_images)
+                    note = (
+                        f"[the tool returned {len(result_images)} image(s); they are "
+                        f"attached to the next message under tool call {call_id}]"
+                    )
+                    result_text = f"{result_text}\n{note}" if result_text else note
                 tool_results.append(
                     {
                         "role": "tool",
-                        "tool_call_id": b.get("tool_use_id") or "toolu_0",
-                        "content": "" if rc is None else str(rc),
+                        "tool_call_id": call_id,
+                        "content": result_text,
                     }
                 )
-            # image blocks are ignored for now (no vision yet)
+            elif t == "image":
+                image_parts.append(_image_part(b.get("source")))
         if role == "assistant":
-            msg: dict = {"role": "assistant", "content": "".join(text_parts) or None}
+            msg: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts) or None}
             if tool_calls:
                 msg["tool_calls"] = tool_calls
             messages.append(msg)
         else:
-            if text_parts:
-                messages.append({"role": "user", "content": "".join(text_parts)})
+            # Tool results answer the preceding assistant tool calls, so they
+            # come first; any text in the same turn is the user's follow-up.
             messages.extend(tool_results)
-
-    tools = None
-    if isinstance(body.get("tools"), list):
-        tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": t.get("name"),
-                    "description": t.get("description", ""),
-                    "parameters": t.get("input_schema") or {"type": "object"},
-                },
-            }
-            for t in body["tools"]
-            if isinstance(t, dict) and t.get("name")
-        ] or None
+            if image_parts:
+                parts: list[dict[str, Any]] = []
+                if text_parts:
+                    parts.append({"type": "text", "text": "".join(text_parts)})
+                messages.append({"role": "user", "content": parts + image_parts})
+            elif text_parts:
+                messages.append({"role": "user", "content": "".join(text_parts)})
 
     return {
         "messages": messages,
-        "tools": tools,
+        "tools": _client_tools(body.get("tools")),
         "tool_choice": _tool_choice(body.get("tool_choice")),
         "max_tokens": _safe_int(body.get("max_tokens"), 1024),
         "temperature": _safe_float(body.get("temperature"), 0.0),
@@ -126,22 +143,94 @@ def request_to_chat(body: dict) -> dict:
     }
 
 
-def _tool_choice(choice):
+def _client_tools(raw: Any) -> list[dict[str, Any]] | None:
+    """Anthropic client tools as chat function tools.
+
+    Server tools (``web_search_20250305``, ``bash_...``, ``code_execution_...``)
+    are run by Anthropic itself or carry no schema, so a pooled model cannot use
+    them: next to client tools they are left out, and a request that offers
+    only server tools is refused rather than answered without them.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(t, dict) for t in raw):
+        raise ValueError("'tools' must be an array of tool objects")
+    client = [t for t in raw if t.get("type") in (None, "custom")]
+    if raw and not client:
+        kinds = ", ".join(sorted({str(t.get("type")) for t in raw}))
+        raise ValueError(
+            f"server tools ({kinds}) cannot run on pooled models; "
+            "offer client tools with an 'input_schema'"
+        )
+    for t in client:
+        if not isinstance(t.get("name"), str) or not t["name"]:
+            raise ValueError("each tool needs a non-empty 'name'")
+        if t.get("input_schema") is not None and not isinstance(t["input_schema"], dict):
+            raise ValueError("a tool's 'input_schema' must be an object")
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t.get("description", ""),
+                "parameters": t.get("input_schema") or {"type": "object"},
+            },
+        }
+        for t in client
+    ] or None
+
+
+def _image_part(source: Any) -> dict[str, Any]:
+    """An Anthropic image source as an OpenAI ``image_url`` content part.
+
+    Raises ``ValueError`` (a 400 for the client) for a source the pool cannot
+    pass on, such as a Files API reference, instead of dropping the image."""
+    if isinstance(source, dict):
+        if source.get("type") == "base64":
+            media_type, data = source.get("media_type"), source.get("data")
+            if isinstance(media_type, str) and isinstance(data, str) and data:
+                return {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{data}"}}
+        elif source.get("type") == "url" and isinstance(source.get("url"), str):
+            return {"type": "image_url", "image_url": {"url": source["url"]}}
+    kind = source.get("type") if isinstance(source, dict) else None
+    raise ValueError(
+        f"unsupported image source {kind!r}; send a base64 or url image source"
+        if isinstance(kind, str) and len(kind) <= 40
+        else "unsupported image source; send a base64 or url image source"
+    )
+
+
+def _tool_choice(choice: Any) -> Any:
     if not isinstance(choice, dict):
         return None
     t = choice.get("type")
     if t == "auto":
         return "auto"
+    if t == "none":
+        return "none"
     if t == "any":
         return "required"
-    if t == "tool" and choice.get("name"):
-        return {"type": "function", "function": {"name": choice["name"]}}
+    if t == "tool":
+        name = choice.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("'tool_choice' of type 'tool' must name the tool to call")
+        return {"type": "function", "function": {"name": name}}
     return None
 
 
-def _content_blocks(reply) -> tuple[list[dict], str]:
+_ANTHROPIC_EARLY_STOP = {"length": "max_tokens", "content_filter": "refusal"}
+
+
+def anthropic_stop_reason(finish_reason: object, default: str = "end_turn") -> str:
+    """Anthropic ``stop_reason`` for a pool finish_reason (None = normal stop)."""
+    if isinstance(finish_reason, str):
+        return _ANTHROPIC_EARLY_STOP.get(finish_reason, default)
+    return default
+
+
+def _content_blocks(reply: Any) -> tuple[list[dict[str, Any]], str]:
     """Build Anthropic content blocks + stop_reason from a pool Reply."""
-    blocks: list[dict] = []
+    blocks: list[dict[str, Any]] = []
     tool_calls = (reply.message or {}).get("tool_calls") if reply.message else None
     if tool_calls:
         if reply.text:
@@ -160,12 +249,12 @@ def _content_blocks(reply) -> tuple[list[dict], str]:
                     "input": inp,
                 }
             )
-        return blocks, "tool_use"
+        return blocks, anthropic_stop_reason(getattr(reply, "finish_reason", None), "tool_use")
     blocks.append({"type": "text", "text": reply.text})
-    return blocks, "end_turn"
+    return blocks, anthropic_stop_reason(getattr(reply, "finish_reason", None))
 
 
-def reply_to_message(reply, model: str, msg_id: str = "msg_freellmpool") -> dict:
+def reply_to_message(reply: Any, model: str, msg_id: str = "msg_freellmpool") -> dict[str, Any]:
     blocks, stop_reason = _content_blocks(reply)
     return {
         "id": msg_id,
@@ -182,11 +271,11 @@ def reply_to_message(reply, model: str, msg_id: str = "msg_freellmpool") -> dict
     }
 
 
-def reply_to_sse(reply, model: str, msg_id: str = "msg_freellmpool") -> Iterator[str]:
+def reply_to_sse(reply: Any, model: str, msg_id: str = "msg_freellmpool") -> Iterator[str]:
     """Yield Anthropic SSE event blocks (buffered replay of a finished reply)."""
     blocks, stop_reason = _content_blocks(reply)
 
-    def ev(name: str, data: dict) -> str:
+    def ev(name: str, data: dict[str, Any]) -> str:
         return f"event: {name}\ndata: {json.dumps(data)}\n\n"
 
     yield ev(
@@ -260,7 +349,7 @@ def reply_to_sse(reply, model: str, msg_id: str = "msg_freellmpool") -> Iterator
     yield ev("message_stop", {"type": "message_stop"})
 
 
-def estimate_tokens(body: dict) -> int:
+def estimate_tokens(body: dict[str, Any]) -> int:
     """Rough token estimate for /v1/messages/count_tokens (chars/4)."""
     chat = request_to_chat(body)
     chars = sum(len(str(m.get("content") or "")) for m in chat["messages"])

@@ -1,11 +1,11 @@
 [build-system]
-requires = ["hatchling==1.32.4"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "freellmpool"
-version = "0.13.0"
-description = "Free LLM gateway: 23 LLM providers, 178 enabled chat routes, 443 cataloged chat models; keyless start when available."
+version = "0.14.0"
+description = "Free LLM gateway: 23 LLM providers, 115 enabled chat routes, 463 cataloged chat models; keyless start when available."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
@@ -76,7 +76,7 @@ dev = [
 security = [
     "bandit==1.9.4",
     "pip-audit==2.10.1",
-    "zizmor==1.30.1",
+    "zizmor==1.32.0",
 ]
 
 [project.scripts]

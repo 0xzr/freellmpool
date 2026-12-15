@@ -15,16 +15,18 @@ import atexit
 import contextlib
 import json
 import os
+import sys
 import threading
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, cast
 
 try:
     import fcntl  # POSIX advisory file locks
 except ImportError:  # pragma: no cover - non-POSIX (Windows)
-    fcntl = None
+    fcntl = None  # type: ignore[assignment]
 
 _LIVE_STORES: weakref.WeakSet[QuotaStore] = weakref.WeakSet()
 
@@ -36,6 +38,38 @@ def _reset_live_stores_after_fork() -> None:
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_live_stores_after_fork)
+
+
+def _flush_live_stores_at_exit() -> None:
+    """Persist every live store's pending batch at interpreter exit.
+
+    One module-level hook instead of an ``atexit`` entry per instance, whose bound
+    ``flush`` kept every store alive for the whole process. A store with a pending
+    batch cannot be collected before it flushes: its flush timer holds it.
+    """
+    for store in tuple(_LIVE_STORES):
+        with contextlib.suppress(Exception):
+            store.flush()
+
+
+atexit.register(_flush_live_stores_at_exit)
+
+
+_EXHAUSTED_COUNT = sys.maxsize
+
+
+def _count(value: Any) -> int:
+    """A stored counter as an int; malformed persisted values count as 0.
+
+    A positive overflow (``Infinity`` or ``1e400`` in the JSON) reads as an
+    exhausted counter instead, so corruption never reopens a provider's quota.
+    """
+    try:
+        return int(value)
+    except OverflowError:
+        return _EXHAUSTED_COUNT if value > 0 else 0
+    except (TypeError, ValueError):
+        return 0
 
 
 def _utc_day(now: datetime | None = None) -> str:
@@ -81,10 +115,8 @@ class QuotaStore:
         self._pending_ops = 0
         self._flush_timer: threading.Timer | None = None
         self._reload_after_fork = False
-        self._data: dict = self._load()
+        self._data: dict[str, Any] = self._load()
         _LIVE_STORES.add(self)
-        if self.flush_every > 1:
-            atexit.register(self.flush)
 
     def _after_fork_child(self) -> None:
         """Drop parent-owned batches and locks in a freshly forked child."""
@@ -99,15 +131,20 @@ class QuotaStore:
             self._data = self._load()
             self._reload_after_fork = False
 
-    def _load(self) -> dict:
+    def _load(self) -> dict[str, Any]:
         try:
             with self.path.open("r", encoding="utf-8") as fh:
-                return json.load(fh)
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except (FileNotFoundError, json.JSONDecodeError, OSError, ValueError):
             return {}
 
-    def _load_for_write(self) -> dict:
-        """Load a writable object, quarantining a present corrupt file first."""
+    def _load_for_write(self) -> dict[str, Any]:
+        """Load a writable object, quarantining a present corrupt file first.
+
+        Only confirmed-malformed content (undecodable JSON or a non-object) is
+        quarantined. A failed read raises ``OSError`` instead, so a transient I/O
+        error on a valid file can never reset the persisted counters."""
         try:
             with self.path.open("r", encoding="utf-8") as fh:
                 data = json.load(fh)
@@ -115,7 +152,7 @@ class QuotaStore:
                 return data
         except FileNotFoundError:
             return {}
-        except (json.JSONDecodeError, OSError, ValueError):
+        except ValueError:  # JSONDecodeError, UnicodeDecodeError, int-digit limit
             pass
         with contextlib.suppress(OSError):
             if self.path.exists():
@@ -123,27 +160,25 @@ class QuotaStore:
         return {}
 
     @contextlib.contextmanager
-    def _file_lock(self):
+    def _file_lock(self) -> Iterator[None]:
         """Cross-process exclusive lock around a read-modify-write of the quota
         file, so a second process (proxy + CLI + MCP all share one file) can't
-        clobber another's increments. No-op where flock is unavailable."""
+        clobber another's increments. No-op where flock is unavailable.
+
+        Raises ``OSError`` when the lock cannot be set up, so the caller keeps
+        its increments pending instead of merging without the lock."""
         if fcntl is None:
             yield
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self.path.with_suffix(self.path.suffix + ".lock")
-        try:
-            fh = open(lock_path, "w")
-        except OSError:
-            yield  # best-effort — fall back to in-process locking only
-            return
-        try:
+        with open(lock_path, "w") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            yield
-        finally:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            fh.close()
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -156,14 +191,14 @@ class QuotaStore:
         finally:
             tmp.unlink(missing_ok=True)
 
-    def _today(self) -> dict:
+    def _today(self) -> dict[str, Any]:
         day = _utc_day(self._clock())
         bucket = self._data.get(day)
-        if bucket is None:
+        if not isinstance(bucket, dict):
             # New UTC day → drop stale buckets to keep the file small.
             self._data = {day: {}}
             bucket = self._data[day]
-        return bucket
+        return cast(dict[str, Any], bucket)
 
     @staticmethod
     def _key(provider_id: str, model: str) -> str:
@@ -172,43 +207,32 @@ class QuotaStore:
     def used(self, provider_id: str, model: str) -> int:
         with self._lock:
             self._prepare_after_fork_locked()
-            return int(self._today().get(self._key(provider_id, model), 0))
+            return _count(self._today().get(self._key(provider_id, model)))
 
     def record(self, provider_id: str, model: str, n: int = 1) -> int:
         with self._lock:
             self._prepare_after_fork_locked()
-            if self.flush_every <= 1:
-                return self._record_and_save_locked(provider_id, model, n)
-
+            # Every increment is queued, an unbatched one as a batch of one: a
+            # failed read or write keeps it pending for the retry instead of
+            # losing it on the next reload.
             day = _utc_day(self._clock())
             bucket = self._today()
             key = self._key(provider_id, model)
-            bucket[key] = int(bucket.get(key, 0)) + n
-            self._pending_counts.setdefault(day, {})
-            self._pending_counts[day][key] = int(self._pending_counts[day].get(key, 0)) + n
+            bucket[key] = count = _count(bucket.get(key)) + n
+            pending = self._pending_counts.setdefault(day, {})
+            pending[key] = pending.get(key, 0) + n
             self._pending_ops += 1
-            count = bucket[key]
-            if self._pending_ops >= self.flush_every:
+            if self.flush_every <= 1:
+                # The flush reloads under the lock so concurrent processes'
+                # increments survive (we'd otherwise write a stale whole-file
+                # snapshot over theirs); report the merged count.
+                self._flush_locked(drop_stale_days=True)
+                count = _count(self._today().get(key))
+            elif self._pending_ops >= self.flush_every:
                 self._flush_locked()
-            if self._pending_counts:
-                self._schedule_flush_locked()
-            return count
-
-    def _record_and_save_locked(self, provider_id: str, model: str, n: int) -> int:
-        with self._file_lock():
-            # Reload under the lock so concurrent processes' increments survive
-            # (we'd otherwise write a stale whole-file snapshot over theirs).
-            self._data = self._load_for_write()
-            bucket = self._today()
-            key = self._key(provider_id, model)
-            bucket[key] = int(bucket.get(key, 0)) + n
-            count = bucket[key]
-            try:
-                self._save()
-            except OSError:
-                # Quota is advisory — never let a persistence hiccup abort an
-                # otherwise-successful completion.
-                pass
+            # Quota is advisory — never let a persistence hiccup abort an
+            # otherwise-successful completion; retry the merge later.
+            self._schedule_flush_locked()
             return count
 
     def flush(self) -> None:
@@ -234,25 +258,31 @@ class QuotaStore:
         if timer is not None:
             timer.cancel()
 
-    def _flush_locked(self) -> None:
+    def _flush_locked(self, *, drop_stale_days: bool = False) -> None:
         if not self._pending_counts:
             return
-        with self._file_lock():
-            merged = self._load_for_write()
-            for day, changes in self._pending_counts.items():
-                bucket = merged.setdefault(day, {})
-                for key, amount in changes.items():
-                    bucket[key] = int(bucket.get(key, 0)) + amount
-            old_data = self._data
-            self._data = merged
-            try:
+        old_data = self._data
+        try:
+            # A lock, read or write that fails right now keeps the pending
+            # increments for a later retry instead of failing the request.
+            with self._file_lock():
+                merged = self._load_for_write()
+                if drop_stale_days and not isinstance(merged.get(_utc_day(self._clock())), dict):
+                    merged = {}  # new UTC day → drop stale buckets, as _today() does
+                for day, changes in self._pending_counts.items():
+                    bucket = merged.get(day)
+                    if not isinstance(bucket, dict):
+                        bucket = merged[day] = {}
+                    for key, amount in changes.items():
+                        bucket[key] = _count(bucket.get(key)) + amount
+                self._data = merged
                 self._save()
-            except OSError:
-                self._data = old_data
-                return
-            self._pending_counts.clear()
-            self._pending_ops = 0
-            self._cancel_flush_timer_locked()
+        except OSError:
+            self._data = old_data
+            return
+        self._pending_counts.clear()
+        self._pending_ops = 0
+        self._cancel_flush_timer_locked()
 
     def over_budget(self, provider_id: str, model: str, rpd: int) -> bool:
         """True if a positive rpd hint exists and today's use meets/exceeds it."""
@@ -269,8 +299,14 @@ class QuotaStore:
             self._prepare_after_fork_locked()
             current_day = _utc_day(self._clock())
             loaded = self._load()
-            bucket = dict(loaded.get(current_day, {}))
+            raw_bucket = loaded.get(current_day)
+            bucket = (
+                {k: _count(v) for k, v in raw_bucket.items()}
+                if isinstance(raw_bucket, dict)
+                else {}
+            )
             for key, amount in self._pending_counts.get(current_day, {}).items():
-                bucket[key] = int(bucket.get(key, 0)) + amount
+                bucket[key] = _count(bucket.get(key)) + amount
             self._data = {current_day: bucket}
-            return bucket
+            # A copy: later recordings update ``bucket`` while callers iterate this.
+            return dict(bucket)

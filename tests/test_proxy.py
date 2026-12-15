@@ -478,7 +478,6 @@ def test_authenticated_proxy_serves_public_secret_free_unified_shell_with_securi
         assert "Authorization" in shell
         assert "/v1/status" in shell
         assert "/v1/providers" in shell
-        assert "/v1/models?ready=true" in shell
         assert "/freellmpool/battle" in shell
         assert "usage / daily quota" in shell
         assert "readiness reason" in shell
@@ -547,13 +546,16 @@ const status = {{
   providers: [{{id: 'alpha', models: [{{name: 'small', ewma_ms: 125,
     success_rate: 0.75, circuit_state: 'closed'}}]}}]
 }};
+// Provider totals count a shared cap once: two models' own 50/day hints must
+// not be summed into 100 when the account allows 50 in total.
 const inventory = {{data: [{{id: 'alpha', status: 'ready', ready: true,
-  ready_models: 1, enabled_models: 1, cooldown_remaining_s: 0,
-  models: [{{used_today: 7, daily_limit: 100}}]}}]}};
-const models = {{data: [{{id: 'alpha/small'}}]}};
+  ready_models: 2, enabled_models: 2, cooldown_remaining_s: 0,
+  used_today: 45, daily_limit: 50, remaining: 5,
+  models: [{{used_today: 30, daily_limit: 50, remaining: 5}},
+    {{used_today: 15, daily_limit: 50, remaining: 5}}]}}]}};
 const response = payload => ({{status: 200, ok: true, json: async () => payload}});
 const payloadFor = path => path.startsWith('/v1/status') ? status
-  : path.startsWith('/v1/providers') ? inventory : models;
+  : path.startsWith('/v1/providers') ? inventory : {{}};
 let mode = 'unauthorized';
 let blockedRefreshes = [];
 let battleResolve;
@@ -585,18 +587,21 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
   await elements['auth-form'].listeners.submit({{preventDefault() {{}}}});
   check(elements['proxy-token'].value === '', 'accepted input must be cleared');
   check(elements['auth-panel'].hidden && !elements.app.hidden, 'successful auth must show app');
-  const authenticated = calls.slice(-3);
+  const authenticated = calls.slice(-2);
   check(authenticated.every(call => call.authorization === 'Bearer secret'),
     'all dashboard requests must use bearer auth');
   check(elements['provider-rows'].children[0].children.map(cell => cell.textContent).join('|')
-    === 'alpha|ready|1/1|7 / 100|1/1 enabled models ready', 'capacity row missing');
+    === 'alpha|ready|2/2|45 / 50|2/2 enabled models ready', 'capacity row missing');
+  // Ready models are the inventory's ready_models; routing aliases are not counted.
+  check(elements.models.textContent === '2', 'ready model count must come from the inventory');
+  check(!calls.some(call => call.path.startsWith('/v1/models')), 'model list was fetched');
   check(elements['metrics-rows'].children[0].children.map(cell => cell.textContent).join('|')
     === 'alpha/small|125 ms|75%|closed', 'measured-health row missing');
 
   mode = 'blocked-refresh';
   const beforeRefresh = calls.length;
   intervalCallback(); intervalCallback();
-  check(calls.length - beforeRefresh === 3, 'overlapping refresh triples were started');
+  check(calls.length - beforeRefresh === 2, 'overlapping refreshes were started');
   for (const pending of blockedRefreshes) pending.resolve(response(payloadFor(pending.path)));
   await settle(); await settle();
 
@@ -604,18 +609,18 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
   elements['proxy-token'].value = 'stale';
   const staleSubmit = elements['auth-form'].listeners.submit({{preventDefault() {{}}}});
   await settle();
-  check(blockedRefreshes.length === 3, 'first auth epoch did not start one refresh triple');
+  check(blockedRefreshes.length === 2, 'first auth epoch did not start one refresh');
   elements['proxy-token'].value = 'fresh';
   const freshSubmit = elements['auth-form'].listeners.submit({{preventDefault() {{}}}});
   await settle();
-  check(blockedRefreshes.length === 6, 'new auth epoch reused the stale refresh');
-  const staleRequests = blockedRefreshes.slice(0, 3);
-  const freshRequests = blockedRefreshes.slice(3);
+  check(blockedRefreshes.length === 4, 'new auth epoch reused the stale refresh');
+  const staleRequests = blockedRefreshes.slice(0, 2);
+  const freshRequests = blockedRefreshes.slice(2);
   for (const pending of staleRequests) pending.resolve({{status: 401, ok: false, json: async () => ({{}})}});
   await staleSubmit;
   check(elements['auth-message'].textContent === 'Checking token...',
     'stale auth rejection displaced the pending replacement token');
-  check(calls.slice(-3).every(call => call.authorization === 'Bearer fresh'),
+  check(calls.slice(-2).every(call => call.authorization === 'Bearer fresh'),
     'pending replacement auth epoch did not retain the fresh bearer token');
   for (const pending of freshRequests) pending.resolve(response(payloadFor(pending.path)));
   await freshSubmit;
@@ -623,7 +628,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
     'stale auth result displaced the accepted replacement token');
   check(elements['auth-message'].textContent !== 'Checking token...',
     'replacement token remained stuck in checking state');
-  check(calls.slice(-3).every(call => call.authorization === 'Bearer fresh'),
+  check(calls.slice(-2).every(call => call.authorization === 'Bearer fresh'),
     'replacement auth epoch did not use the fresh bearer token');
 
   mode = 'battle';
@@ -723,6 +728,9 @@ def test_readyz_and_provider_inventory(server):
         "enabled_models",
         "ready_models",
         "cooldown_remaining_s",
+        "used_today",
+        "daily_limit",
+        "remaining",
         "models",
     }
     assert set(alpha["models"][0]) == {
@@ -772,6 +780,54 @@ def test_models_ready_filter_preserves_content_negotiation(providers, env, quota
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+@pytest.mark.parametrize("auto_ready", [False, True])
+def test_ready_models_list_routing_aliases_only_with_a_ready_automatic_target(
+    quota, auto_ready
+):
+    """A ready pin-only model cannot serve "auto", so readiness-filtered discovery
+    must not advertise the routing aliases on its strength alone."""
+    from freellmpool.models import Model, Provider
+    from freellmpool.routing_modes import PUBLIC_ROUTING_ALIASES
+
+    providers = [
+        Provider(
+            id="trial",
+            label="Trial",
+            adapter="openai",
+            base_url="https://trial.test/v1",
+            auth="none",
+            models=(Model("pinned", auto=False),),
+        ),
+        Provider(
+            id="alpha",
+            label="Alpha",
+            adapter="openai",
+            base_url="https://alpha.test/v1",
+            key_env="ALPHA_KEY",
+            models=(Model("alpha-small"),),
+        ),
+    ]
+    env = {"ALPHA_KEY": "a"} if auto_ready else {}
+    pool = Pool(providers, quota=quota, env=env, post=make_post({}))
+    httpd, base = _serve(pool)
+    try:
+        with urllib.request.urlopen(base + "/v1/models?ready=true") as resp:  # noqa: S310
+            ids = [item["id"] for item in json.load(resp)["data"]]
+        req = urllib.request.Request(
+            base + "/v1/models?ready=true", headers={"anthropic-version": "2023-06-01"}
+        )
+        with urllib.request.urlopen(req) as resp:  # noqa: S310
+            anthropic_ids = [item["id"] for item in json.load(resp)["data"]]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    if auto_ready:
+        assert ids == [*PUBLIC_ROUTING_ALIASES, "trial/pinned", "alpha/alpha-small"]
+    else:
+        assert ids == ["trial/pinned"]
+    assert anthropic_ids == ids
 
 
 def test_readyz_503_is_public_and_does_not_call_or_mutate(providers, quota):
@@ -859,6 +915,16 @@ def test_tokenmax_requires_prompt(server):
     with pytest.raises(urllib.error.HTTPError) as exc:
         _post_json(server + "/tokenmax", {})
     assert exc.value.code == 400
+
+
+def test_tokenmax_rejects_invalid_max_models(server):
+    """A typo'd limit (or an explicit null) is a 400, never a silent fan-out to every
+    eligible target."""
+    for bad in ("two", True, 0, -1, None):
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            _post_json(server + "/tokenmax", {"prompt": "hi", "max_models": bad})
+        assert exc.value.code == 400
+        assert b"max_models must be a positive integer" in exc.value.read()
 
 
 def test_status_has_tokenmax_field_idle(server):
@@ -2067,8 +2133,24 @@ def test_gemini_adapter_via_proxy(providers, env, quota):
         httpd.server_close()
 
 
+def _catalog(**models):
+    from freellmpool.models import Model, Provider
+
+    return [
+        Provider(
+            id=pid,
+            label=pid,
+            adapter="openai",
+            base_url=f"https://{pid}.test/v1",
+            auth="none",
+            models=tuple(Model(name) for name in names),
+        )
+        for pid, names in models.items()
+    ]
+
+
 def test_parse_model():
-    ids = {"groq", "cerebras"}
+    ids = _catalog(groq=["llama-3.1-8b"], cerebras=[])
     assert _parse_model("auto", ids) == (None, None)
     assert _parse_model("", ids) == (None, None)
     assert _parse_model("groq", ids) == (["groq"], None)
@@ -2077,6 +2159,56 @@ def test_parse_model():
     # catalog model names with '/' whose prefix isn't a provider id stay whole
     assert _parse_model("openai/gpt-oss-120b", ids) == (None, "openai/gpt-oss-120b")
     assert _parse_model("qwen/qwen3-coder:free", ids) == (None, "qwen/qwen3-coder:free")
+
+
+def test_parse_model_keeps_a_model_name_that_starts_with_its_provider_id():
+    """NVIDIA names its own models ``nvidia/...``: the bare catalog name must
+    select that model instead of being split into provider + remainder."""
+    catalog = _catalog(
+        nvidia=["nvidia/llama-nemotron-embed-vl-1b-v2", "meta/llama-3.3-70b-instruct"],
+        openrouter=["nvidia/nemotron-nano-9b-v2:free"],
+    )
+    bare = "nvidia/llama-nemotron-embed-vl-1b-v2"
+    assert _parse_model(bare, catalog) == (None, bare)
+    assert _parse_model(f"nvidia/{bare}", catalog) == (["nvidia"], bare)
+    assert _parse_model("nvidia/meta/llama-3.3-70b-instruct", catalog) == (
+        ["nvidia"],
+        "meta/llama-3.3-70b-instruct",
+    )
+    # another provider's model that happens to start with "nvidia/"
+    assert _parse_model("nvidia/nemotron-nano-9b-v2:free", catalog) == (
+        None,
+        "nvidia/nemotron-nano-9b-v2:free",
+    )
+    # an unknown model under a provider prefix is still a pin (the router says why)
+    assert _parse_model("nvidia/not-a-model", catalog) == (["nvidia"], "not-a-model")
+
+
+def test_embeddings_accept_the_bare_nvidia_model_name(quota):
+    from freellmpool.models import Model, Provider
+
+    nvidia = Provider(
+        id="nvidia",
+        label="NVIDIA",
+        adapter="openai",
+        base_url="https://nvidia.test/v1",
+        auth="none",
+        models=(Model("nvidia/llama-nemotron-embed-vl-1b-v2"),),
+    )
+    post = make_post({"nvidia.test": (200, {"data": [{"index": 0, "embedding": [0.5, 0.25]}]})})
+    pool = Pool([], quota=quota, env={}, post=post, embedders=[nvidia])
+    httpd, base = _serve(pool)
+    try:
+        status, body = _post_json(
+            base + "/v1/embeddings",
+            {"model": "nvidia/llama-nemotron-embed-vl-1b-v2", "input": "hi"},
+        )
+        assert status == 200
+        assert body["data"][0]["embedding"] == [0.5, 0.25]
+        assert post.calls[0]["body"]["model"] == "nvidia/llama-nemotron-embed-vl-1b-v2"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 def test_data_routes_stay_gated_while_secret_free_shell_is_public(providers, env, quota):
@@ -2223,7 +2355,7 @@ def test_status_records_served_target(server):
     )
     _, body = _get_json(server + "/status")
     assert body["recent"], "expected a recent entry after a chat"
-    assert {"provider", "model", "attempts"} <= set(body["recent"][0])
+    assert {"provider", "model", "attempts", "ts"} <= set(body["recent"][0])
     assert body["pool"]["requests"] >= 1
 
 
@@ -2651,7 +2783,7 @@ def test_max_completion_tokens_reaches_battle_and_tokenmax(providers, env, quota
 
 @pytest.mark.parametrize("requested", [{"bad": "model"}, ["bad"], 123, None])
 def test_parse_model_rejects_non_string_input(requested):
-    assert _parse_model(requested, {"groq"}) == (None, None)
+    assert _parse_model(requested, _catalog(groq=[])) == (None, None)
 
 
 def test_live_stream_records_real_failover_attempts(providers, env, quota):
@@ -2789,3 +2921,105 @@ def test_chat_sse_chunks_include_integer_created_timestamp(
     assert chunks
     assert all(isinstance(chunk["created"], int) for chunk in chunks)
     assert len({chunk["created"] for chunk in chunks}) == 1
+
+
+def test_responses_output_round_trips_into_the_next_request():
+    from freellmpool.models import Reply
+    from freellmpool.proxy import _responses_input_to_messages, _to_responses_object
+
+    previous = _to_responses_object(
+        Reply(text="The answer is 42.", provider_id="p", model="m", raw={})
+    )
+    messages = _responses_input_to_messages(
+        {
+            "input": [
+                {"role": "user", "content": "What is the answer?"},
+                *previous["output"],
+                {"type": "reasoning", "summary": [], "encrypted_content": "opaque"},
+                {"role": "user", "content": [{"type": "input_text", "text": "Why?"}]},
+            ]
+        }
+    )
+
+    assert messages == [
+        {"role": "user", "content": "What is the answer?"},
+        {"role": "assistant", "content": [{"type": "text", "text": "The answer is 42."}]},
+        {"role": "user", "content": [{"type": "text", "text": "Why?"}]},
+    ]
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages", "/v1/responses"])
+def test_a_catalog_model_named_like_a_frontier_model_is_not_rerouted(quota, path):
+    """``gpt-oss-120b`` is a real catalog model; the generic ``gpt-`` fallback
+    to automatic routing must not answer it with another model."""
+    catalog = _catalog(ovh=["Meta-Llama-3_3-70B-Instruct", "gpt-oss-120b"], other=["m"])
+    post = make_post({})
+    pool = Pool(catalog, quota=quota, env={}, post=post)
+    httpd, base = _serve(pool)
+    try:
+        payload = {"model": "gpt-oss-120b", "max_tokens": 64}
+        if path == "/v1/responses":
+            payload["input"] = "hi"
+        else:
+            payload["messages"] = [{"role": "user", "content": "hi"}]
+        status, _body = _post_json(base + path, payload)
+        assert status == 200
+        assert [call["body"]["model"] for call in post.calls] == ["gpt-oss-120b"]
+        assert "ovh.test" in post.calls[0]["url"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_audio_transcription_verbose_json_keeps_the_provider_fields(providers, env, quota):
+    from freellmpool.client import HTTPResult
+    from freellmpool.models import Model, Provider
+
+    verbose = {
+        "task": "transcribe",
+        "language": "english",
+        "duration": 1.5,
+        "text": "hi there",
+        "segments": [{"id": 0, "start": 0.0, "end": 1.5, "text": "hi there"}],
+    }
+
+    def fake_mp(url, headers, files, data, timeout):
+        assert data["response_format"] == "verbose_json"
+        return HTTPResult(status=200, body=verbose, text="")
+
+    tr = Provider(
+        id="groq",
+        label="Groq",
+        adapter="openai",
+        base_url="https://api.groq.com/openai/v1",
+        key_env="GROQ_API_KEY",
+        models=(Model("whisper-large-v3-turbo"),),
+    )
+    pool = Pool(
+        providers,
+        quota=quota,
+        env={**env, "GROQ_API_KEY": "x"},
+        transcribers=[tr],
+        transcribe_post=fake_mp,
+    )
+    httpd, base = _serve(pool)
+    try:
+        body = _multipart_audio("BOUND9", b"RIFF\x00fakeaudio")
+        body = body.replace(
+            b"--BOUND9--",
+            b'--BOUND9\r\nContent-Disposition: form-data; name="response_format"\r\n\r\n'
+            b"verbose_json\r\n--BOUND9--",
+        )
+        req = urllib.request.Request(
+            base + "/v1/audio/transcriptions",
+            data=body,
+            headers={"Content-Type": "multipart/form-data; boundary=BOUND9"},
+        )
+        with urllib.request.urlopen(req) as resp:  # noqa: S310
+            d = json.load(resp)
+        assert d["text"] == "hi there"
+        assert d["language"] == "english" and d["duration"] == 1.5
+        assert d["segments"] == verbose["segments"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

@@ -266,6 +266,36 @@ def test_async_custom_adapter_runs_via_thread(quota):
         plugins._reset_for_tests()
 
 
+@pytest.mark.parametrize("builtin", ["openai", "gemini"])
+def test_async_honors_a_plugin_that_replaces_a_builtin_adapter(quota, builtin):
+    """The registry lets a plugin replace a built-in adapter; the async pool
+    must call it just as the sync pool does, not the native transport."""
+    from freellmpool import plugins
+    from freellmpool.models import Model, Provider, Reply
+
+    plugins._reset_for_tests()
+    try:
+
+        def override(provider, model, messages, **kw):
+            return Reply(text="from-override", provider_id=provider.id, model=model, raw={})
+
+        plugins.register_adapter(builtin, override)
+        prov = Provider(
+            id="o",
+            label="O",
+            adapter=builtin,
+            base_url="https://o.test/v1",
+            auth="none",
+            models=(Model("o-1"),),
+        )
+        sync_pool = Pool([prov], quota=quota, env={})
+        assert sync_pool.ask("hi").text == "from-override"
+        pool = AsyncPool(Pool([prov], quota=quota, env={}), apost=_async_post({}))
+        assert asyncio.run(pool.aask("hi")).text == "from-override"
+    finally:
+        plugins._reset_for_tests()
+
+
 class _AsyncResp:
     def __init__(self, chunks, *, status=200, headers=None):
         self._chunks = chunks
@@ -616,3 +646,32 @@ def test_async_close_flushes_underlying_pool_telemetry(tmp_path):
     assert (tmp_path / "quota.json").exists()
     assert (tmp_path / "stats.json").exists()
     assert (tmp_path / "health.json").exists()
+
+
+def test_async_chat_accepts_multipart_text_like_sync(providers, env, quota):
+    body = {
+        "choices": [{"message": {"content": [{"type": "text", "text": "hello"}]}}],
+        "usage": {"prompt_tokens": "3", "completion_tokens": 1},
+    }
+    apost = _async_post({"alpha.test": (200, body)})
+    pool = AsyncPool(Pool(providers[:1], quota=quota, env=env), apost=apost)
+    reply = asyncio.run(pool.aask("hi"))
+    assert reply.text == "hello"
+    assert reply.prompt_tokens == 3
+
+
+def test_async_required_tool_choice_rejects_prose(providers, env, quota):
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    call = {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    apost = _async_post(
+        {
+            "alpha.test": (200, {"choices": [{"message": {"content": "prose"}}]}),
+            "beta.test": (200, {"choices": [{"message": {"tool_calls": [call]}}]}),
+        }
+    )
+    pool = AsyncPool(Pool(providers[:2], quota=quota, env=env), apost=apost)
+    reply = asyncio.run(
+        pool.achat([{"role": "user", "content": "hi"}], tools=tools, tool_choice="required")
+    )
+    assert any("alpha.test" in c["url"] for c in apost.calls)
+    assert reply.provider_id == "beta"

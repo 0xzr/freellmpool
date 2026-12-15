@@ -17,8 +17,8 @@ provider tiers behind one interface. It can run as a CLI, a Python library, a
 local OpenAI-compatible proxy, an experimental Anthropic-compatible proxy path,
 or an MCP server.
 
-The current packaged catalog has 23 cataloged providers, 178 enabled chat routes,
-and 443 cataloged chat models. It can produce a first reply without any API keys
+The current packaged catalog has 23 cataloged providers, 115 enabled chat routes,
+and 463 cataloged chat models. It can produce a first reply without any API keys
 when a keyless provider is available, and users can add their own free-tier
 provider keys for more capacity.
 
@@ -112,10 +112,10 @@ OpenCode can point at the local OpenAI-compatible proxy:
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "freellmpool/auto",
-  "provider": {
+  "providers": {
     "freellmpool": {
-      "npm": "@ai-sdk/openai-compatible",
-      "options": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
         "baseURL": "http://localhost:8080/v1",
         "apiKey": "{env:FREELLMPOOL_PROXY_KEY}"
       },

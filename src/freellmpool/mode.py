@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, TextIO
 
@@ -71,33 +71,77 @@ def target_key(target: Any) -> str:
     return f"{target.provider.id}::{target.model}"
 
 
+def provider_used(snapshot: Mapping[str, int], provider_id: str) -> int:
+    """Today's requests across every model of one provider."""
+    prefix = f"{provider_id}::"
+    return sum(int(count) for key, count in snapshot.items() if key.startswith(prefix))
+
+
+def _shared_rpd(provider: Any) -> int:
+    return int(getattr(provider, "rpd", 0) or 0)
+
+
+def target_remaining(target: Any, snapshot: Mapping[str, int]) -> int | None:
+    """Requests left today under a target's declared caps, or None if it has none.
+
+    Both the model's own ``rpd`` and its provider's shared ``rpd`` apply (for
+    example OpenRouter's one 50/day allowance across every free model).
+    """
+    limits = []
+    rpd = int(getattr(target, "rpd", 0) or 0)
+    if rpd > 0:
+        limits.append(rpd - int(snapshot.get(target_key(target), 0)))
+    provider: Any = getattr(target, "provider", None)
+    shared = _shared_rpd(provider)
+    if shared > 0:
+        limits.append(shared - provider_used(snapshot, provider.id))
+    return max(0, min(limits)) if limits else None
+
+
 def declared_targets(targets: Iterable[Any]) -> list[Any]:
-    return [target for target in targets if int(getattr(target, "rpd", 0) or 0) > 0]
+    return [
+        target
+        for target in targets
+        if int(getattr(target, "rpd", 0) or 0) > 0
+        or _shared_rpd(getattr(target, "provider", None)) > 0
+    ]
 
 
 def declared_quota_exhausted(targets: Iterable[Any], snapshot: Mapping[str, int]) -> bool:
     """True when every declared-RPD target in the candidate set is exhausted."""
     declared = declared_targets(targets)
-    if not declared:
-        return False
-    for target in declared:
-        used = int(snapshot.get(target_key(target), 0))
-        if used < int(target.rpd):
-            return False
-    return True
+    return bool(declared) and all(target_remaining(t, snapshot) == 0 for t in declared)
 
 
 def targets_with_declared_headroom(
     targets: Iterable[Any], snapshot: Mapping[str, int]
 ) -> list[Any]:
-    available: list[Any] = []
-    for target in targets:
-        rpd = int(getattr(target, "rpd", 0) or 0)
-        if rpd <= 0:
-            continue
-        if int(snapshot.get(target_key(target), 0)) < rpd:
-            available.append(target)
-    return available
+    return [target for target in targets if (target_remaining(target, snapshot) or 0) > 0]
+
+
+def shared_allowance(snapshot: Mapping[str, int]) -> Callable[[Any], bool]:
+    """Return ``take(target)`` for picking fan-out targets under shared daily caps.
+
+    Every pick spends one request, so a provider-wide allowance (OpenRouter's one
+    50/day across its free models) is drawn down as targets are picked, not checked
+    per model. ``take`` spends one request of the target's provider allowance, or
+    returns False (spending nothing) once that allowance is gone. A provider without
+    a shared cap is always taken.
+    """
+    left: dict[str, int] = {}
+
+    def take(target: Any) -> bool:
+        provider = target.provider
+        shared = _shared_rpd(provider)
+        if shared <= 0:
+            return True
+        remaining = left.get(provider.id, shared - provider_used(snapshot, provider.id))
+        if remaining <= 0:
+            return False
+        left[provider.id] = remaining - 1
+        return True
+
+    return take
 
 
 def provider_ids_with_declared_headroom(
@@ -116,23 +160,38 @@ def provider_ids_with_declared_headroom(
 def provider_headroom_rows(providers: Sequence[Any], snapshot: Mapping[str, int]) -> list[ProviderHeadroom]:
     rows: list[ProviderHeadroom] = []
     for provider in providers:
-        used = 0
         limit = 0
+        outstanding = 0  # what each capped model still has left, summed
         declared_models = 0
+        uncapped = False  # an enabled model with no cap of its own
         for model in provider.models:
             if not getattr(model, "enabled", True):
                 continue
             rpd = int(getattr(model, "rpd", 0) or 0)
             if rpd <= 0:
+                uncapped = True
                 continue
             declared_models += 1
             limit += rpd
-            used += int(snapshot.get(f"{provider.id}::{model.name}", 0))
-        if limit <= 0:
+            outstanding += max(0, rpd - int(snapshot.get(f"{provider.id}::{model.name}", 0)))
+        # Usage counts every model, capped or not; only the remaining allowance
+        # depends on the caps.
+        used = provider_used(snapshot, provider.id)
+        shared = _shared_rpd(provider)
+        if shared > 0:  # one account-wide allowance, not one per model
+            shared_left = max(0, shared - used)
+            # A model without its own cap can spend whatever the shared allowance has left.
+            capped_only = declared_models and not uncapped
+            outstanding = min(outstanding, shared_left) if capped_only else shared_left
+            limit = shared
+        if limit <= 0 or (uncapped and shared <= 0 and outstanding == 0):
+            # No declared limit, or the capped models are spent but a model with
+            # no cap of its own (and no shared cap) can still answer: what is
+            # left today is unknown, not exhausted.
             remaining = None
             status = "unknown"
         else:
-            remaining = max(0, limit - used)
+            remaining = outstanding
             if remaining == 0:
                 status = "exhausted"
             elif remaining <= max(1, int(limit * 0.2)):

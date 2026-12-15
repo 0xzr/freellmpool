@@ -7,14 +7,14 @@ rate-limits you mid-run (exactly when long agent loops tend to die).
 
 ## Release status
 
-- **Latest release: 0.13.0.** GitHub and PyPI both provide 0.13.0, including
-  the Hermes profile, `freellmpool/spread` routing, public `/livez` and
-  `/readyz`, authenticated `/v1/providers`, `/v1/models?ready=true`, refreshed
-  providers, Vercel AI Gateway support, and OpenCode registry-readiness hardening.
+- **Latest release: 0.14.0.** GitHub and PyPI both provide 0.14.0, including
+  the Claude Code plugin, the OpenCode v2 plugins, the Hermes profile,
+  `freellmpool/spread` routing, public `/livez` and `/readyz`, authenticated
+  `/v1/providers`, `/v1/models?ready=true`, and the 2026-12-15 provider refresh.
   Install it with `python -m pip install freellmpool`.
 
 - **Registry publication status: pending.** `opencode-freellmpool` and
-  `opencode-freellmpool-tui` were not published on npm as of 2026-08-29; use
+  `opencode-freellmpool-tui` were not published on npm as of 2026-12-15; use
   their local-file install paths.
 
 Start the gateway once:
@@ -43,7 +43,8 @@ freellmpool profile doctor opencode --dry-run
 
 `freellmpool code <agent>` remains a compatibility shortcut that renders the
 same profile quick-start. `profile install <agent>` is print-only and does not
-edit third-party config files. The OpenCode plugin registers its provider and
+edit third-party config files; pass `--base-url` (as `profile doctor` takes) when
+the proxy is not on `http://localhost:8080`. The OpenCode plugin registers its provider and
 six routing aliases through the runtime config hook without writing the user's
 configuration.
 

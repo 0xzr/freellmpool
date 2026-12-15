@@ -12,6 +12,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
+from .mode import provider_headroom_rows
+
 ReadinessStatus = Literal[
     "ready",
     "unconfigured",
@@ -47,6 +49,9 @@ class ProviderLike(Protocol):
 
     @property
     def id(self) -> str: ...
+
+    @property
+    def label(self) -> str: ...
 
     @property
     def models(self) -> Sequence[ModelLike]: ...
@@ -91,6 +96,10 @@ class ProviderReadiness:
     ready_models: int
     cooldown_remaining_s: float
     models: tuple[ModelReadiness, ...]
+    # Provider-wide totals: every model's usage, and a shared account cap counted once.
+    used_today: int = 0
+    daily_limit: int | None = None
+    remaining: int | None = None
 
     def payload(self) -> dict[str, object]:
         """Return the public, explicitly allow-listed provider schema."""
@@ -102,6 +111,9 @@ class ProviderReadiness:
             "enabled_models": self.enabled_models,
             "ready_models": self.ready_models,
             "cooldown_remaining_s": self.cooldown_remaining_s,
+            "used_today": self.used_today,
+            "daily_limit": self.daily_limit,
+            "remaining": self.remaining,
             "models": [model.payload() for model in self.models],
         }
 
@@ -180,6 +192,9 @@ def readiness_snapshot(
             for model in enabled
         }
         cooldown = max((provider_cooldown, *model_cooldowns.values()))
+        headroom = provider_headroom_rows([provider], quota)[0]
+        shared = int(getattr(provider, "rpd", 0) or 0)  # one allowance for every model
+        shared_left = max(0, shared - headroom.used) if shared > 0 else None
         models = tuple(
             _model_readiness(
                 provider.id,
@@ -187,6 +202,7 @@ def readiness_snapshot(
                 configured=configured,
                 cooled=model_cooldowns[model.name] > 0,
                 used=int(quota.get(f"{provider.id}::{model.name}", 0)),
+                shared_left=shared_left,
             )
             for model in enabled
         )
@@ -212,6 +228,9 @@ def readiness_snapshot(
                 ready_models=ready_models,
                 cooldown_remaining_s=cooldown,
                 models=models,
+                used_today=headroom.used,
+                daily_limit=headroom.limit or None,
+                remaining=headroom.remaining,
             )
         )
     return ReadinessSnapshot(tuple(rows))
@@ -224,9 +243,12 @@ def _model_readiness(
     configured: bool,
     cooled: bool,
     used: int,
+    shared_left: int | None = None,
 ) -> ModelReadiness:
     daily_limit = model.rpd if model.rpd > 0 else None
     remaining = max(0, daily_limit - used) if daily_limit is not None else None
+    if shared_left is not None:
+        remaining = shared_left if remaining is None else min(remaining, shared_left)
     if not configured:
         status: ReadinessStatus = "unconfigured"
     elif cooled:

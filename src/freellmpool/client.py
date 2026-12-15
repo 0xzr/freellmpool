@@ -15,6 +15,7 @@ router and adapters can be unit-tested without touching the network.
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
 import sys
@@ -23,6 +24,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
+from typing import Any, TypeGuard, cast
 
 from ._version import __version__
 from .errors import ProviderHTTPError
@@ -53,11 +55,176 @@ def _is_thinking(model: str) -> bool:
     return any(h in m for h in _THINKING_HINTS)
 
 
+def effective_max_tokens(model: str, max_tokens: int, *, thinking_floor: bool = True) -> int:
+    """The completion budget a request really sends: a reasoning model gets at
+    least ``_THINKING_FLOOR`` so hidden reasoning cannot eat the whole answer.
+    Buffered and streamed requests, and the router's context-window checks, all
+    use this, so one request has one budget whichever path serves it."""
+    if thinking_floor and _is_thinking(model) and max_tokens < _THINKING_FLOOR:
+        return _THINKING_FLOOR
+    return max_tokens
+
+
 def _strip_think(text: str) -> str:
     return _THINK_RE.sub("", text).strip()
 
 
-def _content_text(content) -> str:
+def _token_count(value: object) -> int | None:
+    """A provider usage counter as a non-negative int, or None if absent/malformed."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        # ASCII digits only ("²" passes isdigit), and short enough for int().
+        return int(text) if text.isascii() and text.isdigit() and len(text) <= 18 else None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float) and value == value and 0 <= value < float("inf"):
+        return int(value)
+    return None
+
+
+# Provider stop reasons that mean "the answer is not complete", normalized to the
+# OpenAI names. Anything else (stop, tool_calls, STOP, ...) is a normal finish.
+_EARLY_FINISH = {
+    "length": "length",
+    "max_tokens": "length",
+    "MAX_TOKENS": "length",
+    "content_filter": "content_filter",
+    "SAFETY": "content_filter",
+    "RECITATION": "content_filter",
+    "BLOCKLIST": "content_filter",
+    "PROHIBITED_CONTENT": "content_filter",
+    "SPII": "content_filter",
+}
+
+
+def _stream_error(event: dict[str, Any], choice: object) -> str | None:
+    """The failure a stream event or completion body reports, or None: a
+    top-level or choice-level ``error`` (any non-null value, even ``{}``) or
+    ``finish_reason: "error"``."""
+    choice = choice if isinstance(choice, dict) else {}
+    for error in (event.get("error"), choice.get("error")):
+        if error is not None and error is not False:
+            message = error.get("message") if isinstance(error, dict) else error
+            return str(message or "error event")
+    if choice.get("finish_reason") == "error":
+        return "finish_reason error"
+    return None
+
+
+def _early_finish(value: object) -> str | None:
+    return _EARLY_FINISH.get(value) if isinstance(value, str) else None
+
+
+def _usage_of(body: dict[str, Any], key: str = "usage") -> dict[str, Any]:
+    usage = body.get(key)
+    return usage if isinstance(usage, dict) else {}
+
+
+def _valid_tool_calls(raw: object) -> list[dict[str, Any]]:
+    """Normalize tool calls to named functions with ids and text arguments.
+
+    Entries that are not a named function (e.g. ``[null]``, or an explicit
+    non-function ``type``) are dropped. Object arguments are serialized and
+    missing ones become ``{}``; anything else is kept as sent, so the router can
+    reject a reply whose arguments are not a JSON object instead of the client
+    inventing them. Ids are unique: a missing or repeated id gets a fresh one
+    that no other call in the reply uses.
+    """
+    valid: list[tuple[dict[str, Any], str, Any]] = []
+    for call in raw if isinstance(raw, list) else []:
+        if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+            continue
+        if call.get("type") not in (None, "function"):
+            continue
+        function: dict[str, Any] = call["function"]
+        name = function.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        arguments = function.get("arguments")
+        if isinstance(arguments, dict):
+            arguments = json.dumps(arguments)
+        elif arguments is None or arguments == "":
+            arguments = "{}"
+        valid.append((call, name, arguments))
+    supplied = {c.get("id") for c, _, _ in valid if isinstance(c.get("id"), str) and c.get("id")}
+    used: set[str] = set()
+    calls: list[dict[str, Any]] = []
+    for index, (call, name, arguments) in enumerate(valid):
+        call_id = call.get("id")
+        if not (isinstance(call_id, str) and call_id) or call_id in used:
+            n = index
+            while f"call_{n}" in supplied or f"call_{n}" in used:
+                n += 1
+            call_id = f"call_{n}"
+        used.add(call_id)
+        calls.append(
+            {
+                **call,
+                "id": call_id,
+                "type": "function",
+                "function": {**call["function"], "name": name, "arguments": arguments},
+            }
+        )
+    return calls
+
+
+def _openai_reply(provider: Any, model: str, body: dict[str, Any]) -> Reply:
+    """Decode an OpenAI-style chat completion body (shared by sync and async)."""
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ProviderHTTPError(502, "no choices in response", retryable=True)
+    if not isinstance(choices[0], dict):
+        raise ProviderHTTPError(502, "malformed choice in response", retryable=True)
+    error = _stream_error(body, choices[0])
+    if error is not None:
+        # Same rule as streams: an explicit error means the content is partial.
+        raise ProviderHTTPError(502, f"upstream error: {error[:200]}", retryable=True)
+    message = choices[0].get("message") or {}
+    if not isinstance(message, dict):
+        raise ProviderHTTPError(502, "malformed message in response", retryable=True)
+    if "tool_calls" in message:
+        message = dict(message)
+        tool_calls = _valid_tool_calls(message.pop("tool_calls"))
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+    usage = _usage_of(body)
+    return Reply(
+        text=_strip_think(_content_text(message.get("content"))),
+        provider_id=provider.id,
+        model=model,
+        raw=body,
+        prompt_tokens=_token_count(usage.get("prompt_tokens")),
+        completion_tokens=_token_count(usage.get("completion_tokens")),
+        message=message,
+        finish_reason=_early_finish(choices[0].get("finish_reason")),
+    )
+
+
+def _gemini_reply(provider: Any, model: str, body: dict[str, Any]) -> Reply:
+    """Decode a Gemini generateContent body (shared by sync and async)."""
+    candidates = body.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        raise ProviderHTTPError(502, "no candidates in response", retryable=True)
+    if not isinstance(candidates[0], dict):
+        raise ProviderHTTPError(502, "malformed candidate in response", retryable=True)
+    content = candidates[0].get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    texts = (part.get("text") for part in parts or [] if isinstance(part, dict))
+    usage = _usage_of(body, "usageMetadata")
+    return Reply(
+        text=_strip_think("".join(text for text in texts if isinstance(text, str))),
+        provider_id=provider.id,
+        model=model,
+        raw=body,
+        prompt_tokens=_token_count(usage.get("promptTokenCount")),
+        completion_tokens=_token_count(usage.get("candidatesTokenCount")),
+        finish_reason=_early_finish(candidates[0].get("finishReason")),
+    )
+
+
+def _content_text(content: Any) -> str:
     """Coerce an OpenAI-style ``content`` to text. Providers may return a plain
     string, a list of content-part dicts (``[{"type":"text","text":...}]``), or
     null — none of which should crash response parsing."""
@@ -71,19 +238,19 @@ def _content_text(content) -> str:
 @dataclass
 class HTTPResult:
     status: int
-    body: dict
+    body: dict[str, Any]
     text: str
-    headers: dict | None = None
+    headers: dict[str, Any] | None = None
 
 
-PostFn = Callable[[str, dict, dict, float], HTTPResult]
+PostFn = Callable[[str, dict[str, Any], dict[str, Any], float], HTTPResult]
 # A streaming transport returns (status, iterable-of-SSE-lines). The iterable
 # keeps the connection open until exhausted/closed.
 from collections.abc import Iterable, Iterator  # noqa: E402
 
 StreamPostFn = Callable[
-    [str, dict, dict, float],
-    "tuple[int, Iterable[str]] | tuple[int, dict, Iterable[str]]",
+    [str, dict[str, Any], dict[str, Any], float],
+    "tuple[int, Iterable[str]] | tuple[int, dict[str, Any], Iterable[str]]",
 ]
 
 _USER_AGENT = f"freellmpool/{__version__} (+https://github.com/0xzr/freellmpool)"
@@ -100,7 +267,7 @@ _shared = None  # one pooled, keep-alive httpx.Client shared across calls/thread
 _shared_lock = threading.Lock()
 
 
-def _client():
+def _client() -> Any:
     """A process-wide pooled httpx.Client. Reusing connections (keep-alive) avoids
     a TCP+TLS handshake on every request — a big win for repeated calls to the
     same provider (agent loops). httpx.Client is thread-safe."""
@@ -127,7 +294,7 @@ def _client():
     return _shared
 
 
-def _timeout(timeout: float):
+def _timeout(timeout: float) -> Any:
     import httpx
 
     return httpx.Timeout(timeout, connect=min(_CONNECT_TIMEOUT, timeout))
@@ -135,8 +302,8 @@ def _timeout(timeout: float):
 
 def default_post(
     url: str,
-    headers: dict,
-    json_body: dict,
+    headers: dict[str, Any],
+    json_body: dict[str, Any],
     timeout: float,
     *,
     max_attempts: int | None = None,
@@ -188,7 +355,7 @@ def default_post(
 
 
 def _post_once(
-    url: str, headers: dict, json_body: dict, timeout: float, deadline: float
+    url: str, headers: dict[str, Any], json_body: dict[str, Any], timeout: float, deadline: float
 ) -> HTTPResult:
     with _client().stream(
         "POST", url, headers=headers, json=json_body, timeout=_timeout(timeout)
@@ -199,7 +366,7 @@ def _post_once(
     return _json_result(status, raw, text, headers=headers)
 
 
-def _read_capped_response(chunks, deadline: float, timeout: float) -> tuple[bytes, str]:
+def _read_capped_response(chunks: Any, deadline: float, timeout: float) -> tuple[bytes, str]:
     out: list[bytes] = []
     total = 0
     for chunk in chunks:
@@ -215,7 +382,7 @@ def _read_capped_response(chunks, deadline: float, timeout: float) -> tuple[byte
     return raw, raw.decode("utf-8", "replace")
 
 
-def _json_result(status: int, raw: bytes, text: str, headers: dict | None = None) -> HTTPResult:
+def _json_result(status: int, raw: bytes, text: str, headers: dict[str, Any] | None = None) -> HTTPResult:
     try:
         body = json.loads(raw) if raw else {}
         if not isinstance(body, dict):
@@ -225,7 +392,7 @@ def _json_result(status: int, raw: bytes, text: str, headers: dict | None = None
     return HTTPResult(status=status, body=body, text=text, headers=headers)
 
 
-def _header(headers: dict | None, name: str) -> str | None:
+def _header(headers: dict[str, Any] | None, name: str) -> str | None:
     if not headers:
         return None
     direct = headers.get(name)
@@ -238,7 +405,7 @@ def _header(headers: dict | None, name: str) -> str | None:
     return None
 
 
-def _retry_after_seconds(headers: dict | None) -> float | None:
+def _retry_after_seconds(headers: dict[str, Any] | None) -> float | None:
     raw = _header(headers, "Retry-After")
     if raw:
         raw = raw.strip()
@@ -277,14 +444,14 @@ def _retry_delay(result: HTTPResult | None, attempt: int, deadline: float) -> fl
 
 
 def _retry_delay_monotonic(
-    result: HTTPResult | None, attempt: int, deadline: float, now
+    result: HTTPResult | None, attempt: int, deadline: float, now: Any
 ) -> float | None:
     base = _retry_after_seconds(result.headers if result is not None else None)
     return _retry_delay_seconds(base, attempt, deadline, now)
 
 
 def _retry_delay_seconds(
-    retry_after: float | None, attempt: int, deadline: float, now
+    retry_after: float | None, attempt: int, deadline: float, now: Any
 ) -> float | None:
     """Return one bounded retry delay from already-parsed provider guidance."""
     base = retry_after
@@ -295,7 +462,7 @@ def _retry_delay_seconds(
     return delay if now() + delay < deadline else None
 
 
-def _retryable_transport_error(exc, httpx) -> bool:
+def _retryable_transport_error(exc: Any, httpx: Any) -> bool:
     return isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
 
 
@@ -320,11 +487,11 @@ class _StreamLines:
 
     def __init__(
         self,
-        cm,
-        resp,
+        cm: Any,
+        resp: Any,
         deadline: float | None = None,
         max_line_chars: int = _MAX_STREAM_LINE_CHARS,
-    ):
+    ) -> None:
         self._cm, self._resp = cm, resp
         self._closed = False
         self._deadline = deadline  # monotonic wall-clock cap on the whole stream
@@ -382,7 +549,7 @@ class _StreamLines:
             pass
 
 
-def default_stream_post(url: str, headers: dict, json_body: dict, timeout: float):
+def default_stream_post(url: str, headers: dict[str, Any], json_body: dict[str, Any], timeout: float) -> Any:
     """Open a streaming POST and retain response headers for reset guidance."""
     deadline = time.monotonic() + timeout
     cm = _client().stream("POST", url, headers=headers, json=json_body, timeout=_timeout(timeout))
@@ -409,27 +576,27 @@ def stream_call(
     temperature: float = 0.0,
     timeout: float = 90.0,
     stream_post: StreamPostFn = default_stream_post,
+    outcome: dict[str, Any] | None = None,
+    enforce_thinking_floor: bool = True,
 ) -> Iterator[str]:
     """Stream content deltas from an OpenAI-shape provider.
 
     Raises :class:`ProviderHTTPError` on the first iteration if the provider did
     not return 200 — so the router can still fail over *before* any bytes are
     sent to the client. Once tokens start flowing there is no mid-stream failover.
+    If the provider stops early (length, content filter), ``outcome`` (when
+    given) receives ``finish_reason``.
     """
-    base_url = provider.base_url
-    if provider.adapter == "cloudflare":
-        base_url = base_url.replace("{account_id}", env.get("CLOUDFLARE_ACCOUNT_ID", ""))
-    url = f"{base_url}/chat/completions"
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    body = {
-        "model": model,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        "stream": True,
-    }
+    url, headers, body = _openai_chat_request(
+        provider,
+        model,
+        messages,
+        api_key=api_key,
+        env=env,
+        max_tokens=effective_max_tokens(model, max_tokens, thinking_floor=enforce_thinking_floor),
+        temperature=temperature,
+        stream=True,
+    )
     opened = stream_post(url, headers, body, timeout)
     if len(opened) == 2:
         status, line_iter = opened
@@ -480,12 +647,24 @@ def stream_call(
                 continue
             try:
                 obj = json.loads(line)
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 continue
-            choices = obj.get("choices") or [{}]
-            delta = (choices[0].get("delta") or {}).get("content")
-            if delta:
-                yield delta
+            if not isinstance(obj, dict):
+                continue  # keep-alive or non-object event
+            choices = obj.get("choices")
+            choice = choices[0] if isinstance(choices, list) and choices else None
+            error = _stream_error(obj, choice)
+            if error is not None:
+                # Some gateways report a failure as a data event (then [DONE]);
+                # without this a truncated answer would be returned as complete.
+                raise ProviderHTTPError(502, f"upstream stream error: {error[:200]}", retryable=True)
+            delta = choice.get("delta") if isinstance(choice, dict) else None
+            content = delta.get("content") if isinstance(delta, dict) else None
+            if isinstance(content, str) and content:
+                yield content
+            early = _early_finish(choice.get("finish_reason")) if isinstance(choice, dict) else None
+            if early and outcome is not None:
+                outcome["finish_reason"] = early
         if not done:
             raise ProviderHTTPError(
                 502,
@@ -527,79 +706,74 @@ def _provider_http_error(result: HTTPResult) -> ProviderHTTPError:
     )
 
 
-def _to_gemini_contents(messages: list[Message]) -> tuple[dict | None, list[dict]]:
+def _gemini_image_parts(content: Any) -> list[dict[str, Any]]:
+    """OpenAI image parts as Gemini inline data. Gemini cannot fetch arbitrary
+    URLs, so a remote image is refused rather than silently dropped; the router
+    then tries a provider that can see it."""
+    parts: list[dict[str, Any]] = []
+    for part in content if isinstance(content, list) else []:
+        if not isinstance(part, dict) or part.get("type") not in {"image_url", "input_image"}:
+            continue
+        image = part.get("image_url")
+        url = image.get("url") if isinstance(image, dict) else image
+        if not isinstance(url, str):
+            raise ProviderHTTPError(400, "image part has no usable URL", retryable=False)
+        header, sep, data = url.partition(",")
+        if url.startswith("data:") and sep and header.endswith(";base64"):
+            mime_type = header[len("data:") : -len(";base64")] or "image/png"
+            parts.append({"inline_data": {"mime_type": mime_type, "data": data}})
+        else:
+            raise ProviderHTTPError(
+                400, "the Gemini adapter only accepts inline (data:) images", retryable=False
+            )
+    return parts
+
+
+def _to_gemini_contents(messages: list[Message]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """Split OpenAI-style messages into (systemInstruction, contents)."""
     system: str | None = None
-    contents: list[dict] = []
+    contents: list[dict[str, Any]] = []
     for msg in messages:
         role = msg.get("role", "user")
-        text = _content_text(msg.get("content"))
+        content = msg.get("content")
+        text = _content_text(content)
         if role == "system":
             system = f"{system}\n{text}" if system else text
             continue
         gem_role = "model" if role == "assistant" else "user"
-        contents.append({"role": gem_role, "parts": [{"text": text}]})
+        parts: list[dict[str, Any]] = [{"text": text}] if text or not isinstance(content, list) else []
+        parts.extend(_gemini_image_parts(content))
+        contents.append({"role": gem_role, "parts": parts or [{"text": ""}]})
     system_instruction = {"parts": [{"text": system}]} if system else None
     return system_instruction, contents
 
 
-def _gemini_generation_config(model: str, max_tokens: int, temperature: float) -> dict:
+def _gemini_generation_config(model: str, max_tokens: int, temperature: float) -> dict[str, Any]:
     """Build the supported Gemini generation config for the selected family.
 
     Gemini 3.6 and 3.7 removed sampling controls such as ``temperature``;
     sending the legacy field makes otherwise valid requests fail.
     """
-    config: dict = {"maxOutputTokens": max_tokens}
+    config: dict[str, Any] = {"maxOutputTokens": max_tokens}
     if not model.startswith(("gemini-3.6-", "gemini-3.7-")):
         config["temperature"] = temperature
     return config
 
 
-def _adapter_openai(
-    provider,
-    model,
-    messages,
-    *,
-    api_key,
-    env,
-    max_tokens,
-    temperature,
-    timeout,
-    tools,
-    tool_choice,
-    response_format,
-    post,
-) -> Reply:
-    return _call_openai(
-        provider,
-        model,
-        messages,
-        api_key=api_key,
-        env=env,
-        max_tokens=max_tokens,
-        temperature=temperature,
-        timeout=timeout,
-        tools=tools,
-        tool_choice=tool_choice,
-        response_format=response_format,
-        post=post,
-    )
-
-
 def _adapter_gemini(
-    provider,
-    model,
-    messages,
+    provider: Any,
+    model: Any,
+    messages: Any,
     *,
-    api_key,
-    env,
-    max_tokens,
-    temperature,
-    timeout,
-    tools,
-    tool_choice,
-    response_format,
-    post,
+    api_key: Any,
+    env: Any,
+    max_tokens: Any,
+    temperature: Any,
+    timeout: Any,
+    tools: Any,
+    tool_choice: Any,
+    response_format: Any,
+    post: Any,
 ) -> Reply:
     # Gemini uses a different tool schema; skip tools for now (the router will
     # fail over to an openai-shape provider that supports them).
@@ -623,22 +797,13 @@ def _adapter_gemini(
     )
 
 
-# Built-in request/response shapes. Plugins can register more via
-# freellmpool.plugins.register_adapter; an unknown adapter name falls back to openai.
-_BUILTIN_ADAPTERS = {
-    "openai": _adapter_openai,
-    "cloudflare": _adapter_openai,  # OpenAI-compatible once {account_id} is filled
-    "gemini": _adapter_gemini,
-}
-
-
-def _resolve_adapter(name: str):
+def _resolve_adapter(name: str) -> Any:
     from .plugins import registered_adapters  # lazy: avoids import cycle
 
     custom = registered_adapters()
     if name in custom:
         return custom[name]
-    return _BUILTIN_ADAPTERS.get(name, _adapter_openai)
+    return _BUILTIN_ADAPTERS.get(name, _call_openai)
 
 
 def call(
@@ -651,9 +816,9 @@ def call(
     max_tokens: int = 1024,
     temperature: float = 0.0,
     timeout: float = 90.0,
-    tools: list | None = None,
-    tool_choice=None,
-    response_format=None,
+    tools: list[Any] | None = None,
+    tool_choice: Any = None,
+    response_format: Any = None,
     enforce_thinking_floor: bool = True,
     post: PostFn = default_post,
 ) -> Reply:
@@ -664,10 +829,7 @@ def call(
     Strictly quota-bounded maintenance probes may set
     ``enforce_thinking_floor=False``; normal callers retain reasoning headroom.
     """
-    if enforce_thinking_floor and _is_thinking(model) and max_tokens < _THINKING_FLOOR:
-        # Give reasoning models room so hidden reasoning doesn't eat the whole
-        # budget and return empty content.
-        max_tokens = _THINKING_FLOOR
+    max_tokens = effective_max_tokens(model, max_tokens, thinking_floor=enforce_thinking_floor)
     adapter = _resolve_adapter(provider.adapter)
     kwargs = {
         "api_key": api_key,
@@ -684,12 +846,59 @@ def call(
     # custom adapter does not support it.
     if response_format is not None or adapter in _BUILTIN_ADAPTERS.values():
         kwargs["response_format"] = response_format
-    return adapter(
-        provider,
-        model,
-        messages,
-        **kwargs,
+    return cast(
+        Reply,
+        adapter(
+            provider,
+            model,
+            messages,
+            **kwargs,
+        ),
     )
+
+
+def effective_base_url(provider: Provider, env: dict[str, str]) -> str:
+    """The base URL requests actually go to: Cloudflare's ``{account_id}`` is
+    filled from ``CLOUDFLARE_ACCOUNT_ID``."""
+    base_url = provider.base_url
+    if provider.adapter == "cloudflare" or "{account_id}" in base_url:
+        base_url = base_url.replace("{account_id}", env.get("CLOUDFLARE_ACCOUNT_ID", ""))
+    return base_url
+
+
+def _openai_chat_request(
+    provider: Provider,
+    model: str,
+    messages: list[Message],
+    *,
+    api_key: str | None,
+    env: dict[str, str],
+    max_tokens: int,
+    temperature: float,
+    stream: bool = False,
+    tools: list[Any] | None = None,
+    tool_choice: Any = None,
+    response_format: Any = None,
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """URL, headers and body of an OpenAI-shape chat completion (sync and async)."""
+    base_url = effective_base_url(provider, env)
+    headers = {"Content-Type": "application/json"}
+    if api_key:  # keyless providers (e.g. OVH anonymous) send no auth header
+        headers["Authorization"] = f"Bearer {api_key}"
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": stream,
+    }
+    if tools:  # function/tool calling — passed through to providers that support it
+        body["tools"] = tools
+        if tool_choice is not None:
+            body["tool_choice"] = tool_choice
+    if response_format is not None:
+        body["response_format"] = response_format
+    return f"{base_url}/chat/completions", headers, body
 
 
 def _call_openai(
@@ -702,55 +911,53 @@ def _call_openai(
     max_tokens: int,
     temperature: float,
     timeout: float,
-    tools: list | None = None,
-    tool_choice=None,
-    response_format=None,
+    tools: list[Any] | None = None,
+    tool_choice: Any = None,
+    response_format: Any = None,
     post: PostFn,
 ) -> Reply:
-    base_url = provider.base_url
-    if provider.adapter == "cloudflare":
-        account_id = env.get("CLOUDFLARE_ACCOUNT_ID", "")
-        base_url = base_url.replace("{account_id}", account_id)
-
-    url = f"{base_url}/chat/completions"
-    headers = {"Content-Type": "application/json"}
-    if api_key:  # keyless providers (e.g. OVH anonymous) send no auth header
-        headers["Authorization"] = f"Bearer {api_key}"
-    body = {
-        "model": model,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        "stream": False,
-    }
-    if tools:  # function/tool calling — passed through to providers that support it
-        body["tools"] = tools
-        if tool_choice is not None:
-            body["tool_choice"] = tool_choice
-    if response_format is not None:
-        body["response_format"] = response_format
+    url, headers, body = _openai_chat_request(
+        provider,
+        model,
+        messages,
+        api_key=api_key,
+        env=env,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        tools=tools,
+        tool_choice=tool_choice,
+        response_format=response_format,
+    )
     result = post(url, headers, body, timeout)
     if result.status != 200:
         raise _provider_http_error(result)
+    return _openai_reply(provider, model, result.body)
 
-    choices = result.body.get("choices") or []
-    if not choices:
-        raise ProviderHTTPError(502, "no choices in response", retryable=True)
-    if not isinstance(choices[0], dict):
-        raise ProviderHTTPError(502, "malformed choice in response", retryable=True)
-    message = choices[0].get("message") or {}
-    if not isinstance(message, dict):
-        raise ProviderHTTPError(502, "malformed message in response", retryable=True)
-    text = _strip_think(_content_text(message.get("content")))
-    usage = result.body.get("usage") or {}
-    return Reply(
-        text=text,
-        provider_id=provider.id,
-        model=model,
-        raw=result.body,
-        prompt_tokens=usage.get("prompt_tokens"),
-        completion_tokens=usage.get("completion_tokens"),
-        message=message if isinstance(message, dict) else None,
+
+# Built-in request/response shapes. Plugins can register more via
+# freellmpool.plugins.register_adapter; an unknown adapter name falls back to openai.
+_BUILTIN_ADAPTERS = {
+    "openai": _call_openai,
+    "cloudflare": _call_openai,  # OpenAI-compatible once {account_id} is filled
+    "gemini": _adapter_gemini,
+}
+
+
+_FLOAT32_MAX = 3.4028234663852886e38
+
+
+def _is_embedding_vector(value: object) -> TypeGuard[list[float]]:
+    """A non-empty list of finite numbers that fit a float32 (the base64 wire form)."""
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(
+            isinstance(x, int | float)
+            and not isinstance(x, bool)
+            and math.isfinite(x)
+            and abs(x) <= _FLOAT32_MAX
+            for x in value
+        )
     )
 
 
@@ -765,10 +972,7 @@ def embed(
     post: PostFn = default_post,
 ) -> EmbedReply:
     """Dispatch an embeddings request (OpenAI ``/embeddings`` shape)."""
-    base_url = provider.base_url
-    if provider.adapter == "cloudflare" or "{account_id}" in base_url:
-        base_url = base_url.replace("{account_id}", env.get("CLOUDFLARE_ACCOUNT_ID", ""))
-    url = f"{base_url}/embeddings"
+    url = f"{effective_base_url(provider, env)}/embeddings"
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -781,28 +985,46 @@ def embed(
     result = post(url, headers, body, timeout)
     if result.status != 200:
         raise _provider_http_error(result)
-    data = result.body.get("data") or []
-    if not data:
+    data = result.body.get("data")
+    if not isinstance(data, list) or not data:
         raise ProviderHTTPError(502, "no embeddings in response", retryable=True)
-    vectors = [row.get("embedding") or [] for row in data]
-    if not all(vectors):
-        raise ProviderHTTPError(502, "empty embedding vector", retryable=True)
-    usage = result.body.get("usage") or {}
+    rows = [row for row in data if isinstance(row, dict)]
+    if len(rows) != len(inputs):
+        raise ProviderHTTPError(
+            502, f"expected {len(inputs)} embeddings, got {len(rows)}", retryable=True
+        )
+    # Rows carry an `index`; providers may return them out of order, and the
+    # caller matches vectors to inputs by position.
+    indices = [row.get("index") for row in rows]
+    if any(index is not None for index in indices):
+        if sorted(i for i in indices if isinstance(i, int) and not isinstance(i, bool)) != list(
+            range(len(inputs))
+        ):
+            raise ProviderHTTPError(502, "embedding indices do not match the inputs", retryable=True)
+        rows.sort(key=lambda row: row["index"])
+    vectors: list[list[float]] = []
+    for row in rows:
+        vector = row.get("embedding")
+        if not _is_embedding_vector(vector):
+            raise ProviderHTTPError(502, "empty or non-numeric embedding vector", retryable=True)
+        vectors.append([float(x) for x in vector])
+    if len({len(vector) for vector in vectors}) != 1:
+        raise ProviderHTTPError(502, "embedding vectors differ in length", retryable=True)
     return EmbedReply(
         vectors=vectors,
         provider_id=provider.id,
         model=model,
-        prompt_tokens=usage.get("prompt_tokens"),
+        prompt_tokens=_token_count(_usage_of(result.body).get("prompt_tokens")),
     )
 
 
 # A multipart transport: (url, headers, files, data, timeout) -> HTTPResult. Separate from
 # PostFn because audio uploads are multipart/form-data, not a JSON body. Injectable for tests.
-MultipartPostFn = Callable[[str, dict, dict, dict, float], HTTPResult]
+MultipartPostFn = Callable[[str, dict[str, Any], dict[str, Any], dict[str, Any], float], HTTPResult]
 
 
 def default_multipart_post(
-    url: str, headers: dict, files: dict, data: dict, timeout: float
+    url: str, headers: dict[str, Any], files: dict[str, Any], data: dict[str, Any], timeout: float
 ) -> HTTPResult:
     """Real network multipart POST (file upload) via the pooled httpx client. httpx sets the
     multipart Content-Type + boundary from ``files`` itself. Inherits ``follow_redirects=False``
@@ -846,7 +1068,7 @@ def default_multipart_post(
 
 
 def _multipart_once(
-    url: str, headers: dict, files: dict, data: dict, timeout: float, deadline: float
+    url: str, headers: dict[str, Any], files: dict[str, Any], data: dict[str, Any], timeout: float, deadline: float
 ) -> HTTPResult:
     with _client().stream(
         "POST", url, headers=headers, files=files, data=data, timeout=_timeout(timeout)
@@ -855,16 +1077,33 @@ def _multipart_once(
         status = resp.status_code
         response_headers = dict(getattr(resp, "headers", {}) or {})
         ctype = _header(response_headers, "content-type") or ""
-    if "application/json" in ctype:
+    # Only a parsed JSON object, or plain text when a text format was asked for,
+    # can carry a transcript. Anything else (truncated JSON, an HTML page, a 200
+    # RFC 9457 problem report even with a "text" member) has no "text", so
+    # transcribe() treats it as a failed provider and fails over. An error
+    # status keeps its parsed body, problem report or not, for the error message.
+    body: Any = {}
+    media_type = ctype.split(";", 1)[0].strip().lower()
+    is_json = media_type == "application/json" or media_type.endswith("+json")
+    if is_json and not (status == 200 and media_type == "application/problem+json"):
         try:
             body = json.loads(raw) if raw else {}
         except (json.JSONDecodeError, ValueError):
-            body = {"text": text}  # non-JSON despite the header → treat text as the result
+            body = {}
         if not isinstance(body, dict):  # provider returned a JSON list/scalar
-            body = {}  # keep _err_message safe; transcribe() falls back to result.text
-    else:
-        body = {"text": text}  # response_format=text returns the transcription as plain text
+            body = {}
+    elif (
+        data.get("response_format") in _PLAIN_TRANSCRIPT_FORMATS
+        and media_type in _PLAIN_TRANSCRIPT_TYPES
+    ):
+        body = {"text": text}
     return HTTPResult(status=status, body=body, text=text, headers=response_headers)
+
+
+# Transcription formats a provider answers with a plain-text body, not JSON,
+# and the media types such a body may come with (none at all from bare servers).
+_PLAIN_TRANSCRIPT_FORMATS = frozenset({"text", "srt", "vtt"})
+_PLAIN_TRANSCRIPT_TYPES = frozenset({"", "text/plain", "text/vtt", "text/srt", "application/x-subrip"})
 
 
 def transcribe(
@@ -881,10 +1120,7 @@ def transcribe(
     post: MultipartPostFn = default_multipart_post,
 ) -> TranscribeReply:
     """Dispatch an audio-transcription request (OpenAI ``/audio/transcriptions`` shape)."""
-    base_url = provider.base_url
-    if provider.adapter == "cloudflare" or "{account_id}" in base_url:
-        base_url = base_url.replace("{account_id}", env.get("CLOUDFLARE_ACCOUNT_ID", ""))
-    url = f"{base_url}/audio/transcriptions"
+    url = f"{effective_base_url(provider, env)}/audio/transcriptions"
     headers = {}  # NOTE: no Content-Type — the transport sets the multipart boundary
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -905,13 +1141,12 @@ def transcribe(
     # A present `text` field is a successful result — an empty string means the clip was silent,
     # NOT a failure. Returning "" avoids needless failover/exhaustion for legitimately silent audio.
     text = raw_text.strip()
-    usage = body.get("usage") or {}
     return TranscribeReply(
         text=text,
         provider_id=provider.id,
         model=model,
         raw=body,
-        prompt_tokens=usage.get("prompt_tokens"),
+        prompt_tokens=_token_count(_usage_of(body).get("prompt_tokens")),
     )
 
 
@@ -931,7 +1166,7 @@ def _call_gemini(
     headers = {"Content-Type": "application/json"}
     if api_key:  # keyless gemini-shape providers (if any) send no auth header
         headers["x-goog-api-key"] = api_key
-    body: dict = {
+    body: dict[str, Any] = {
         "contents": contents,
         "generationConfig": _gemini_generation_config(model, max_tokens, temperature),
     }
@@ -941,20 +1176,4 @@ def _call_gemini(
     result = post(url, headers, body, timeout)
     if result.status != 200:
         raise _provider_http_error(result)
-
-    candidates = result.body.get("candidates") or []
-    if not candidates:
-        raise ProviderHTTPError(502, "no candidates in response", retryable=True)
-    if not isinstance(candidates[0], dict):
-        raise ProviderHTTPError(502, "malformed candidate in response", retryable=True)
-    parts = (candidates[0].get("content") or {}).get("parts") or []
-    text = _strip_think("".join(p.get("text") or "" for p in parts if isinstance(p, dict)))
-    usage = result.body.get("usageMetadata") or {}
-    return Reply(
-        text=text,
-        provider_id=provider.id,
-        model=model,
-        raw=result.body,
-        prompt_tokens=usage.get("promptTokenCount"),
-        completion_tokens=usage.get("candidatesTokenCount"),
-    )
+    return _gemini_reply(provider, model, result.body)

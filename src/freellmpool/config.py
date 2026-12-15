@@ -14,14 +14,17 @@ environment are returned by :func:`configured_providers`.
 from __future__ import annotations
 
 import copy
+import io
 import ipaddress
 import logging
 import os
 import re
 import socket
 import tomllib
+from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from .models import Model, Provider
@@ -168,9 +171,13 @@ def _norm(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
 
 
-def resolve_alias(name: str, env: dict[str, str] | None = None) -> str:
+def resolve_alias(
+    name: str, env: dict[str, str] | None = None, catalog: Iterable[Provider] = ()
+) -> str:
     """Map a well-known model name to its free target. User env overrides win;
-    unknown names pass through unchanged."""
+    unknown names pass through unchanged. A real model name in ``catalog`` (the
+    providers in play) is kept as is: ``gpt-oss-120b`` is a catalog model, not a
+    frontier name to reroute."""
     env = env if env is not None else dict(os.environ)
     target = _norm(name)
     # Sorted so that when two env vars normalize to the same alias, the winner is
@@ -183,6 +190,8 @@ def resolve_alias(name: str, env: dict[str, str] | None = None) -> str:
         cfg_aliases = {}
     if name in cfg_aliases:
         return str(cfg_aliases[name])
+    if any(model.name == name for provider in catalog for model in provider.models):
+        return name
     if name in _DEFAULT_ALIASES:
         return _DEFAULT_ALIASES[name]
     # Prefix fallback: any unknown OpenAI/Anthropic frontier name routes to a free
@@ -194,17 +203,59 @@ def resolve_alias(name: str, env: dict[str, str] | None = None) -> str:
 
 
 def split_provider_model(
-    requested: str, provider_ids: set[str] | None
+    requested: str, provider_ids: set[str] | None, catalog: Iterable[Provider] = ()
 ) -> tuple[list[str] | None, str | None]:
     """Split ``provider/model`` into ``([provider], model)`` — but ONLY when the prefix is a
     real provider id. Otherwise the whole string is a model name that legitimately contains a
     slash (OpenRouter / Hugging Face / Kilo ids like ``Qwen/Qwen3-Coder`` or
-    ``deepseek-ai/DeepSeek-R1``), so it must not be mis-split into provider ``Qwen``."""
+    ``deepseek-ai/DeepSeek-R1``), so it must not be mis-split into provider ``Qwen``.
+
+    ``catalog`` (the providers in play) lets a real model name win over a split that
+    names no model: NVIDIA calls its own models ``nvidia/...``, so
+    ``nvidia/llama-nemotron-embed-vl-1b-v2`` is that model, not a model called
+    ``llama-nemotron-embed-vl-1b-v2`` on NVIDIA."""
     if requested and provider_ids and "/" in requested:
         prov, _, mdl = requested.partition("/")
         if prov in provider_ids:
+            names = {p.id: {m.name for m in p.models} for p in catalog}
+            if mdl not in names.get(prov, (mdl,)) and any(requested in n for n in names.values()):
+                return None, requested
             return [prov], mdl
     return None, requested
+
+
+def resolve_model_selection(
+    model: str | None,
+    providers: list[str] | None,
+    provider_ids: set[str] | None,
+    env: dict[str, str] | None = None,
+    catalog: Iterable[Provider] = (),
+) -> tuple[list[str] | None, str | None]:
+    """Resolve a caller's provider and model choice to ``(providers, model)`` filters.
+
+    When the caller names providers, the model is used literally on them: no alias
+    resolution and no ``provider/`` prefix split, so a model id that contains a slash
+    (``nvidia/...`` on Requesty, Kilo's ``openrouter/free``) stays on the chosen
+    provider. Only a model given on its own may name its provider as a prefix
+    (``groq/llama-3.3-70b``) or be a well-known alias (``gpt-4o-mini``) resolved to a
+    free target. An alias target (or a model) that is a provider id means any model
+    on that provider, as in the proxy. No model, or ``auto``, means any model.
+    ``catalog`` is passed to :func:`split_provider_model`.
+    """
+    if not model or model == "auto":
+        return providers, None
+    if providers:
+        return providers, model
+    catalog = list(catalog)
+    prov, mdl = split_provider_model(model, provider_ids, catalog)
+    if prov is not None:
+        return prov, mdl
+    model = resolve_alias(model, env, catalog)
+    if model == "auto":
+        return None, None
+    if provider_ids and model in provider_ids:
+        return [model], None
+    return split_provider_model(model, provider_ids, catalog)
 
 
 def known_aliases(env: dict[str, str] | None = None) -> list[str]:
@@ -217,28 +268,29 @@ def known_aliases(env: dict[str, str] | None = None) -> list[str]:
     return list(_known_aliases_cached(_alias_cache_key(env)))
 
 
-def _alias_cache_key(env: dict[str, str]) -> tuple:
+def _alias_cache_key(env: dict[str, str]) -> tuple[Any, ...]:
     """Stable cache key for alias discovery.
 
-    Only alias-related env vars and config-file path metadata affect
-    ``known_aliases``. File mtime/size keep gateway discovery fresh after config
-    edits without re-reading TOML on every `/v1/models` request.
+    Only alias-related env vars and the config file's ``[aliases]`` names affect
+    ``known_aliases``. The names come from the same single-read snapshot of the
+    file that the parse cache is keyed on, so the key always describes the
+    content it was computed from.
     """
-    path = _config_file_path(env)
-    config_sig = _path_signature(path)
+    data, error = _read_toml_cached(_path_signature(_config_file_path(env)))
+    cfg_aliases = data.get("aliases", {}) if error is None else {}
+    config_aliases = (
+        tuple(sorted({str(k) for k in cfg_aliases})) if isinstance(cfg_aliases, dict) else ()
+    )
     env_aliases = tuple(sorted((k, v) for k, v in env.items() if k.startswith(_ALIAS_ENV_PREFIX)))
-    return config_sig, env_aliases
+    return config_aliases, env_aliases
 
 
 # LRU eviction is fine here: a dropped entry recomputes from env/config metadata.
 @lru_cache(maxsize=64)
-def _known_aliases_cached(cache_key: tuple) -> tuple[str, ...]:
-    config_sig, env_aliases = cache_key
-    path_str = config_sig[0]
+def _known_aliases_cached(cache_key: tuple[Any, ...]) -> tuple[str, ...]:
+    config_aliases, env_aliases = cache_key
     aliases = set(_DEFAULT_ALIASES)
-    if path_str:
-        cfg = load_config_file({"FREELLMPOOL_CONFIG_FILE": path_str})
-        aliases.update(str(k) for k in cfg.get("aliases", {}))
+    aliases.update(config_aliases)
     aliases.update(k[len(_ALIAS_ENV_PREFIX) :] for k, _ in env_aliases)
     return tuple(sorted(aliases))
 
@@ -258,38 +310,48 @@ def _config_file_path(env: dict[str, str]) -> Path | None:
     return default if default.exists() else None
 
 
-def _path_signature(path: Path | None) -> tuple:
-    """Full cache identity, including create/delete and atomic replacement."""
+def _path_signature(path: Path | None) -> tuple[Any, ...]:
+    """Cache identity for a config file: its path, existence, mode and content.
+
+    The content is the file's bytes from one read (these files are a few KB), and
+    the cached parsers parse exactly those bytes instead of reopening the path, so
+    a file replaced between two reads can never cache one version's parse under
+    another version's identity. Keying on the content also catches every edit,
+    including a same-size rewrite inside one filesystem timestamp tick or one that
+    restores the old mtime, which a stat-only key misses.
+    """
     if path is None:
-        return ("", False, 0, 0, 0, 0, 0, 0)
+        return ("", False, 0, b"")
     normalized = path.expanduser().resolve(strict=False)
     try:
         stat = normalized.stat()
-    except OSError:
-        return (str(normalized), False, 0, 0, 0, 0, 0, 0)
-    return (
-        str(normalized),
-        True,
-        int(getattr(stat, "st_dev", 0)),
-        int(getattr(stat, "st_ino", 0)),
-        int(getattr(stat, "st_mode", 0)),
-        int(stat.st_size),
-        int(stat.st_mtime_ns),
-        int(getattr(stat, "st_ctime_ns", 0)),
-    )
+    except (FileNotFoundError, NotADirectoryError):
+        return (str(normalized), False, 0, b"")
+    except OSError as exc:  # there, but not even its metadata is readable
+        return (str(normalized), True, 0, f"unreadable:{exc.errno}")
+    content: bytes | str
+    try:
+        content = normalized.read_bytes()
+    except OSError as exc:  # present but unreadable: _read_toml_cached reports it
+        content = f"unreadable:{exc.errno}"
+    return (str(normalized), True, int(stat.st_mode), content)
 
 
 @lru_cache(maxsize=128)
-def _read_toml_cached(signature: tuple) -> tuple[dict, tuple | None]:
-    """Parse one immutable path/stat version, retaining sanitized error metadata."""
-    path_str, exists, *_ = signature
+def _read_toml_cached(signature: tuple[Any, ...]) -> tuple[dict[str, Any], tuple[Any, ...] | None]:
+    """Parse one immutable path/content version, retaining sanitized error metadata."""
+    path_str, exists, _mode, content = signature
     if not path_str or not exists:
         return {}, None
-    path = Path(path_str)
+    if not isinstance(content, bytes):
+        return {}, ("config_unreadable", None, None)
     try:
-        with path.open("rb") as handle:
-            data = tomllib.load(handle)
+        data = tomllib.load(io.BytesIO(content))
         return (data if isinstance(data, dict) else {}), None
+    except UnicodeDecodeError:
+        return {}, ("config_encoding", None, None)
+    except RecursionError:
+        return {}, ("config_unreadable", None, None)
     except tomllib.TOMLDecodeError as exc:
         message = str(exc)
         match = _TOML_LOCATION_RE.search(message)
@@ -297,18 +359,16 @@ def _read_toml_cached(signature: tuple) -> tuple[dict, tuple | None]:
         column = int(match.group(2)) if match else None
         if line is None or column is None:
             try:
-                text = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeError):
+                text = content.decode("utf-8")
+            except UnicodeError:
                 text = ""
             lines = text.splitlines() or [""]
             line = len(lines)
             column = len(lines[-1]) + 1
         return {}, ("toml_syntax", line, column)
-    except OSError:
-        return {}, ("config_unreadable", None, None)
 
 
-def load_config_file(env: dict[str, str] | None = None) -> dict:
+def load_config_file(env: dict[str, str] | None = None) -> dict[str, Any]:
     """Load the optional config.toml. Returns {} if none exists.
 
     Recognized tables:
@@ -324,6 +384,25 @@ def load_config_file(env: dict[str, str] | None = None) -> dict:
     return {} if error is not None else copy.deepcopy(data)
 
 
+_TOML_ERROR_TEXT = {
+    "toml_syntax": "contains invalid TOML syntax",
+    "config_encoding": "is not valid UTF-8",
+}
+
+
+def user_catalog_error() -> str | None:
+    """Secret-safe reason the user provider catalog (``FREELLMPOOL_CONFIG``) cannot be
+    read or parsed, or None. The tolerant loader skips such a file without a word."""
+    signature = _path_signature(_user_catalog_path())
+    _data, error = _read_toml_cached(signature)
+    if error is None:
+        return None
+    code, line, column = error
+    location = f" (line {line}, column {column})" if line is not None else ""
+    text = _TOML_ERROR_TEXT.get(code, "could not be read")
+    return f"user provider catalog {signature[0]} {text}{location}"
+
+
 def config_diagnostics(env: dict[str, str] | None = None) -> list[dict[str, object]]:
     """Strict, secret-safe diagnostics for the otherwise tolerant config loader."""
     env = env if env is not None else dict(os.environ)
@@ -334,11 +413,7 @@ def config_diagnostics(env: dict[str, str] | None = None) -> list[dict[str, obje
     data, error = _read_toml_cached(signature)
     if error is not None:
         code, line, column = error
-        message = (
-            "config.toml contains invalid TOML syntax"
-            if code == "toml_syntax"
-            else "config.toml could not be read"
-        )
+        message = f"config.toml {_TOML_ERROR_TEXT.get(code, 'could not be read')}"
         return [
             {
                 "code": code,
@@ -376,13 +451,13 @@ def effective_env(env: dict[str, str] | None = None) -> dict[str, str]:
     return merged
 
 
-def settings(env: dict[str, str] | None = None) -> dict:
+def settings(env: dict[str, str] | None = None) -> dict[str, Any]:
     """The ``[settings]`` table from config.toml (or {})."""
     value = load_config_file(env).get("settings", {})
     return value if isinstance(value, dict) else {}
 
 
-def _maybe_int(value, *, positive: bool = False) -> int | None:
+def _maybe_int(value: Any, *, positive: bool = False) -> int | None:
     """Best-effort int from possibly-bad input; None on failure (and, when
     ``positive``, on a non-positive value — so ``context = 0`` reads as unknown)."""
     try:
@@ -394,7 +469,7 @@ def _maybe_int(value, *, positive: bool = False) -> int | None:
     return n
 
 
-def _parse_rows(rows: list, *, allow_local: bool | None = None) -> list[Provider]:
+def _parse_rows(rows: list[Any], *, allow_local: bool | None = None) -> list[Provider]:
     """Parse provider rows tolerantly: a malformed row (missing id/base_url/name,
     bad int) is skipped, not fatal, so one typo in a user catalog can't brick the
     whole tool. The packaged catalog is valid, so this is a no-op for it."""
@@ -458,18 +533,15 @@ def _parse_rows(rows: list, *, allow_local: bool | None = None) -> list[Provider
                 key_optional=bool(row.get("key_optional", False)),
                 models=tuple(models),
                 extra_env=tuple(extra_env),
+                rpd=_maybe_int(row.get("rpd", 0)) or 0,
             )
         )
     return providers
 
 
-def _parse_catalog(data: dict) -> list[Provider]:
-    return _parse_rows(data.get("provider", []))
-
-
 @lru_cache(maxsize=128)
 def _parsed_section_cached(
-    signature: tuple, section: str, allow_local: bool
+    signature: tuple[Any, ...], section: str, allow_local: bool
 ) -> tuple[Provider, ...]:
     data, error = _read_toml_cached(signature)
     if error is not None:

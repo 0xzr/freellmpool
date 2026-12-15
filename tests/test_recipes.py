@@ -149,6 +149,38 @@ def test_recipe_run_second_opinion_uses_panel_helper(monkeypatch):
     assert "freellmpool panel" in result.output
 
 
+def test_panel_recipe_with_no_successful_answer_is_an_error(monkeypatch):
+    import pytest
+
+    import freellmpool.recipes as recipes
+    from freellmpool.recipes import RecipeError
+
+    def panel_with(*answers):
+        def fake_run_panel(pool, *, prompt, **kwargs):
+            return PanelResult(
+                prompt=prompt,
+                requested_count=2,
+                selected_count=len(answers),
+                max_tokens=512,
+                answers=answers,
+            )
+
+        return fake_run_panel
+
+    recipe = get_recipe("second-opinion")
+    monkeypatch.setattr(recipes, "run_panel", panel_with())
+    with pytest.raises(RecipeError, match="no eligible provider"):
+        run_recipe(object(), recipe, input_text="q", opinions=2)
+
+    failed = PanelAnswer(
+        provider_id="alpha", model="a", label="alpha/a", family="alpha",
+        text=None, latency_ms=1, error="HTTP 429",
+    )
+    monkeypatch.setattr(recipes, "run_panel", panel_with(failed))
+    with pytest.raises(RecipeError, match="alpha/a: HTTP 429"):
+        run_recipe(object(), recipe, input_text="q", opinions=2)
+
+
 def test_recipe_run_can_read_stdin(monkeypatch, capsys):
     from freellmpool.cli import main
     from freellmpool.router import Pool
@@ -306,3 +338,217 @@ def test_recipe_package_data_is_in_build_config():
         source = f"src/freellmpool/recipes/{name}.json"
         assert source in wheel_force_include
         assert source in sdist_force_include
+
+
+# --- path-input confinement (reported in #155 by @ujjwalD16) ---------------------------
+
+
+def _recipe_pool(captured):
+    class FakePool:
+        def ask(self, prompt, **kwargs):
+            captured["prompt"] = prompt
+            return Reply(text="summary", provider_id="fake", model="m", raw={})
+
+    return FakePool()
+
+
+def test_path_payload_confined_to_root_rejects_outside_absolute_glob(tmp_path):
+    from freellmpool.recipes import RecipePathError, collect_recipe_input
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "inside.py").write_text("INSIDE_MARKER\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("OUTSIDE_MARKER\n", encoding="utf-8")
+    recipe = get_recipe("repo-summary")
+
+    try:
+        collect_recipe_input(recipe, path=str(outside / "*.txt"), path_root=root.resolve())
+    except RecipePathError as exc:
+        assert "outside the project root" in str(exc)
+    else:  # pragma: no cover - the assertion is the test
+        raise AssertionError("outside glob must be rejected")
+
+    text, _ = collect_recipe_input(recipe, path="*.py", path_root=root.resolve())
+    assert "INSIDE_MARKER" in text
+
+
+def test_path_payload_blocks_symlink_escape_from_root(tmp_path):
+    from freellmpool.recipes import RecipePathError, collect_recipe_input
+
+    root = tmp_path / "project"
+    root.mkdir()
+    target = tmp_path / "keys.txt"
+    target.write_text("ESCAPED_MARKER\n", encoding="utf-8")
+    (root / "link.txt").symlink_to(target)
+    recipe = get_recipe("repo-summary")
+
+    try:
+        collect_recipe_input(recipe, path="*.txt", path_root=root.resolve())
+    except RecipePathError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("a symlink pointing outside the root must not be read")
+
+
+def test_path_payload_skips_dotenv_and_pem_even_when_named(tmp_path, monkeypatch):
+    from freellmpool.recipes import RecipePathError, collect_recipe_input
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".env").write_text("ENV_MARKER=1\n", encoding="utf-8")
+    (project / "server.pem").write_text("PEM_MARKER\n", encoding="utf-8")
+    recipe = get_recipe("repo-summary")
+
+    for name in (".env", "server.pem"):
+        try:
+            collect_recipe_input(recipe, path=str(project / name))
+        except RecipePathError as exc:
+            assert "credential" in str(exc)
+        else:  # pragma: no cover
+            raise AssertionError(f"{name} must never be read")
+
+
+def test_path_payload_never_reads_freellmpool_config_dir(tmp_path, monkeypatch):
+    from freellmpool.recipes import RecipePathError, collect_recipe_input
+
+    home = tmp_path / "home"
+    config_dir = home / ".config" / "freellmpool"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text('[keys]\nGROQ_API_KEY = "CONFIG_MARKER"\n')
+    monkeypatch.setenv("HOME", str(home))
+    recipe = get_recipe("repo-summary")
+
+    try:
+        collect_recipe_input(recipe, path=str(config_dir / "*.toml"))
+    except RecipePathError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("freellmpool's own config must never be read into a prompt")
+
+
+def test_project_local_config_override_hides_only_that_file(tmp_path, monkeypatch):
+    from freellmpool.recipes import collect_recipe_input
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "README.md").write_text("README_MARKER\n")
+    (project / "config.toml").write_text('[keys]\nGROQ_API_KEY = "CONFIG_MARKER"\n')
+    (project / "keys.toml").write_text('KEYS_MARKER = "x"\n')
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(project / "config.toml"))
+    monkeypatch.setenv("FREELLMPOOL_KEYS_PATH", str(project / "keys.toml"))
+    recipe = get_recipe("repo-summary")
+
+    payload, _ = collect_recipe_input(recipe, path=str(project / "*"))
+
+    assert "README_MARKER" in payload
+    assert "CONFIG_MARKER" not in payload
+    assert "KEYS_MARKER" not in payload
+
+
+def test_path_payload_caps_file_size_and_count(tmp_path, monkeypatch):
+    import freellmpool.recipes as recipes_module
+    from freellmpool.recipes import collect_recipe_input
+
+    monkeypatch.setattr(recipes_module, "_MAX_PATH_FILE_BYTES", 10)
+    monkeypatch.setattr(recipes_module, "_MAX_PATH_FILES", 2)
+    for i in range(4):
+        (tmp_path / f"f{i}.txt").write_text("x" * 50, encoding="utf-8")
+    recipe = get_recipe("repo-summary")
+
+    text, _ = collect_recipe_input(recipe, path=str(tmp_path / "*.txt"))
+    assert text.count("<truncated>") == 2
+    assert "<stopped after 2 files" in text
+    assert "x" * 11 not in text
+
+
+def test_project_root_honors_env(tmp_path, monkeypatch):
+    from freellmpool.recipes import project_root
+
+    monkeypatch.chdir(tmp_path)
+    assert project_root({}) == tmp_path.resolve()
+    other = tmp_path / "other"
+    other.mkdir()
+    assert project_root({"FREELLMPOOL_PROJECT_ROOT": str(other)}) == other.resolve()
+
+
+def test_cli_recipe_path_outside_cwd_still_works(monkeypatch, tmp_path, capsys):
+    """The CLI runs with the user's authority: no project-root confinement."""
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    (tmp_path / "module.py").write_text("CLI_MARKER = 1\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    captured: dict[str, str] = {}
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: _recipe_pool(captured)))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    assert main(["recipe", "run", "repo-summary", "--path", str(tmp_path / "*.py")]) == 0
+    assert "CLI_MARKER" in captured["prompt"]
+
+
+def test_explicit_recipe_files_skip_credentials(monkeypatch, tmp_path, capsys):
+    """`--input` and `--validation-output-file` get the glob's credential deny list."""
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    (tmp_path / ".env").write_text("ENV_MARKER=1\n", encoding="utf-8")
+    (tmp_path / "keys").mkdir()
+    (tmp_path / "keys" / "server.pem").write_text("PEM_MARKER\n", encoding="utf-8")
+    captured: dict[str, str] = {}
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: _recipe_pool(captured)))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    assert main(["recipe", "run", "pr-review", "--input", str(tmp_path / ".env")]) == 3
+    assert "credential" in capsys.readouterr().err
+    link = tmp_path / "notes.txt"
+    link.symlink_to(tmp_path / "keys" / "server.pem")
+    assert main(["recipe", "run", "pr-review", "--input", str(link)]) == 3
+    argv = ["recipe", "run", "metaswarm-worker-review", "summary"]
+    assert main([*argv, "--validation-output-file", str(tmp_path / ".env")]) == 3
+    assert "credential" in capsys.readouterr().err
+    assert captured == {}
+
+
+def test_explicit_recipe_input_is_size_capped(monkeypatch, tmp_path):
+    from freellmpool.recipes import collect_recipe_input
+
+    big = tmp_path / "big.txt"
+    big.write_text("x" * (1024 * 1024 + 1), encoding="utf-8")
+    recipe = get_recipe("pr-review")
+
+    text, _ = collect_recipe_input(recipe, input_file="big.txt", cwd=tmp_path)
+    assert text.endswith("\n<truncated>")
+    assert text.count("x") == 1024 * 1024
+
+
+def test_queued_recipe_skips_credential_validation_output(monkeypatch, tmp_path):
+    from freellmpool.artifacts import RunRecordStore
+    from freellmpool.cli import main
+    from freellmpool.jobs import JobStore, run_pending_jobs
+
+    (tmp_path / ".env").write_text("ENV_MARKER=1\n", encoding="utf-8")
+    jobs_path = tmp_path / "jobs.jsonl"
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(jobs_path))
+    monkeypatch.chdir(tmp_path)
+    for argv in (
+        ["--recipe", "pr-review", "--input", ".env"],
+        ["--recipe", "metaswarm-worker-review", "summary", "--validation-output-file", ".env"],
+    ):
+        assert main(["jobs", "add", *argv]) == 0
+    captured: dict[str, str] = {}
+
+    outcome = run_pending_jobs(
+        JobStore(jobs_path),
+        pool_factory=lambda: _recipe_pool(captured),
+        record_store=RunRecordStore(tmp_path / "runs.jsonl", reports_dir=tmp_path / "reports"),
+    )
+
+    assert len(outcome.failed) == 2
+    assert all("credential" in (JobStore(jobs_path).get(job.job_id).last_error or "") for job in outcome.failed)
+    assert captured == {}

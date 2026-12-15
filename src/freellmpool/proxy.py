@@ -31,26 +31,36 @@ import base64
 import collections
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import re
+import struct
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
-from .anthropic_shim import estimate_tokens, reply_to_message, reply_to_sse, request_to_chat
-from .config import known_aliases, resolve_alias
+from .anthropic_shim import (
+    anthropic_stop_reason,
+    estimate_tokens,
+    reply_to_message,
+    reply_to_sse,
+    request_to_chat,
+)
+from .config import known_aliases, resolve_alias, split_provider_model
 from .errors import (
     AllProvidersExhausted,
     ContextWindowExceeded,
     FreeLLMPoolError,
     NoProvidersConfigured,
 )
+from .mode import provider_headroom_rows
+from .models import Provider
 from .readiness import ReadinessSnapshot, readiness_snapshot
 from .router import Pool
 from .routing_modes import PUBLIC_ROUTING_ALIASES, routing_override
@@ -71,6 +81,76 @@ _AGENT_UPSTREAM_TIMEOUT = 540.0  # leave one minute for proxy/client handoff
 _TRANSCRIPTION_FORMATS = ("json", "text", "verbose_json")
 _log = logging.getLogger(__name__)
 
+# Names a public website cannot make a browser send as Host/Origin for a local
+# proxy: single-label hosts and reserved local suffixes (RFC 6761/8375 and common
+# LAN conventions). A dotted public name is how DNS rebinding reaches 127.0.0.1.
+_LOCAL_NAME_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
+
+
+def _allowed_hosts() -> frozenset[str]:
+    """Extra Host/Origin names from ``FREELLMPOOL_ALLOWED_HOSTS`` (comma-separated)."""
+    raw = os.environ.get("FREELLMPOOL_ALLOWED_HOSTS", "")
+    return frozenset(item.strip().lower().rstrip(".") for item in raw.split(",") if item.strip())
+
+
+def _hostname(value: str) -> str | None:
+    try:
+        host = urlsplit(value if "//" in value else f"//{value}").hostname
+    except ValueError:
+        return None
+    return host.rstrip(".").lower() if host else None
+
+
+def _is_local_name(host: str, allowed: frozenset[str], *, public_ip_ok: bool) -> bool:
+    if host in allowed or host == "localhost" or host.endswith(_LOCAL_NAME_SUFFIXES):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "." not in host  # single-label name (container/service/LAN host)
+    if public_ip_ok:
+        return True
+    mapped = getattr(ip, "ipv4_mapped", None)
+    ip = mapped or ip
+    return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
+def _cross_site_reason(headers: Any, *, navigation_ok: bool = False) -> str | None:
+    """Why a request to a *keyless* proxy looks browser-driven from another site.
+
+    Without a proxy key, any web page could otherwise spend the user's provider
+    quota (a simple ``text/plain`` POST needs no CORS preflight) or, through DNS
+    rebinding, read every response. Only a browser can be driven that way, so the
+    ``Host`` check applies to requests that identify as one (fetch metadata, an
+    ``Origin``, or a ``Mozilla/`` user agent); native clients may use any host
+    name (Kubernetes services, MagicDNS, reverse proxies). ``navigation_ok`` lets a
+    GET opened as a top-level page (a link click) through: the page renders in
+    the user's own tab, where the linking site cannot read it.
+    """
+    allowed = _allowed_hosts()
+    if "*" in allowed:
+        return None
+    origin = headers.get("Origin")
+    browser = (
+        origin is not None
+        or bool(headers.get("Sec-Fetch-Site"))
+        or (headers.get("User-Agent") or "").startswith("Mozilla/")
+    )
+    host_header = headers.get("Host")
+    if browser and host_header:
+        host = _hostname(host_header)
+        if host is None or not _is_local_name(host, allowed, public_ip_ok=True):
+            return f"Host {host_header!r} is not a local name"
+    if origin is not None:
+        host = _hostname(origin) if origin.strip().lower() != "null" else None
+        if host is None or not _is_local_name(host, allowed, public_ip_ok=False):
+            return f"Origin {origin!r} is not a local page"
+    elif (headers.get("Sec-Fetch-Site") or "").lower() == "cross-site":
+        if navigation_ok and (headers.get("Sec-Fetch-Mode") or "").lower() == "navigate":
+            return None
+        return "cross-site browser request"
+    return None
+
 
 def _max_tokens_value(req: dict[str, Any], default: int) -> Any:
     """Return the first supported OpenAI-compatible output-token budget."""
@@ -83,20 +163,25 @@ def _max_tokens_value(req: dict[str, Any], default: int) -> Any:
 def _model_ids(pool: Pool, ready_model_ids: frozenset[str] | None = None) -> list[str]:
     # "auto" + per-request routing aliases (mapped to a routing mode by the proxy),
     # then every enabled provider/model id.
-    # Unfiltered discovery always includes routing aliases. A readiness-filtered
-    # empty pool returns an empty list (the Anthropic payload handles null bounds).
-    ids = list(PUBLIC_ROUTING_ALIASES) if ready_model_ids is None or ready_model_ids else []
+    # Unfiltered discovery always includes routing aliases. Readiness-filtered
+    # discovery lists them only while automatic routing has a ready target: a
+    # ready pin-only model cannot serve "auto". It may be empty (the Anthropic
+    # payload handles null bounds).
+    ids: list[str] = []
+    auto_ready = ready_model_ids is None
     for provider in pool.providers:
         for m in provider.models:
             model_id = f"{provider.id}/{m.name}"
             if m.enabled and (ready_model_ids is None or model_id in ready_model_ids):
                 ids.append(model_id)
-    return ids
+                auto_ready = auto_ready or m.auto
+    return [*PUBLIC_ROUTING_ALIASES, *ids] if auto_ready else ids
 
 
-def _openai_models_payload(
-    pool: Pool, ready_model_ids: frozenset[str] | None = None
-) -> dict:
+def _model_evidence(
+    pool: Pool, ids: list[str]
+) -> list[tuple[str, dict[str, Any], list[str]]]:
+    """``(id, conformance evidence, verified features)`` for each discovered model id."""
     target_lookup = {
         f"{provider.id}/{model.name}": (provider, model.name)
         for provider in pool.providers
@@ -106,60 +191,56 @@ def _openai_models_payload(
     conformance_snapshot = (
         pool.conformance.snapshot() if pool.conformance is not None else None
     )
-    data = []
-    for model_id in _model_ids(pool, ready_model_ids):
-        row = {"id": model_id, "object": "model", "owned_by": "freellmpool"}
+    rows = []
+    for model_id in ids:
         target = target_lookup.get(model_id)
         evidence = (
             pool.conformance.evidence(*target, snapshot=conformance_snapshot)
             if target is not None and pool.conformance is not None
             else {}
         )
-        row["capabilities"] = evidence
-        row["verified_features"] = sorted(
+        verified = sorted(
             feature for feature, result in evidence.items() if result.get("status") == "pass"
         )
-        data.append(row)
+        rows.append((model_id, evidence, verified))
+    return rows
+
+
+def _openai_models_payload(
+    pool: Pool, ready_model_ids: frozenset[str] | None = None
+) -> dict[str, Any]:
+    data = [
+        {
+            "id": model_id,
+            "object": "model",
+            "owned_by": "freellmpool",
+            "capabilities": evidence,
+            "verified_features": verified,
+        }
+        for model_id, evidence, verified in _model_evidence(
+            pool, _model_ids(pool, ready_model_ids)
+        )
+    ]
     return {"object": "list", "data": data}
 
 
 def _anthropic_models_payload(
     pool: Pool, ready_model_ids: frozenset[str] | None = None
-) -> dict:
+) -> dict[str, Any]:
     ids = _model_ids(pool, ready_model_ids)
     if ready_model_ids is None:
         ids.extend(a for a in known_aliases(pool.env) if a.startswith("claude-") and a not in ids)
-    target_lookup = {
-        f"{provider.id}/{model.name}": (provider, model.name)
-        for provider in pool.providers
-        for model in provider.models
-        if model.enabled
-    }
-    conformance_snapshot = (
-        pool.conformance.snapshot() if pool.conformance is not None else None
-    )
-    data = []
-    for mid in ids:
-        target = target_lookup.get(mid)
-        evidence = (
-            pool.conformance.evidence(*target, snapshot=conformance_snapshot)
-            if target is not None and pool.conformance is not None
-            else {}
-        )
-        data.append(
-            {
+    data = [
+        {
             "type": "model",
             "id": mid,
             "display_name": mid,
             "created_at": "2024-01-01T00:00:00Z",
-                "capabilities": evidence,
-                "verified_features": sorted(
-                    feature
-                    for feature, result in evidence.items()
-                    if result.get("status") == "pass"
-                ),
-            }
-        )
+            "capabilities": evidence,
+            "verified_features": verified,
+        }
+        for mid, evidence, verified in _model_evidence(pool, ids)
+    ]
     return {
         "data": data,
         "has_more": False,
@@ -207,7 +288,7 @@ def _provider_leaderboard(pool: Pool, limit: int = 5) -> list[tuple[str, float]]
     return [(pid, count / top) for pid, count in ranked if count > 0]
 
 
-def _status_payload(pool: Pool, recent: Sequence[dict], tokenmax: dict | None = None) -> dict:
+def _status_payload(pool: Pool, recent: Sequence[dict[str, Any]], tokenmax: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return a JSON-able status payload for the /status endpoint.
 
     ``recent`` is a snapshot (most-recent-first) of the served-target ring buffer,
@@ -225,7 +306,7 @@ def _status_payload(pool: Pool, recent: Sequence[dict], tokenmax: dict | None = 
         pool.conformance.snapshot() if pool.conformance is not None else None
     )
 
-    def modality_routes(providers) -> list[dict]:
+    def modality_routes(providers: Any) -> list[dict[str, Any]]:
         rows = []
         for provider in providers:
             for model in provider.models:
@@ -268,13 +349,17 @@ def _status_payload(pool: Pool, recent: Sequence[dict], tokenmax: dict | None = 
         cooldown_remaining = cooldown_snap.get(p.id, 0.0)
         provider_health = health_snap.get(f"{p.id}/*")
 
+        headroom = provider_headroom_rows([p], quota_snap)[0]
+        shared_left = max(0, p.rpd - headroom.used) if p.rpd > 0 else None
         models_list = []
         for m in p.models:
             if not m.enabled:
                 continue
             key = f"{p.id}::{m.name}"
             used = quota_snap.get(key, 0)
-            remaining = (m.rpd - used) if m.rpd > 0 else None
+            remaining = max(0, m.rpd - used) if m.rpd > 0 else None
+            if shared_left is not None:
+                remaining = shared_left if remaining is None else min(remaining, shared_left)
             stat = metrics_snap.get(f"{p.id}/{m.name}")
             persistent = health_snap.get(f"{p.id}/{m.name}")
             capabilities = (
@@ -343,6 +428,9 @@ def _status_payload(pool: Pool, recent: Sequence[dict], tokenmax: dict | None = 
                     if health_store is not None
                     else None
                 ),
+                # Provider-wide daily totals; a shared account cap is counted once.
+                "used_today": headroom.used,
+                "daily_limit": headroom.limit or None,
                 "models": models_list,
             }
         )
@@ -379,17 +467,20 @@ def _status_payload(pool: Pool, recent: Sequence[dict], tokenmax: dict | None = 
     }
 
 
-def _routing_and_model(headers, requested: str) -> tuple[str | None, str]:
+def _routing_and_model(headers: Any, requested: str) -> tuple[str | None, str]:
     """Resolve a per-request routing override. A valid mode in the
     ``X-Freellmpool-Routing`` header, or the model name itself being a routing
     keyword (e.g. ``fast``/``quality``), selects that mode and falls back to ``auto``
     model selection. Returns ``(routing_override, requested_model)``."""
     override = routing_override(headers.get("X-Freellmpool-Routing"))
     if isinstance(requested, str):
-        # accept bare or provider-qualified aliases: 'spread', 'freellmpool/spread',
-        # and 'freellmpool/auto' (opencode sends its provider name as the prefix). No real
-        # pool model is named after a routing keyword or 'auto', so the suffix check is safe.
-        alias = requested.rsplit("/", 1)[-1].lower()
+        # Accept bare aliases ('spread', 'auto') and the 'freellmpool/' prefix that
+        # OpenCode sends. Any other prefix is an explicit provider pin: llm7 really
+        # has a model named 'fast', so 'llm7/fast' must not become the fast mode.
+        prefix, _, alias = requested.rpartition("/")
+        if prefix and prefix.lower() != "freellmpool":
+            return override, requested
+        alias = alias.lower()
         alias_override = routing_override(alias)
         if alias_override is not None:
             override = override or alias_override
@@ -399,30 +490,33 @@ def _routing_and_model(headers, requested: str) -> tuple[str | None, str]:
     return override, requested
 
 
-def _task_hint(headers, req: dict) -> object:
+def _task_hint(headers: Any, req: dict[str, Any]) -> Any:
     """Header intent wins over an optional OpenAI-compatible body extension."""
     header = headers.get("X-Freellmpool-Task")
     return header if header is not None else req.get("task")
 
 
-def make_handler(pool: Pool, api_key: str | None = None):
+def make_handler(pool: Pool, api_key: str | None = None) -> Any:
     # Ring buffer of recently-served (provider, model). Appended from worker
     # threads and snapshotted by /status, so guard it: a deque append is atomic,
     # but iterating it (list(recent)) concurrently with an append can raise.
-    recent = collections.deque(maxlen=25)
+    recent: collections.deque[Any] = collections.deque(maxlen=25)
     recent_lock = threading.Lock()
 
-    def record_recent(entry: dict) -> None:
+    def record_recent(entry: dict[str, Any]) -> None:
+        # ``ts`` (epoch seconds) lets clients such as the OpenCode plugin match an entry to
+        # the request they just made instead of assuming ``recent[0]`` is theirs.
+        entry.setdefault("ts", time.time())
         with recent_lock:
             recent.appendleft(entry)
 
     # Live tokenmax-swarm progress, surfaced via /status so the OpenCode TUI can throb
     # its rainbow banner while a swarm is in flight. Mutated from a request thread (and
     # its fan-out workers via the progress callback); guard every read/write with the lock.
-    tokenmax_state: dict = {"active": False}
+    tokenmax_state: dict[str, Any] = {"active": False}
     tokenmax_lock = threading.Lock()
 
-    def tokenmax_snapshot() -> dict:
+    def tokenmax_snapshot() -> dict[str, Any]:
         with tokenmax_lock:
             snap = dict(tokenmax_state)
         if snap.get("active") and snap.get("started_at") is not None:
@@ -437,7 +531,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
         timeout = 75
 
         # quiet by default; the server prints its own concise log line
-        def log_message(self, format, *args):  # noqa: A002
+        def log_message(self, format: Any, *args: Any) -> None:  # noqa: A002
             return
 
         def end_headers(self) -> None:
@@ -447,7 +541,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
             self._response_started = True
             super().end_headers()
 
-        def _send(self, status: int, payload: dict, headers: dict | None = None) -> None:
+        def _send(self, status: int, payload: dict[str, Any], headers: dict[str, Any] | None = None) -> None:
             data = json.dumps(payload).encode("utf-8")
             try:
                 self.send_response(status)
@@ -465,7 +559,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
         def _error(self, status: int, message: str, code: str = "freellmpool_error") -> None:
             self._send(status, {"error": {"message": message, "type": code}})
 
-        def _anthropic_error(self, status: int, message: str, code: str = "invalid_request_error"):
+        def _anthropic_error(self, status: int, message: str, code: str = "invalid_request_error") -> None:
             # Anthropic's error envelope differs from OpenAI's; Claude-side clients
             # expect {"type":"error","error":{"type":..,"message":..}}.
             self._send(status, {"type": "error", "error": {"type": code, "message": message}})
@@ -528,7 +622,23 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 else:
                     self._error(500, f"internal error: {type(exc).__name__}", "internal_error")
 
+        def _reject_cross_site(self) -> bool:
+            """Block browser cross-site / DNS-rebinding requests to a keyless proxy."""
+            if api_key:
+                return False  # a proxy key already authenticates every data route
+            reason = _cross_site_reason(self.headers, navigation_ok=self.command == "GET")
+            if reason is None:
+                return False
+            self._error(
+                403,
+                f"blocked {reason}; set FREELLMPOOL_ALLOWED_HOSTS or a proxy key to allow it",
+                "forbidden_origin",
+            )
+            return True
+
         def _do_get(self) -> None:
+            if self._reject_cross_site():
+                return
             path = urlsplit(self.path).path.rstrip("/") or "/"
             # The browser shell itself contains no inventory, usage, provider, or
             # credential data. It stays reachable on a key-locked/Tailnet proxy so
@@ -608,6 +718,8 @@ def make_handler(pool: Pool, api_key: str | None = None):
             self._error(404, f"unknown route {self.path}", "not_found")
 
         def _do_post(self) -> None:
+            if self._reject_cross_site():
+                return
             route = urlsplit(self.path).path.rstrip("/")
             is_chat = route.endswith("/v1/chat/completions") or route == "/chat/completions"
             is_responses = route.endswith("/v1/responses") or route == "/responses"
@@ -635,6 +747,16 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 self._error(401, "invalid or missing API key", "invalid_api_key")
                 return
 
+            if self.headers.get("Transfer-Encoding"):
+                # Chunked bodies are not decoded; reading them as empty would
+                # answer a different request. Ask for Content-Length instead.
+                self.close_connection = True
+                self._error(
+                    411,
+                    "chunked request bodies are not supported; send Content-Length",
+                    "invalid_request_error",
+                )
+                return
             try:
                 length = int(self.headers.get("Content-Length", 0) or 0)
             except (TypeError, ValueError):
@@ -675,7 +797,10 @@ def make_handler(pool: Pool, api_key: str | None = None):
             elif is_responses:
                 self._handle_responses(req)
             elif is_count:
-                self._send(200, {"input_tokens": estimate_tokens(req)})
+                try:
+                    self._send(200, {"input_tokens": estimate_tokens(req)})
+                except ValueError as exc:
+                    self._anthropic_error(400, str(exc))
             elif is_messages:
                 self._handle_messages(req)
             elif is_tokenmax:
@@ -685,7 +810,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
             else:
                 self._handle_chat(req)
 
-        def _handle_battle(self, req: dict) -> None:
+        def _handle_battle(self, req: dict[str, Any]) -> None:
             from .battle import battle_to_dict, run_battle
 
             prompt = req.get("prompt")
@@ -706,7 +831,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 return
             self._send(200, battle_to_dict(result))
 
-        def _handle_tokenmax(self, req: dict) -> None:
+        def _handle_tokenmax(self, req: dict[str, Any]) -> None:
             """🌈 Fan out to automatically eligible ranked targets and report progress.
 
             The hard cap is 256; ``max_models`` and active routing can narrow the set.
@@ -729,7 +854,11 @@ def make_handler(pool: Pool, api_key: str | None = None):
             except (TypeError, ValueError):
                 max_tokens = 350
 
-            picks, n_providers = _tm.select_targets(pool, msgs, req.get("max_models"))
+            try:
+                picks, n_providers = _tm.select_targets(pool, msgs, _tm.max_models_field(req))
+            except ValueError as exc:
+                self._error(400, str(exc), "invalid_request_error")
+                return
             if not picks:
                 self._error(503, "no providers configured", "no_providers")
                 return
@@ -786,14 +915,22 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 },
             )
 
-        def _handle_messages(self, req: dict) -> None:
+        def _handle_messages(self, req: dict[str, Any]) -> None:
             """Anthropic Messages API shim — lets Claude Code & friends use free models."""
             if not isinstance(req.get("messages"), list) or not req["messages"]:
                 self._anthropic_error(400, "'messages' must be a non-empty array")
                 return
-            chat = request_to_chat(req)
+            try:
+                chat = request_to_chat(req)
+            except ValueError as exc:
+                self._anthropic_error(400, str(exc))
+                return
             if not chat["messages"]:
                 self._anthropic_error(400, "no usable message content in request")
+                return
+            problem = _tool_choice_problem(chat["tools"], chat["tool_choice"])
+            if problem:
+                self._anthropic_error(400, problem)
                 return
             display_model = req.get("model") or "auto"
             stream_deadline: float | None = None
@@ -810,8 +947,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 ):
                     return
             routing_override, model_str = _routing_and_model(self.headers, str(chat["model"]))
-            resolved = resolve_alias(model_str, pool.env)
-            provider_filter, model_filter = _parse_model(resolved, {p.id for p in pool.providers})
+            provider_filter, model_filter = _select_model(model_str, pool)
             try:
                 task = task_resolution(
                     chat["messages"], _task_hint(self.headers, req)
@@ -843,29 +979,23 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 self._anthropic_error(413, str(exc), "context_length_exceeded")
                 return
             except AllProvidersExhausted as exc:
-                client_status = getattr(exc, "client_status", None)
-                if isinstance(client_status, int) and 400 <= client_status < 500:
-                    self._anthropic_error(
-                        client_status,
-                        getattr(exc, "client_message", None) or str(exc),
-                        "invalid_request_error",
-                    )
-                else:
-                    self._anthropic_error(502, str(exc), "all_providers_exhausted")
+                self._anthropic_error(*_exhausted_error(exc))
                 return
-            # Record recent served
-            record_recent(
-                {"provider": reply.provider_id, "model": reply.model, "attempts": reply.attempts}
-            )
+            choice = req.get("tool_choice")
+            if isinstance(choice, dict) and choice.get("disable_parallel_tool_use") is True:
+                _keep_first_tool_call(reply)
+            served = {"provider": reply.provider_id, "model": reply.model, "attempts": reply.attempts}
             if req.get("stream"):
-                self._send_sse(reply_to_sse(reply, display_model))
+                if self._send_sse(reply_to_sse(reply, display_model)):
+                    record_recent(served)
             else:
+                record_recent(served)
                 self._send(200, reply_to_message(reply, display_model))
 
         def _stream_messages_text(
             self,
-            req: dict,
-            chat: dict,
+            req: dict[str, Any],
+            chat: dict[str, Any],
             display_model: str,
             *,
             deadline: float,
@@ -884,16 +1014,15 @@ def make_handler(pool: Pool, api_key: str | None = None):
                     max_tokens=chat["max_tokens"],
                     temperature=chat["temperature"],
                     timeout=max(0.0, deadline - pool._clock()),
+                    protocol="anthropic_messages",
                 )
-            except ContextWindowExceeded as exc:
-                self._anthropic_error(413, str(exc), "context_length_exceeded")
-                return True
             except ValueError as exc:
                 self._anthropic_error(400, str(exc))
                 return True
-            except (NoProvidersConfigured, AllProvidersExhausted, StopIteration):
-                return False
             except Exception:  # noqa: BLE001 - pre-commit buffered fallback is safe
+                # Nothing is sent yet. The buffered path also tries routes that
+                # cannot stream (larger contexts among them) and reports its own
+                # 413 or client error when none can serve the request.
                 return False
 
             provider_id = str(meta.get("provider", "auto")) if isinstance(meta, dict) else "auto"
@@ -985,7 +1114,11 @@ def make_handler(pool: Pool, api_key: str | None = None):
                             {
                                 "type": "message_delta",
                                 "delta": {
-                                    "stop_reason": "end_turn",
+                                    "stop_reason": anthropic_stop_reason(
+                                        meta.get("finish_reason")
+                                        if isinstance(meta, dict)
+                                        else None
+                                    ),
                                     "stop_sequence": None,
                                 },
                                 "usage": {"output_tokens": output_tokens},
@@ -996,16 +1129,17 @@ def make_handler(pool: Pool, api_key: str | None = None):
                         disconnected = True
             finally:
                 self._close_upstream_stream(gen)
-                record_recent(
-                    {
-                        "provider": provider_id,
-                        "model": model_name,
-                        "attempts": attempts,
-                    }
-                )
+                if succeeded and not disconnected:
+                    record_recent(
+                        {
+                            "provider": provider_id,
+                            "model": model_name,
+                            "attempts": attempts,
+                        }
+                    )
             return True
 
-        def _handle_embeddings(self, req: dict) -> None:
+        def _handle_embeddings(self, req: dict[str, Any]) -> None:
             data = req.get("input")
             if isinstance(data, str):
                 inputs = [data]
@@ -1019,30 +1153,35 @@ def make_handler(pool: Pool, api_key: str | None = None):
             if not inputs:
                 self._error(400, "'input' is required", "invalid_request_error")
                 return
+            encoding_format = req.get("encoding_format")
+            if encoding_format is None:
+                encoding_format = "float"
+            if encoding_format not in ("float", "base64"):
+                self._error(
+                    400, "'encoding_format' must be 'float' or 'base64'", "invalid_request_error"
+                )
+                return
+            if req.get("dimensions") is not None:
+                self._error(
+                    400,
+                    "'dimensions' is not supported: pooled embedding models return their "
+                    "native size",
+                    "invalid_request_error",
+                )
+                return
             requested = req.get("model")
             # Resolve "auto" / "provider" / "provider/model" / bare model against
             # the embedder providers, so a pinned embedder id is honored.
-            provider_filter = None
-            model = None
-            if isinstance(requested, str) and requested not in ("", "auto"):
-                provider_filter, model = _parse_model(requested, {p.id for p in pool.embedders})
+            provider_filter, model = _parse_model(requested, pool.embedders)
             try:
                 reply = pool.embed(inputs, model=model, providers=provider_filter)
             except NoProvidersConfigured as exc:
                 self._error(503, str(exc), "no_providers")
                 return
             except AllProvidersExhausted as exc:
-                client_status = getattr(exc, "client_status", None)
-                if isinstance(client_status, int) and 400 <= client_status < 500:
-                    self._error(
-                        client_status,
-                        getattr(exc, "client_message", None) or str(exc),
-                        "invalid_request_error",
-                    )
-                else:
-                    self._error(502, str(exc), "all_providers_exhausted")
+                self._error(*_exhausted_error(exc))
                 return
-            self._send(200, _to_embeddings_response(reply))
+            self._send(200, _to_embeddings_response(reply, encoding_format=encoding_format))
 
         def _handle_transcription(self, raw: bytes, content_type: str) -> None:
             """OpenAI /audio/transcriptions (multipart): file + model → {text}."""
@@ -1077,10 +1216,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 )
                 return
             # Resolve "auto" / "provider" / "provider/model" against the transcriber providers.
-            provider_filter = None
-            model = None
-            if requested and requested not in ("", "auto"):
-                provider_filter, model = _parse_model(requested, {p.id for p in pool.transcribers})
+            provider_filter, model = _parse_model(requested, pool.transcribers)
             try:
                 reply = pool.transcribe(
                     audio,
@@ -1094,15 +1230,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 self._error(503, str(exc), "no_providers")
                 return
             except AllProvidersExhausted as exc:
-                client_status = getattr(exc, "client_status", None)
-                if isinstance(client_status, int) and 400 <= client_status < 500:
-                    self._error(
-                        client_status,
-                        getattr(exc, "client_message", None) or str(exc),
-                        "invalid_request_error",
-                    )
-                else:
-                    self._error(502, str(exc), "all_providers_exhausted")
+                self._error(*_exhausted_error(exc))
                 return
             if response_format == "text":
                 payload = reply.text.encode("utf-8")
@@ -1112,19 +1240,22 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 self.end_headers()
                 self.wfile.write(payload)
             else:
-                self._send(200, _to_transcription_response(reply))
+                self._send(
+                    200,
+                    _to_transcription_response(reply, verbose=response_format == "verbose_json"),
+                )
 
         def _resolve(
             self,
-            req: dict,
-            messages: list[dict],
+            req: dict[str, Any],
+            messages: list[dict[str, Any]],
             *,
-            tools=None,
-            tool_choice=None,
-            response_format=None,
+            tools: Any = None,
+            tool_choice: Any = None,
+            response_format: Any = None,
             protocol: str | None = None,
             timeout: float | None = None,
-        ):
+        ) -> Any:
             """Shared: resolve model/params and call the pool. Returns a Reply or
             sends an error response and returns None."""
             requested = req.get("model") or "auto"
@@ -1132,8 +1263,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 self._error(400, "'model' must be a string", "invalid_request_error")
                 return None
             routing_override, requested = _routing_and_model(self.headers, requested)
-            requested = resolve_alias(requested, pool.env)  # gpt-4o-mini → free target
-            provider_filter, model_filter = _parse_model(requested, {p.id for p in pool.providers})
+            provider_filter, model_filter = _select_model(requested, pool)
             try:
                 max_tokens = int(_max_tokens_value(req, 1024))
                 temp_raw = req.get("temperature")
@@ -1178,31 +1308,21 @@ def make_handler(pool: Pool, api_key: str | None = None):
             except ContextWindowExceeded as exc:
                 self._error(413, str(exc), "context_length_exceeded")
             except AllProvidersExhausted as exc:
-                # If the pool failed because the request itself was rejected as a
-                # client error (non-retryable 4xx), surface that real status instead
-                # of a misleading generic 502.
-                cs = getattr(exc, "client_status", None)
-                if isinstance(cs, int) and 400 <= cs < 500:
-                    self._error(
-                        cs,
-                        getattr(exc, "client_message", None) or str(exc),
-                        "invalid_request_error",
-                    )
-                else:
-                    self._error(502, str(exc), "all_providers_exhausted")
+                self._error(*_exhausted_error(exc))
             except FreeLLMPoolError as exc:  # pragma: no cover - defensive
                 self._error(500, str(exc), "freellmpool_error")
             return None
 
         def _open_text_stream(
             self,
-            req: dict,
-            messages: list[dict],
+            req: dict[str, Any],
+            messages: list[dict[str, Any]],
             *,
             max_tokens: int | None = None,
             temperature: float | None = None,
             timeout: float | None = None,
-        ):
+            protocol: str | None = None,
+        ) -> Any:
             """Select/fail over upstreams before any downstream SSE commit.
 
             ``Pool.stream_chat`` yields provider metadata only after it has obtained
@@ -1213,10 +1333,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
             if not isinstance(requested, str):
                 raise ValueError("'model' must be a string")
             routing_override, requested = _routing_and_model(self.headers, requested)
-            requested = resolve_alias(requested, pool.env)
-            provider_filter, model_filter = _parse_model(
-                requested, {provider.id for provider in pool.providers}
-            )
+            provider_filter, model_filter = _select_model(requested, pool)
             max_tokens_value = (
                 int(_max_tokens_value(req, 1024))
                 if max_tokens is None
@@ -1246,6 +1363,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 timeout=upstream_timeout,
                 routing=routing_override,
                 task=task,
+                protocol=protocol,
             )
             try:
                 meta = next(gen)
@@ -1259,7 +1377,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 raise
             return gen, meta
 
-        def _text_stream_timeout(self, req: dict) -> float:
+        def _text_stream_timeout(self, req: dict[str, Any]) -> float:
             requested = req.get("model") or "auto"
             requested = requested if isinstance(requested, str) else "auto"
             routing_override, _requested = _routing_and_model(self.headers, requested)
@@ -1277,7 +1395,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
 
-        def _write_named_sse(self, name: str, payload: dict) -> None:
+        def _write_named_sse(self, name: str, payload: dict[str, Any]) -> None:
             block = f"event: {name}\ndata: {json.dumps(payload)}\n\n"
             self.wfile.write(block.encode("utf-8"))
             # BaseHTTPRequestHandler currently uses an unbuffered stream, but an
@@ -1285,7 +1403,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
             self.wfile.flush()
 
         @staticmethod
-        def _close_upstream_stream(gen) -> None:
+        def _close_upstream_stream(gen: Any) -> None:
             closer = getattr(gen, "close", None)
             if callable(closer):
                 try:
@@ -1293,7 +1411,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 except Exception:  # noqa: BLE001 - connection cleanup is best-effort
                     pass
 
-        def _handle_chat(self, req: dict) -> None:
+        def _handle_chat(self, req: dict[str, Any]) -> None:
             messages = req.get("messages")
             if not isinstance(messages, list) or not messages:
                 self._error(400, "'messages' must be a non-empty array", "invalid_request_error")
@@ -1302,7 +1420,14 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 self._error(400, "each message must be an object", "invalid_request_error")
                 return
             norm = _normalize_messages(messages)
-            tools = req.get("tools") if isinstance(req.get("tools"), list) else None
+            tools = req.get("tools") or None
+            if tools is not None and not _valid_chat_tools(tools):
+                self._error(
+                    400,
+                    "'tools' must be an array of function tools, each with a non-empty name",
+                    "invalid_request_error",
+                )
+                return
             response_format = req.get("response_format")
             if response_format is not None and not isinstance(response_format, dict):
                 self._error(
@@ -1310,6 +1435,14 @@ def make_handler(pool: Pool, api_key: str | None = None):
                     "'response_format' must be an object",
                     "invalid_request_error",
                 )
+                return
+            parallel = req.get("parallel_tool_calls", True)
+            if not isinstance(parallel, bool):
+                self._error(400, "'parallel_tool_calls' must be a boolean", "invalid_request_error")
+                return
+            problem = _tool_choice_problem(tools, req.get("tool_choice"))
+            if problem:
+                self._error(400, problem, "invalid_request_error")
                 return
             # True token streaming for plain chat; tools/stream falls back to buffered.
             if req.get("stream") and not tools and response_format is None:
@@ -1324,24 +1457,23 @@ def make_handler(pool: Pool, api_key: str | None = None):
             )
             if reply is None:
                 return
-            # Record recent served
-            record_recent(
-                {"provider": reply.provider_id, "model": reply.model, "attempts": reply.attempts}
-            )
+            if not parallel:
+                _keep_first_tool_call(reply)
+            served = {"provider": reply.provider_id, "model": reply.model, "attempts": reply.attempts}
             if req.get("stream"):
-                self._send_sse(_sse_chunks(reply))
+                if self._send_sse(_sse_chunks(reply)):
+                    record_recent(served)
             else:
+                record_recent(served)
                 self._send(200, _to_openai_response(reply), headers=_obs_headers(reply))
 
-        def _stream_chat(self, req: dict, norm: list[dict]) -> None:
+        def _stream_chat(self, req: dict[str, Any], norm: list[dict[str, Any]]) -> None:
             requested = req.get("model") or "auto"
             if not isinstance(requested, str):
                 self._error(400, "'model' must be a string", "invalid_request_error")
                 return
             routing_override, requested = _routing_and_model(self.headers, requested)
-            provider_filter, model_filter = _parse_model(
-                resolve_alias(requested, pool.env), {p.id for p in pool.providers}
-            )
+            provider_filter, model_filter = _select_model(requested, pool)
             try:
                 max_tokens = int(_max_tokens_value(req, 1024))
                 temp_raw = req.get("temperature")
@@ -1373,30 +1505,23 @@ def make_handler(pool: Pool, api_key: str | None = None):
                     task=task,
                 )
                 meta = next(gen)  # provider/model chosen, or raises before any bytes
-            except NoProvidersConfigured as exc:
-                self._error(503, str(exc), "no_providers")
-                return
-            except ContextWindowExceeded as exc:
-                # input is too long for every model — fail loudly, don't retry buffered.
-                self._error(413, str(exc), "context_length_exceeded")
-                return
-            except (AllProvidersExhausted, StopIteration) as exc:
-                if isinstance(exc, AllProvidersExhausted):
-                    client_status = getattr(exc, "client_status", None)
-                    if isinstance(client_status, int) and 400 <= client_status < 500:
-                        self._error(
-                            client_status,
-                            getattr(exc, "client_message", None) or str(exc),
-                            "invalid_request_error",
-                        )
-                        return
-                # nothing streamable succeeded — fall back to a buffered completion
+            except (NoProvidersConfigured, AllProvidersExhausted, StopIteration) as exc:
+                rejection = _client_rejection(exc)
+                if rejection is not None:
+                    # The provider rejected the request itself: return that
+                    # error rather than sending the same request again buffered.
+                    self._error(*rejection, "invalid_request_error")
+                    return
+                # Otherwise nothing is sent yet, so fall back to a buffered
+                # completion, as Messages and Responses do. It also tries routes
+                # that cannot stream (Gemini, plugins, larger contexts) and
+                # reports its own 503 or 413 when none can serve the request.
                 reply = self._resolve(
                     req,
                     norm,
                     timeout=max(0.0, deadline - pool._clock()),
                 )
-                if reply is not None:
+                if reply is not None and self._send_sse(_sse_chunks(reply)):
                     record_recent(
                         {
                             "provider": reply.provider_id,
@@ -1404,7 +1529,6 @@ def make_handler(pool: Pool, api_key: str | None = None):
                             "attempts": reply.attempts,
                         }
                     )
-                    self._send_sse(_sse_chunks(reply))
                 return
 
             provider_id = meta["provider"] if isinstance(meta, dict) else "auto"
@@ -1418,6 +1542,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
             self.end_headers()
+            served = False
             try:
                 self.wfile.write(
                     _chunk_block(cid, model_id, role="assistant", created=created).encode()
@@ -1427,21 +1552,26 @@ def make_handler(pool: Pool, api_key: str | None = None):
                         _chunk_block(cid, model_id, content=delta, created=created).encode()
                     )
                 self.wfile.write(
-                    _chunk_block(cid, model_id, finish="stop", created=created).encode()
+                    _chunk_block(
+                        cid,
+                        model_id,
+                        finish=(meta.get("finish_reason") if isinstance(meta, dict) else None)
+                        or "stop",
+                        created=created,
+                    ).encode()
                 )
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
+                served = True
             except (BrokenPipeError, ConnectionResetError):  # pragma: no cover
                 pass  # client disconnected
-            except Exception as exc:  # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 # Upstream failed AFTER the first token. Do NOT emit finish="stop" +
                 # [DONE] — that would make a truncated answer look complete to the
                 # client and hide the failure. Emit an SSE error event instead (the
                 # recognized streaming-error convention) and record the truncation.
                 # Headers are already sent, so an HTTP error status isn't possible.
-                pool.metrics.record_failure(
-                    f"{provider_id}/{model_name}", f"stream truncated: {exc}"
-                )
+                # Pool.stream_chat already recorded this attempt's failure.
                 try:
                     err = json.dumps(
                         {
@@ -1459,22 +1589,35 @@ def make_handler(pool: Pool, api_key: str | None = None):
                     pass
             finally:
                 gen.close()  # release the upstream stream even on early disconnect
-            # Record recent served (stream)
-            record_recent(
-                {"provider": provider_id, "model": model_name, "attempts": int(attempts)}
-            )
+            if served:  # only a stream served to the end counts as a served reply
+                record_recent(
+                    {"provider": provider_id, "model": model_name, "attempts": int(attempts)}
+                )
 
-        def _handle_responses(self, req: dict) -> None:
+        def _handle_responses(self, req: dict[str, Any]) -> None:
             """Minimal OpenAI Responses API (/v1/responses) shim for Codex CLI
             and other Responses-based agents."""
-            messages = _responses_input_to_messages(req)
+            try:
+                messages = _responses_input_to_messages(req)
+            except ValueError as exc:
+                self._error(400, str(exc), "invalid_request_error")
+                return
             if not messages:
                 self._error(400, "'input' is required", "invalid_request_error")
                 return
             try:
                 tools, tool_choice = _responses_tools_to_chat(req)
+                response_format = _responses_response_format(req)
             except ValueError as exc:
                 self._error(400, str(exc), "invalid_request_error")
+                return
+            problem = _tool_choice_problem(tools, tool_choice)
+            if problem:
+                self._error(400, problem, "invalid_request_error")
+                return
+            parallel = req.get("parallel_tool_calls", True)
+            if not isinstance(parallel, bool):
+                self._error(400, "'parallel_tool_calls' must be a boolean", "invalid_request_error")
                 return
             # Tool calls, image/rich input, structured output, and reasoning
             # retain buffered replay so their complete structured items remain
@@ -1493,6 +1636,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 messages,
                 tools=tools,
                 tool_choice=tool_choice,
+                response_format=response_format,
                 protocol="responses",
                 timeout=(
                     max(0.0, stream_deadline - pool._clock())
@@ -1502,18 +1646,20 @@ def make_handler(pool: Pool, api_key: str | None = None):
             )
             if reply is None:
                 return
-            record_recent(
-                {"provider": reply.provider_id, "model": reply.model, "attempts": reply.attempts}
-            )
+            if not parallel:
+                _keep_first_tool_call(reply)
+            served = {"provider": reply.provider_id, "model": reply.model, "attempts": reply.attempts}
             if req.get("stream"):
-                self._send_sse(_responses_sse_events(reply))
+                if self._send_sse(_responses_sse_events(reply, parallel_tool_calls=parallel)):
+                    record_recent(served)
             else:
-                self._send(200, _to_responses_object(reply))
+                record_recent(served)
+                self._send(200, _to_responses_object(reply, parallel_tool_calls=parallel))
 
         def _stream_responses_text(
             self,
-            req: dict,
-            messages: list[dict],
+            req: dict[str, Any],
+            messages: list[dict[str, Any]],
             *,
             deadline: float,
         ) -> bool:
@@ -1529,16 +1675,13 @@ def make_handler(pool: Pool, api_key: str | None = None):
                     req,
                     messages,
                     timeout=max(0.0, deadline - pool._clock()),
+                    protocol="responses",
                 )
-            except ContextWindowExceeded as exc:
-                self._error(413, str(exc), "context_length_exceeded")
-                return True
             except ValueError as exc:
                 self._error(400, str(exc), "invalid_request_error")
                 return True
-            except (NoProvidersConfigured, AllProvidersExhausted, StopIteration):
-                return False
             except Exception:  # noqa: BLE001 - pre-commit buffered fallback is safe
+                # Same rule as Messages: the buffered path reports its own errors.
                 return False
 
             provider_id = str(meta.get("provider", "auto")) if isinstance(meta, dict) else "auto"
@@ -1546,13 +1689,14 @@ def make_handler(pool: Pool, api_key: str | None = None):
             attempts = meta.get("attempts", 1) if isinstance(meta, dict) else 1
             attempts = attempts if isinstance(attempts, int) else 1
             created_at = int(time.time())
+            parallel = req.get("parallel_tool_calls", True) is not False
             item_id = f"msg-{provider_id}"
             sequence_number = 0
             text_parts: list[str] = []
             disconnected = False
             succeeded = False
 
-            def emit(name: str, payload: dict) -> None:
+            def emit(name: str, payload: dict[str, Any]) -> None:
                 nonlocal sequence_number
                 event_payload = {**payload, "sequence_number": sequence_number}
                 sequence_number += 1
@@ -1570,6 +1714,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
                                 model_name,
                                 "",
                                 created_at=created_at,
+                                parallel_tool_calls=parallel,
                                 status="in_progress",
                             ),
                         },
@@ -1583,6 +1728,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
                                 model_name,
                                 "",
                                 created_at=created_at,
+                                parallel_tool_calls=parallel,
                                 status="in_progress",
                             ),
                         },
@@ -1630,6 +1776,7 @@ def make_handler(pool: Pool, api_key: str | None = None):
                                         model_name,
                                         partial,
                                         created_at=created_at,
+                                        parallel_tool_calls=parallel,
                                         status="failed",
                                         error={
                                             "code": "server_error",
@@ -1664,7 +1811,11 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 if succeeded and not disconnected:
                     text = "".join(text_parts)
                     part = {"type": "output_text", "text": text, "annotations": []}
-                    item = _responses_text_item(item_id, text, "completed")
+                    incomplete = _responses_incomplete(
+                        meta.get("finish_reason") if isinstance(meta, dict) else None
+                    )
+                    status = "incomplete" if incomplete else "completed"
+                    item = _responses_text_item(item_id, text, status)
                     try:
                         emit(
                             "response.output_text.done",
@@ -1696,15 +1847,17 @@ def make_handler(pool: Pool, api_key: str | None = None):
                             },
                         )
                         emit(
-                            "response.completed",
+                            f"response.{status}",
                             {
-                                "type": "response.completed",
+                                "type": f"response.{status}",
                                 "response": _responses_live_text_object(
                                     provider_id,
                                     model_name,
                                     text,
                                     created_at=created_at,
-                                    status="completed",
+                                    parallel_tool_calls=parallel,
+                                    status=status,
+                                    incomplete_details=incomplete,
                                 ),
                             },
                         )
@@ -1712,17 +1865,18 @@ def make_handler(pool: Pool, api_key: str | None = None):
                         disconnected = True
             finally:
                 self._close_upstream_stream(gen)
-                record_recent(
-                    {
-                        "provider": provider_id,
-                        "model": model_name,
-                        "attempts": attempts,
-                    }
-                )
+                if succeeded and not disconnected:
+                    record_recent(
+                        {
+                            "provider": provider_id,
+                            "model": model_name,
+                            "attempts": attempts,
+                        }
+                    )
             return True
 
-        def _send_sse(self, sse_blocks) -> None:
-            """Emit pre-formatted SSE blocks as a stream.
+        def _send_sse(self, sse_blocks: Any) -> bool:
+            """Emit pre-formatted SSE blocks as a stream; True once all were sent.
 
             This is intentionally the *buffered* compatibility path: tools,
             rich content, and structured responses resolve fully (with failover)
@@ -1739,20 +1893,43 @@ def make_handler(pool: Pool, api_key: str | None = None):
                 for block in sse_blocks:
                     self.wfile.write(block.encode())
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):  # pragma: no cover
-                pass
-            except Exception:  # noqa: BLE001
+                return True
+            except Exception:  # noqa: BLE001 - a client hang-up, or a generator error
                 # Headers (200 event-stream) are already sent. A generator error must
                 # NOT bubble to do_POST, which would write an HTTP status line into the
                 # middle of the open stream. Stop writing and let the (Connection:
                 # close) socket end the stream — terminator framing differs per route
                 # (chat [DONE] vs Responses typed events), so don't guess one here.
-                pass
+                return False
 
     return Handler
 
 
-def _parse_model(requested: object, provider_ids: set[str]):
+def _client_rejection(exc: BaseException) -> tuple[int, str] | None:
+    """Status and message when the pool failed because a provider rejected the
+    request itself (a non-retryable 4xx): that error is the honest answer."""
+    status = getattr(exc, "client_status", None)
+    if isinstance(status, int) and 400 <= status < 500:
+        return status, getattr(exc, "client_message", None) or str(exc)
+    return None
+
+
+def _exhausted_error(exc: AllProvidersExhausted) -> tuple[int, str, str]:
+    """HTTP status, message and error type for a pool that could not answer."""
+    rejection = _client_rejection(exc)
+    if rejection is not None:
+        return (*rejection, "invalid_request_error")
+    return 502, str(exc), "all_providers_exhausted"
+
+
+def _select_model(requested: str, pool: Pool) -> Any:
+    """(provider_filter, model_filter) for a chat ``model`` field: aliases first
+    (``gpt-4o-mini`` -> a free target; a real catalog model name stays), then
+    :func:`_parse_model`."""
+    return _parse_model(resolve_alias(requested, pool.env, pool.providers), pool.providers)
+
+
+def _parse_model(requested: object, providers: Iterable[Provider]) -> Any:
     """Map an OpenAI 'model' field to (provider_filter, model_filter).
 
     "auto"                  -> (None, None)        any provider/model
@@ -1760,22 +1937,25 @@ def _parse_model(requested: object, provider_ids: set[str]):
     "groq/llama-3.1-8b"     -> (["groq"], "llama-3.1-8b")
     "openai/gpt-oss-120b"   -> (None, "openai/gpt-oss-120b")  (openai isn't a provider id;
                                it's a catalog model name that happens to contain '/')
+    "nvidia/llama-nemotron-embed-vl-1b-v2"
+                            -> (None, "nvidia/...")  NVIDIA's own model name: the prefix
+                               is a provider id, but no NVIDIA model is called
+                               "llama-nemotron-embed-vl-1b-v2" and the whole name exists
     "llama-3.3-70b"         -> (None, "llama-3.3-70b")  model on any provider
     """
     if not isinstance(requested, str) or not requested or requested == "auto":
         return None, None
-    if "/" in requested:
-        provider, _, model = requested.partition("/")
-        # Only treat as provider/model when the prefix is a real provider id —
-        # otherwise it's a bare model name that contains a slash.
-        if provider in provider_ids:
-            return [provider], model
-    if requested in provider_ids:
+    providers = list(providers)
+    ids = {p.id for p in providers}
+    pinned, model = split_provider_model(requested, ids, providers)
+    if pinned is not None:
+        return pinned, model
+    if requested in ids:
         return [requested], None
     return None, requested
 
 
-def _messages_are_text_only(messages: list[dict]) -> bool:
+def _messages_are_text_only(messages: list[dict[str, Any]]) -> bool:
     """Return whether history contains only textual roles/content."""
     for message in messages:
         if message.get("role") == "tool" or message.get("tool_calls"):
@@ -1795,7 +1975,7 @@ def _messages_are_text_only(messages: list[dict]) -> bool:
     return True
 
 
-def _anthropic_text_streamable(req: dict, chat: dict) -> bool:
+def _anthropic_text_streamable(req: dict[str, Any], chat: dict[str, Any]) -> bool:
     """Keep tools and rich Anthropic blocks on buffered structured replay."""
     if chat.get("tools") or chat.get("tool_choice") is not None:
         return False
@@ -1832,7 +2012,7 @@ def _anthropic_text_streamable(req: dict, chat: dict) -> bool:
     return isinstance(messages, list) and bool(messages) and _messages_are_text_only(messages)
 
 
-def _responses_text_streamable(req: dict, messages: list[dict], tools) -> bool:
+def _responses_text_streamable(req: dict[str, Any], messages: list[dict[str, Any]], tools: Any) -> bool:
     """Gate genuine Responses streaming to plain-text request/response shapes."""
     if tools or any(req.get(field) is not None for field in ("include", "reasoning", "modalities")):
         return False
@@ -1850,25 +2030,60 @@ def _responses_text_streamable(req: dict, messages: list[dict], tools) -> bool:
     return _messages_are_text_only(messages)
 
 
-def _content(message: dict) -> str:
-    """Flatten OpenAI content (string or array of parts) into plain text."""
+def _responses_response_format(req: dict[str, Any]) -> dict[str, Any] | None:
+    """Chat Completions ``response_format`` for a Responses ``text.format``.
+
+    Plain text gives None; ``json_object`` and ``json_schema`` are translated;
+    anything else raises ValueError so the client gets a 400, not plain text.
+    """
+    text_config = req.get("text")
+    if text_config is not None and not isinstance(text_config, dict):
+        raise ValueError("'text' must be an object")
+    text_format = text_config.get("format") if text_config else None
+    if text_format is None:
+        legacy = req.get("response_format")  # Chat Completions spelling, accepted as-is
+        if legacy is not None and not isinstance(legacy, dict):
+            raise ValueError("'response_format' must be an object")
+        return legacy
+    if not isinstance(text_format, dict):
+        raise ValueError("'text.format' must be an object")
+    kind = text_format.get("type")
+    if kind == "text":
+        return None
+    if kind == "json_object":
+        return {"type": "json_object"}
+    if kind == "json_schema":
+        name = text_format.get("name")
+        schema = text_format.get("schema")
+        if not isinstance(name, str) or not name or not isinstance(schema, dict):
+            raise ValueError("'text.format' json_schema needs a 'name' and a 'schema' object")
+        spec: dict[str, Any] = {"name": name, "schema": schema}
+        for key in ("strict", "description"):
+            if key in text_format:
+                spec[key] = text_format[key]
+        return {"type": "json_schema", "json_schema": spec}
+    raise ValueError(
+        f"unsupported 'text.format' type {kind!r}; use text, json_object or json_schema"
+    )
+
+
+def _content(message: dict[str, Any]) -> str:
+    """Non-list OpenAI content as text (lists of parts are kept as they are)."""
     content = message.get("content", "")
     if isinstance(content, str):
         return content
-    if isinstance(content, list):
-        return "".join(part.get("text", "") for part in content if isinstance(part, dict))
     if content is None:
         return ""  # OpenAI uses content: null for assistant tool-call turns
     return str(content)
 
 
-def _normalize_messages(messages: list) -> list[dict]:
+def _normalize_messages(messages: list[Any]) -> list[dict[str, Any]]:
     """Normalize roles while preserving multimodal and tool-calling content."""
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     for m in messages:
         content = m.get("content")
         normalized_content = content if isinstance(content, list) else _content(m)
-        nm: dict = {
+        nm: dict[str, Any] = {
             "role": str(m.get("role", "user")),
             "content": normalized_content,
         }
@@ -1886,7 +2101,7 @@ def _header_safe(value: object) -> str:
     return re.sub(r"[\x00-\x1f\x7f]", "", str(value))
 
 
-def _obs_headers(reply) -> dict:
+def _obs_headers(reply: Any) -> dict[str, Any]:
     return {
         "X-Freellmpool-Provider": _header_safe(reply.provider_id),
         "X-Freellmpool-Model": _header_safe(reply.model),
@@ -1894,11 +2109,19 @@ def _obs_headers(reply) -> dict:
     }
 
 
-def _to_embeddings_response(reply) -> dict:
+def _to_embeddings_response(reply: Any, *, encoding_format: str = "float") -> dict[str, Any]:
+    """OpenAI embeddings list. ``base64`` packs each vector as little-endian
+    float32, as OpenAI does (and as its SDK asks for by default)."""
+
+    def encode(vec: list[float]) -> Any:
+        if encoding_format == "base64":
+            return base64.b64encode(struct.pack(f"<{len(vec)}f", *vec)).decode("ascii")
+        return vec
+
     return {
         "object": "list",
         "data": [
-            {"object": "embedding", "index": i, "embedding": vec}
+            {"object": "embedding", "index": i, "embedding": encode(vec)}
             for i, vec in enumerate(reply.vectors)
         ],
         "model": f"{reply.provider_id}/{reply.model}",
@@ -1910,14 +2133,29 @@ def _to_embeddings_response(reply) -> dict:
     }
 
 
-def _to_transcription_response(reply) -> dict:
-    return {
-        "text": reply.text,
-        "x_freellmpool": {"provider": reply.provider_id, "model": reply.model},
-    }
+def _to_transcription_response(reply: Any, *, verbose: bool = False) -> dict[str, Any]:
+    """OpenAI transcription JSON. ``verbose_json`` keeps the provider's language,
+    duration, segments and words when they have the documented types."""
+    response: dict[str, Any] = {"text": reply.text}
+    raw = reply.raw if verbose and isinstance(reply.raw, dict) else {}
+    for key, kind in _VERBOSE_TRANSCRIPTION_FIELDS.items():
+        value = raw.get(key)
+        if isinstance(value, kind) and not isinstance(value, bool):
+            response[key] = value
+    response["x_freellmpool"] = {"provider": reply.provider_id, "model": reply.model}
+    return response
 
 
-def _parse_multipart_form(content_type: str, body: bytes) -> dict:
+_VERBOSE_TRANSCRIPTION_FIELDS: dict[str, Any] = {
+    "task": str,
+    "language": str,
+    "duration": (int, float),
+    "segments": list,
+    "words": list,
+}
+
+
+def _parse_multipart_form(content_type: str, body: bytes) -> dict[str, Any]:
     """Minimal multipart/form-data parser (stdlib only — ``cgi`` is gone in 3.13).
 
     Returns ``{name: str}`` for text fields and ``{name: (filename, bytes)}`` for file
@@ -1935,7 +2173,7 @@ def _parse_multipart_form(content_type: str, body: bytes) -> dict:
     # "--boundary--", so the LAST segment must begin with "--". Reject truncated/garbled bodies.
     if len(segments) < 2 or not segments[-1].startswith(b"--"):
         raise ValueError("missing closing multipart boundary")
-    out: dict = {}
+    out: dict[str, Any] = {}
     for seg in segments[1:-1]:  # drop the preamble and the trailing closing segment
         seg = seg[2:] if seg.startswith(b"\r\n") else seg  # CRLF terminating the boundary line
         hdr, sep, payload = seg.partition(b"\r\n\r\n")
@@ -1957,12 +2195,13 @@ def _parse_multipart_form(content_type: str, body: bytes) -> dict:
     return out
 
 
-def _to_openai_response(reply) -> dict:
+def _to_openai_response(reply: Any) -> dict[str, Any]:
     message = {"role": "assistant", "content": reply.text or None}
     finish = "stop"
     if reply.message and reply.message.get("tool_calls"):
         message["tool_calls"] = reply.message["tool_calls"]
         finish = "tool_calls"
+    finish = getattr(reply, "finish_reason", None) or finish
     return {
         "id": f"chatcmpl-freellmpool-{reply.provider_id}",
         "object": "chat.completion",
@@ -1976,115 +2215,6 @@ def _to_openai_response(reply) -> dict:
         },
         "x_freellmpool": {"provider": reply.provider_id, "model": reply.model},
     }
-
-
-def _dashboard_html(pool) -> str:
-    """A self-contained dashboard page (no JS framework, auto-refreshing)."""
-    import html as _html
-
-    from . import __version__
-    from .capacity import build_capacity_report
-    from .key_inventory import load_inventory
-    from .savings import usd_saved
-
-    s = pool.stats_snapshot()
-    saved = usd_saved(s.get("prompt_tokens"), s.get("completion_tokens"))
-    snap = pool.quota.snapshot()
-    by_provider: dict[str, int] = {}
-    for key, count in snap.items():
-        pid = key.split("::", 1)[0]
-        by_provider[pid] = by_provider.get(pid, 0) + count
-
-    configured = {p.id for p in pool.providers}
-    rows = []
-    for p in pool.providers:
-        used = by_provider.get(p.id, 0)
-        keyless = " · keyless" if p.keyless else ""
-        rows.append(
-            f"<tr><td>{_html.escape(p.id)}{keyless}</td>"
-            f"<td>{len(p.models)}</td><td class=num>{used}</td></tr>"
-        )
-    other = sorted(pid for pid in by_provider if pid not in configured)
-    for pid in other:
-        rows.append(
-            f"<tr><td>{_html.escape(pid)}</td><td>-</td><td class=num>{by_provider[pid]}</td></tr>"
-        )
-    provider_rows = "\n".join(rows) or "<tr><td colspan=3>no providers configured</td></tr>"
-
-    capacity = build_capacity_report(env=pool.env, quota=pool.quota, inventory=load_inventory())
-    capacity_rows = []
-    for item in capacity.providers:
-        if item.status == "missing":
-            continue
-        quota = "?" if item.quota_hint <= 0 else str(item.quota_hint)
-        capacity_rows.append(
-            f"<tr><td>{_html.escape(item.provider_id)}</td>"
-            f"<td>{_html.escape(item.status)}</td>"
-            f"<td class=num>{item.used_today}/{quota}</td>"
-            f"<td>{_html.escape(item.reason)}</td></tr>"
-        )
-    capacity_table_rows = "\n".join(capacity_rows) or "<tr><td colspan=4>no capacity data</td></tr>"
-    capacity_table = (
-        "<h2>capacity</h2>"
-        "<table><tr><th>provider</th><th>status</th><th class=num>usage</th><th>reason</th></tr>"
-        f"{capacity_table_rows}</table>"
-    )
-
-    # Measured latency / success, if any calls have been timed this run.
-    metrics_snap = pool.metrics.snapshot() if getattr(pool, "metrics", None) else {}
-    measured = sorted(
-        ((k, v) for k, v in metrics_snap.items() if v.ewma_ms is not None),
-        key=lambda kv: kv[1].ewma_ms,
-    )[:8]
-    if measured:
-        mrows = "\n".join(
-            f"<tr><td>{_html.escape(k)}</td>"
-            f"<td class=num>{v.ewma_ms:,.0f} ms</td>"
-            f"<td class=num>{v.success_rate * 100:.0f}%</td></tr>"
-            for k, v in measured
-        )
-        metrics_table = (
-            "<h2 style='font-size:14px;color:#8a93a2;margin:24px 0 8px'>measured latency "
-            "(fastest first)</h2>"
-            "<table><tr><th>provider/model</th><th class=num>latency</th>"
-            f"<th class=num>success</th></tr>{mrows}</table>"
-        )
-    else:
-        metrics_table = ""
-
-    cards = [
-        ("requests served", str(s.get("requests", 0))),
-        ("cache hits", str(s.get("cache_hits", 0))),
-        ("healthy providers", f"{capacity.healthy_count}/{capacity.target}"),
-        ("estimated not spent (Claude Opus 4.8)", f"${saved:,.2f}"),
-    ]
-    card_html = "\n".join(
-        f"<div class=card><div class=big>{v}</div><div class=lbl>{k}</div></div>" for k, v in cards
-    )
-    return f"""<!doctype html><html><head><meta charset=utf-8>
-<meta http-equiv=refresh content=5><title>freellmpool</title>
-<style>
- body{{font-family:ui-sans-serif,system-ui,sans-serif;margin:0;background:#0b0e14;color:#e6e6e6}}
- .wrap{{max-width:760px;margin:0 auto;padding:32px 20px}}
- h1{{font-size:22px;margin:0 0 2px}} h2{{font-size:14px;color:#8a93a2;margin:24px 0 8px}}
- .sub{{color:#8a93a2;font-size:13px;margin-bottom:24px}}
- .cards{{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:28px}}
- .card{{background:#141925;border:1px solid #232a39;border-radius:10px;padding:16px;text-align:center}}
- .big{{font-size:26px;font-weight:700}} .lbl{{color:#8a93a2;font-size:11px;margin-top:4px}}
- table{{width:100%;border-collapse:collapse;background:#141925;border:1px solid #232a39;border-radius:10px;overflow:hidden}}
- th,td{{padding:9px 14px;text-align:left;border-bottom:1px solid #232a39;font-size:14px}}
- th{{color:#8a93a2;font-weight:600;font-size:12px}} .num{{text-align:right;font-variant-numeric:tabular-nums}}
- a{{color:#6ea8ff}}
-</style></head><body><div class=wrap>
-<h1>freellmpool <span style="color:#8a93a2;font-weight:400;font-size:14px">v{__version__}</span></h1>
-<div class=sub>{len(pool.providers)} providers configured · today's usage (UTC) · auto-refreshes every 5s</div>
-<div class=cards>{card_html}</div>
-<table><tr><th>provider</th><th>models</th><th class=num>requests today</th></tr>
-{provider_rows}</table>
-{capacity_table}
-{metrics_table}
-	<p class=sub style="margin-top:20px">OpenAI endpoint: <code>/v1</code> · <a href="https://github.com/0xzr/freellmpool">github.com/0xzr/freellmpool</a></p>
-	</div></body></html>"""
 
 
 _BROWSER_SHELL_STYLE = """
@@ -2169,18 +2299,13 @@ function appendCells(row, values) {
   }
 }
 function quotaSummary(provider) {
+  // Provider totals count every model's usage and a shared account cap once.
   const providerModels = Array.isArray(provider.models) ? provider.models : [];
-  let used = 0;
-  let limitedQuota = 0;
-  let hasUnmeteredModel = false;
-  for (const model of providerModels) {
-    used += Number(model.used_today || 0);
-    if (model.daily_limit === null || model.daily_limit === undefined) {
-      hasUnmeteredModel = true;
-    } else {
-      limitedQuota += Number(model.daily_limit || 0);
-    }
-  }
+  const used = Number(provider.used_today || 0);
+  const limitedQuota = Number(provider.daily_limit || 0);
+  const hasUnmeteredModel = providerModels.some(
+    model => model.remaining === null || model.remaining === undefined
+  );
   let quota = formatNumber(limitedQuota);
   if (hasUnmeteredModel) quota = limitedQuota ? quota + ' + unmetered' : 'unmetered';
   return formatNumber(used) + ' / ' + quota;
@@ -2234,7 +2359,7 @@ function renderMetrics(status) {
     rows.appendChild(row);
   }
 }
-function renderDashboard(status, inventory, models) {
+function renderDashboard(status, inventory) {
   const usage = status.pool || {};
   text('requests', formatNumber(usage.requests));
   text('tokens', formatNumber(Number(usage.prompt_tokens || 0) + Number(usage.completion_tokens || 0)));
@@ -2242,7 +2367,8 @@ function renderDashboard(status, inventory, models) {
   text('saved', '$' + Number(usage.usd_saved || 0).toFixed(2));
   const providers = Array.isArray(inventory.data) ? inventory.data : [];
   text('healthy', providers.filter(item => item.ready).length + '/' + providers.length);
-  text('models', Array.isArray(models.data) ? models.data.length : 0);
+  // Ready models come from the inventory: routing aliases are not models.
+  text('models', providers.reduce((total, item) => total + Number(item.ready_models || 0), 0));
   const rows = byId('provider-rows');
   rows.replaceChildren();
   for (const provider of providers) {
@@ -2272,12 +2398,11 @@ function refreshDashboard() {
   const active = (async () => {
     const responses = await Promise.all([
       protectedFetch('/v1/status', {}, epoch),
-      protectedFetch('/v1/providers', {}, epoch),
-      protectedFetch('/v1/models?ready=true', {}, epoch)
+      protectedFetch('/v1/providers', {}, epoch)
     ]);
     const data = await Promise.all(responses.map(readJson));
     if (epoch !== authEpoch) return;
-    renderDashboard(data[0], data[1], data[2]);
+    renderDashboard(data[0], data[1]);
     authPanel.hidden = true;
     app.hidden = false;
     authMessage.textContent = '';
@@ -2453,21 +2578,16 @@ def _browser_shell_html() -> str:
 </section></main><script>{_BROWSER_SHELL_SCRIPT}</script></body></html>"""
 
 
-def _playground_html() -> str:
-    """Compatibility renderer for the unified self-contained browser shell."""
-    return _browser_shell_html()
-
-
 def _chunk_block(
     cid: str,
     model_id: str,
     *,
-    role=None,
-    content=None,
-    finish=None,
+    role: Any = None,
+    content: Any = None,
+    finish: Any = None,
     created: int | None = None,
 ) -> str:
-    delta: dict = {}
+    delta: dict[str, Any] = {}
     if role is not None:
         delta["role"] = role
     if content is not None:
@@ -2482,7 +2602,7 @@ def _chunk_block(
     return f"data: {json.dumps(chunk)}\n\n"
 
 
-def _sse_chunks(reply):
+def _sse_chunks(reply: Any) -> Iterator[Any]:
     """Yield OpenAI chat.completion.chunk SSE blocks for a finished reply.
 
     Carries tool_calls (and the ``tool_calls`` finish_reason) when present, so a
@@ -2498,7 +2618,7 @@ def _sse_chunks(reply):
     }
     tool_calls = reply.message.get("tool_calls") if reply.message else None
 
-    def block(chunk):
+    def block(chunk: Any) -> Any:
         return f"data: {json.dumps(chunk)}\n\n"
 
     yield block(
@@ -2520,7 +2640,7 @@ def _sse_chunks(reply):
                 "choices": [{"index": 0, "delta": {"tool_calls": indexed}, "finish_reason": None}],
             }
         )
-    finish = "tool_calls" if tool_calls else "stop"
+    finish = getattr(reply, "finish_reason", None) or ("tool_calls" if tool_calls else "stop")
     yield block({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
     yield "data: [DONE]\n\n"
 
@@ -2528,13 +2648,27 @@ def _sse_chunks(reply):
 # ---- OpenAI Responses API (/v1/responses) shim — for Codex CLI & agents ------
 
 
-def _responses_input_to_messages(req: dict) -> list[dict]:
+_RESPONSES_ROLES = ("user", "assistant", "system", "developer")
+
+
+def _responses_input_to_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
     """Convert a Responses request (`instructions` + `input`) to chat messages.
 
     `input` may be a plain string or a list of items, each with a `role` and
     `content` that is a string or a list of typed parts ({type, text}).
+    Anything the pool cannot pass on (a stored response or conversation, a
+    file, an image given only by file id, a hosted-tool call, a malformed
+    function call or output) raises ``ValueError`` (a 400) instead of being
+    dropped, so the model never answers without part of the request. Only
+    ``reasoning`` items, which chat models cannot take back, are skipped.
     """
-    messages: list[dict] = []
+    for stored in ("previous_response_id", "conversation"):
+        if req.get(stored) is not None:
+            raise ValueError(
+                f"{stored} is not supported (responses are not stored); "
+                "send the full conversation in 'input'"
+            )
+    messages: list[dict[str, Any]] = []
     instructions = req.get("instructions")
     if isinstance(instructions, str) and instructions:
         messages.append({"role": "system", "content": instructions})
@@ -2545,59 +2679,93 @@ def _responses_input_to_messages(req: dict) -> list[dict]:
     elif isinstance(data, list):
         for item in data:
             if not isinstance(item, dict):
-                continue
+                raise ValueError("'input' items must be objects")
             kind = item.get("type")
             if kind == "function_call":
                 call_id = item.get("call_id")
                 name = item.get("name")
                 arguments = item.get("arguments")
-                if (
+                if not (
                     isinstance(call_id, str)
                     and call_id
                     and isinstance(name, str)
                     and name
                     and isinstance(arguments, str)
                 ):
-                    messages.append(
-                        {
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "id": call_id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": name,
-                                        "arguments": arguments,
-                                    },
-                                }
-                            ],
-                        }
+                    raise ValueError(
+                        "function_call items need a 'call_id', a 'name' and string 'arguments'"
                     )
+                call = {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                }
+                previous = messages[-1] if messages else None
+                if (
+                    previous is not None
+                    and previous.get("role") == "assistant"
+                    and isinstance(previous.get("tool_calls"), list)
+                ):
+                    # Parallel calls are one assistant turn: chat providers
+                    # expect every call before the first tool result.
+                    previous["tool_calls"].append(call)
+                else:
+                    messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
                 continue
             if kind == "function_call_output":
                 call_id = item.get("call_id")
                 output = item.get("output")
-                if isinstance(call_id, str) and call_id and isinstance(output, str):
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "content": output,
-                            "tool_call_id": call_id,
-                        }
-                    )
+                if isinstance(output, list):
+                    # Multipart output: its text parts become the tool message.
+                    # Anything else (an image or file) cannot ride in a chat
+                    # tool message, so it is refused rather than dropped.
+                    if not all(
+                        isinstance(part, dict)
+                        and part.get("type") in {"input_text", "output_text", "text"}
+                        and isinstance(part.get("text"), str)
+                        for part in output
+                    ):
+                        raise ValueError(
+                            "function_call_output parts must be text; "
+                            "images and files in tool output are not supported"
+                        )
+                    output = "".join(part["text"] for part in output)
+                if not isinstance(output, str):
+                    raise ValueError("function_call_output 'output' must be a string or text parts")
+                if not (isinstance(call_id, str) and call_id):
+                    raise ValueError("function_call_output items need a 'call_id'")
+                messages.append({"role": "tool", "content": output, "tool_call_id": call_id})
                 continue
-            role = str(item.get("role", "user"))
+            if kind == "item_reference":
+                raise ValueError(
+                    "item_reference is not supported (responses are not stored); "
+                    "send the referenced items in 'input'"
+                )
+            if kind == "reasoning":
+                continue  # the model's own reasoning: chat providers cannot take it back
+            if kind not in (None, "message"):
+                raise ValueError(
+                    f"input items of type {kind!r} are not supported; "
+                    "send messages, function_call and function_call_output items"
+                )
+            role = item.get("role", "user")
+            if role not in _RESPONSES_ROLES:
+                raise ValueError(f"message role must be one of {', '.join(_RESPONSES_ROLES)}")
+            # Chat providers know "system", not OpenAI's newer "developer".
+            role = "system" if role == "developer" else role
             content = item.get("content", "")
             if isinstance(content, list):
-                parts = []
+                parts: list[dict[str, Any]] = []
                 for part in content:
                     if not isinstance(part, dict):
                         continue
                     kind = part.get("type")
                     text = part.get("text")
-                    if kind in {"input_text", "text"} and isinstance(text, str):
+                    # output_text: a client replaying our previous response's output.
+                    if kind in {"input_text", "output_text", "text"} and isinstance(text, str):
                         parts.append({"type": "text", "text": text})
+                    elif kind == "refusal" and isinstance(part.get("refusal"), str):
+                        parts.append({"type": "text", "text": part["refusal"]})
                     elif kind in {"input_image", "image_url"}:
                         image_url = part.get("image_url")
                         if isinstance(image_url, str):
@@ -2611,6 +2779,13 @@ def _responses_input_to_messages(req: dict) -> list[dict]:
                             image_url.get("url"), str
                         ):
                             parts.append({"type": "image_url", "image_url": image_url})
+                        else:
+                            raise ValueError(
+                                "input_image needs an 'image_url' (a URL or data: URL); "
+                                "file_id images are not supported"
+                            )
+                    elif kind in {"input_file", "input_audio"}:
+                        raise ValueError(f"{kind} content is not supported; send text or images")
                 normalized_content: object = parts
             else:
                 normalized_content = str(content)
@@ -2618,7 +2793,39 @@ def _responses_input_to_messages(req: dict) -> list[dict]:
     return messages
 
 
-def _responses_tools_to_chat(req: dict) -> tuple[list[dict] | None, object | None]:
+def _tool_choice_problem(tools: list[dict[str, Any]] | None, tool_choice: object) -> str | None:
+    """Why a required or forced ``tool_choice`` (chat shape) cannot be met by the
+    offered tools, checked before any route (streaming or not) is chosen."""
+    names = {
+        tool["function"].get("name")
+        for tool in tools or ()
+        if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+    }
+    if tool_choice == "required" and not names:
+        return "'tool_choice' requires a tool call, but no tools were offered"
+    if isinstance(tool_choice, dict):
+        function = tool_choice.get("function")
+        name = function.get("name") if isinstance(function, dict) else None
+        if tool_choice.get("type") == "function" and (not isinstance(name, str) or not name):
+            return "'tool_choice' must name the function to call in function.name"
+        if isinstance(name, str) and name not in names:
+            return f"'tool_choice' names {name!r}, which is not one of the offered tools"
+    return None
+
+
+def _valid_chat_tools(tools: object) -> bool:
+    """Chat Completions ``tools``: a list of function tools with string names."""
+    return isinstance(tools, list) and all(
+        isinstance(tool, dict)
+        and tool.get("type", "function") == "function"
+        and isinstance(tool.get("function"), dict)
+        and isinstance(tool["function"].get("name"), str)
+        and bool(tool["function"]["name"])
+        for tool in tools
+    )
+
+
+def _responses_tools_to_chat(req: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, object | None]:
     """Translate Responses function tools/tool choice to Chat Completions shape."""
 
     raw_tools = req.get("tools")
@@ -2634,11 +2841,12 @@ def _responses_tools_to_chat(req: dict) -> tuple[list[dict] | None, object | Non
             raise ValueError("'tool_choice' requires a non-empty 'tools' array")
         return None, None
 
-    tools: list[dict] = []
+    tools: list[dict[str, Any]] = []
     for tool in raw_tools:
         if not isinstance(tool, dict) or tool.get("type") != "function":
             raise ValueError("only Responses function tools are supported")
-        source = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        nested = tool.get("function")
+        source: dict[str, Any] = nested if isinstance(nested, dict) else tool
         name = source.get("name")
         if not isinstance(name, str) or not name:
             raise ValueError("each function tool requires a non-empty 'name'")
@@ -2666,10 +2874,9 @@ def _responses_tools_to_chat(req: dict) -> tuple[list[dict] | None, object | Non
         return tools, raw_choice
     if not isinstance(raw_choice, dict) or raw_choice.get("type") != "function":
         raise ValueError("unsupported Responses 'tool_choice'")
-    choice_source = (
-        raw_choice.get("function")
-        if isinstance(raw_choice.get("function"), dict)
-        else raw_choice
+    nested_choice = raw_choice.get("function")
+    choice_source: dict[str, Any] = (
+        nested_choice if isinstance(nested_choice, dict) else raw_choice
     )
     choice_name = choice_source.get("name")
     if not isinstance(choice_name, str) or not choice_name:
@@ -2677,7 +2884,7 @@ def _responses_tools_to_chat(req: dict) -> tuple[list[dict] | None, object | Non
     return tools, {"type": "function", "function": {"name": choice_name}}
 
 
-def _responses_function_call_items(reply) -> list[dict]:
+def _responses_function_call_items(reply: Any) -> list[dict[str, Any]]:
     tool_calls = reply.message.get("tool_calls") if isinstance(reply.message, dict) else None
     if not isinstance(tool_calls, list):
         return []
@@ -2717,7 +2924,7 @@ def _responses_text_item(
     status: str,
     *,
     empty: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     content = []
     if not empty:
         content.append({"type": "output_text", "text": text, "annotations": []})
@@ -2737,8 +2944,10 @@ def _responses_live_text_object(
     *,
     created_at: int,
     status: str,
-    error: dict | None = None,
-) -> dict:
+    error: dict[str, Any] | None = None,
+    incomplete_details: dict[str, Any] | None = None,
+    parallel_tool_calls: bool = True,
+) -> dict[str, Any]:
     """Build the response snapshot carried by live Responses SSE terminals."""
     finished = status == "completed"
     output = []
@@ -2747,7 +2956,7 @@ def _responses_live_text_object(
         output.append(_responses_text_item(f"msg-{provider_id}", text, item_status))
     output_tokens = max(0, len(text) // 4)
     usage = None
-    if finished:
+    if status in ("completed", "incomplete"):
         usage = {
             "input_tokens": 0,
             "output_tokens": output_tokens,
@@ -2760,13 +2969,13 @@ def _responses_live_text_object(
         "status": status,
         "completed_at": int(time.time()) if finished else None,
         "error": error,
-        "incomplete_details": None,
+        "incomplete_details": incomplete_details,
         "instructions": None,
         "max_output_tokens": None,
         "model": f"{provider_id}/{model_name}",
         "output": output,
         "output_text": text,
-        "parallel_tool_calls": True,
+        "parallel_tool_calls": parallel_tool_calls,
         "previous_response_id": None,
         "reasoning": {"effort": None, "summary": None},
         "store": False,
@@ -2783,50 +2992,49 @@ def _responses_live_text_object(
     }
 
 
-def _to_responses_object(reply) -> dict:
+def _responses_incomplete(finish_reason: object) -> dict[str, Any] | None:
+    """Responses ``incomplete_details`` for an early stop, or None when complete."""
+    if finish_reason == "length":
+        return {"reason": "max_output_tokens"}
+    if finish_reason == "content_filter":
+        return {"reason": "content_filter"}
+    return None
+
+
+def _keep_first_tool_call(reply: Any) -> None:
+    """``parallel_tool_calls: false`` (Anthropic ``disable_parallel_tool_use``):
+    a provider that still returned several calls gets only its first one
+    passed on; the client runs it and the model plans the next step after."""
+    calls = (reply.message or {}).get("tool_calls")
+    if isinstance(calls, list) and len(calls) > 1:
+        reply.message = {**reply.message, "tool_calls": calls[:1]}
+
+
+def _to_responses_object(reply: Any, *, parallel_tool_calls: bool = True) -> dict[str, Any]:
     rid = f"resp-freellmpool-{reply.provider_id}"
-    output = []
-    if reply.text:
-        output.append(
-            {
-                "type": "message",
-                "id": f"msg-{reply.provider_id}",
-                "status": "completed",
-                "role": "assistant",
-                "content": [
-                    {
-                        "type": "output_text",
-                        "text": reply.text,
-                        "annotations": [],
-                    }
-                ],
-            }
-        )
-    output.extend(_responses_function_call_items(reply))
-    if not output:
-        output.append(
-            {
-                "type": "message",
-                "id": f"msg-{reply.provider_id}",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": "", "annotations": []}],
-            }
-        )
+    incomplete = _responses_incomplete(getattr(reply, "finish_reason", None))
+    status = "incomplete" if incomplete else "completed"
+    calls = _responses_function_call_items(reply)
+    # Text first, then calls; with neither, one empty text message keeps
+    # ``output`` non-empty for clients that read output[0].
+    output = [] if calls and not reply.text else [
+        _responses_text_item(f"msg-{reply.provider_id}", reply.text or "", status)
+    ]
+    output.extend(calls)
     return {
         "id": rid,
         "object": "response",
         "created_at": int(time.time()),
-        "status": "completed",
-        "completed_at": int(time.time()),
+        "status": status,
+        "completed_at": None if incomplete else int(time.time()),
         "error": None,
-        "incomplete_details": None,
+        "incomplete_details": incomplete,
         "instructions": None,
         "max_output_tokens": None,
         "model": f"{reply.provider_id}/{reply.model}",
         "output": output,
         "output_text": reply.text or "",  # string per the Responses schema (never null)
-        "parallel_tool_calls": True,
+        "parallel_tool_calls": parallel_tool_calls,
         "previous_response_id": None,
         "reasoning": {"effort": None, "summary": None},
         "store": False,
@@ -2847,12 +3055,12 @@ def _to_responses_object(reply) -> dict:
     }
 
 
-def _responses_sse_events(reply):
+def _responses_sse_events(reply: Any, *, parallel_tool_calls: bool = True) -> Iterator[Any]:
     """Yield Responses-API SSE blocks (typed events) for a finished reply."""
-    obj = _to_responses_object(reply)
+    obj = _to_responses_object(reply, parallel_tool_calls=parallel_tool_calls)
     sequence_number = 0
 
-    def event(name, payload):
+    def event(name: Any, payload: Any) -> Any:
         nonlocal sequence_number
         payload = {**payload, "sequence_number": sequence_number}
         sequence_number += 1
@@ -2980,7 +3188,8 @@ def _responses_sse_events(reply):
                 "item": item,
             },
         )
-    yield event("response.completed", {"type": "response.completed", "response": obj})
+    terminal = f"response.{obj['status']}"
+    yield event(terminal, {"type": terminal, "response": obj})
 
 
 def serve(
@@ -3012,9 +3221,10 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     Past the cap, new connections get a quick 503 and are dropped."""
 
     daemon_threads = True
+    pool: Any = None
     request_queue_size = _MAX_CONNECTIONS
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._slots = threading.BoundedSemaphore(_MAX_CONNECTIONS)
 
@@ -3026,7 +3236,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         finally:
             super().server_close()
 
-    def process_request(self, request, client_address):
+    def process_request(self, request: Any, client_address: Any) -> None:
         # A client can receive its response just before the worker's ``finally``
         # releases its slot. Give that normal rollover a short grace period so a
         # pool exactly at the advertised cap does not spuriously reject the next
@@ -3048,7 +3258,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
             self._slots.release()
             raise
 
-    def process_request_thread(self, request, client_address):
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
         try:
             super().process_request_thread(request, client_address)
         finally:

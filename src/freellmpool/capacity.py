@@ -12,6 +12,7 @@ from datetime import date
 
 from .config import configured_providers, effective_env, load_catalog
 from .key_inventory import KeyRecord, records_by_provider
+from .mode import provider_headroom_rows
 from .models import Provider
 from .quota import QuotaStore
 
@@ -91,8 +92,10 @@ def _provider_capacity(
 ) -> ProviderCapacity:
     configured = provider.id in configured_ids
     enabled_models = sum(1 for m in provider.models if m.enabled)
-    used_today = sum(int(v) for k, v in snap.items() if k.startswith(f"{provider.id}::"))
-    quota_hint = sum(m.rpd for m in provider.models if m.enabled and m.rpd > 0)
+    # A shared account cap counts once; independent model caps each keep their own.
+    headroom = provider_headroom_rows([provider], snap)[0]
+    used_today = headroom.used
+    quota_hint = headroom.limit
     expires_at = _soonest_expiry(inventory)
 
     if enabled_models == 0:
@@ -106,10 +109,10 @@ def _provider_capacity(
             reason = "missing extra environment values"
         else:
             reason = "not configured"
-    elif quota_hint > 0 and used_today >= quota_hint:
+    elif headroom.remaining == 0:
         status = "exhausted"
         reason = "daily quota hint reached"
-    elif quota_hint > 0 and used_today >= quota_hint * 0.8:
+    elif headroom.remaining is not None and headroom.remaining <= quota_hint * 0.2:
         status = "low_quota"
         reason = "usage is above 80% of daily quota hint"
     elif expires_at and _is_expired_or_today(expires_at):

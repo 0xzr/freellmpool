@@ -253,3 +253,193 @@ def test_proxy_messages_tool_use(providers, env, quota):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_tool_result_precedes_follow_up_text_in_the_same_user_turn():
+    from freellmpool.anthropic_shim import request_to_chat
+
+    chat = request_to_chat(
+        {
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "t1", "name": "w", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "sunny"},
+                        {"type": "text", "text": "and tomorrow?"},
+                    ],
+                },
+            ]
+        }
+    )
+    roles = [m["role"] for m in chat["messages"]]
+    assert roles == ["user", "assistant", "tool", "user"]
+    assert chat["messages"][2]["tool_call_id"] == "t1"
+
+
+def test_image_blocks_are_kept_and_mark_the_request_as_vision():
+    from freellmpool.anthropic_shim import request_to_chat
+    from freellmpool.conformance import FEATURE_VISION, required_features
+
+    chat = request_to_chat(
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+                        },
+                        {"type": "text", "text": "describe this"},
+                    ],
+                }
+            ]
+        }
+    )
+    (message,) = chat["messages"]
+    assert message["content"] == [
+        {"type": "text", "text": "describe this"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+    ]
+    assert FEATURE_VISION in required_features(chat["messages"])
+
+
+def test_tool_result_images_are_kept_after_the_tool_results():
+    from freellmpool.anthropic_shim import request_to_chat
+    from freellmpool.conformance import FEATURE_VISION, required_features
+
+    chat = request_to_chat(
+        {
+            "messages": [
+                {"role": "user", "content": "take a screenshot"},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "t1", "name": "shot", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "content": [
+                                {
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "image/png",
+                                        "data": "AAAA",
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                },
+            ]
+        }
+    )
+    roles = [m["role"] for m in chat["messages"]]
+    assert roles == ["user", "assistant", "tool", "user"]
+    tool, follow_up = chat["messages"][2], chat["messages"][3]
+    assert tool["tool_call_id"] == "t1"
+    assert "image" in tool["content"]
+    assert follow_up["content"] == [
+        {"type": "text", "text": "Images returned by tool call t1:"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+    ]
+    assert FEATURE_VISION in required_features(chat["messages"])
+
+
+def test_tool_result_text_is_unchanged_without_images():
+    from freellmpool.anthropic_shim import request_to_chat
+
+    chat = request_to_chat(
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "content": [{"type": "text", "text": "42"}],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    assert chat["messages"] == [{"role": "tool", "tool_call_id": "t1", "content": "42"}]
+
+
+@pytest.mark.parametrize("route", ["/v1/messages", "/v1/messages/count_tokens"])
+def test_unsupported_image_source_is_a_400_not_a_silent_drop(providers, env, quota, route):
+    from freellmpool.proxy import serve
+
+    pool = Pool(
+        providers, quota=quota, env=env, post=make_post({}), stream_post=make_stream_post({})
+    )
+    httpd = serve(pool, host="127.0.0.1", port=0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            _post(
+                base + route,
+                {
+                    "model": "claude-x",
+                    "max_tokens": 20,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image", "source": {"type": "file", "file_id": "file_1"}},
+                                {"type": "text", "text": "what is this?"},
+                            ],
+                        }
+                    ],
+                },
+            )
+        status, body = exc_info.value.code, json.load(exc_info.value)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert status == 400
+    assert body["type"] == "error"
+    assert "image source" in body["error"]["message"]
+
+
+def _image_block(data):
+    return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}
+
+
+def test_parallel_tool_result_images_keep_their_call():
+    from freellmpool.anthropic_shim import request_to_chat
+
+    def results(a_images, b_images):
+        chat = request_to_chat(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "a", "content": a_images},
+                            {"type": "tool_result", "tool_use_id": "b", "content": b_images},
+                        ],
+                    }
+                ]
+            }
+        )
+        return chat["messages"]
+
+    one_two = results([_image_block("1"), _image_block("2")], [_image_block("3")])
+    one = results([_image_block("1")], [_image_block("2"), _image_block("3")])
+    assert one_two != one
+    labels = [p["text"] for p in one_two[-1]["content"] if p["type"] == "text"]
+    assert labels == ["Images returned by tool call a:", "Images returned by tool call b:"]
+    assert "2 image(s)" in one_two[0]["content"] and "1 image(s)" in one_two[1]["content"]

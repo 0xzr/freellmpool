@@ -9,6 +9,7 @@ from freellmpool.config import (
     known_aliases,
     load_catalog,
     load_embedders,
+    load_transcribers,
     resolve_alias,
 )
 
@@ -64,28 +65,27 @@ def test_packaged_catalog_reflects_july_live_model_audit():
         "cloudflare": {"@cf/qwen/qwen3.8-27b"},
         "cohere": {"command-a-translate-08-2025"},
         "huggingface": {
-            "CohereLabs/aya-expanse-32b",
-            "CohereLabs/aya-vision-32b",
             "CohereLabs/c4ai-command-a-03-2025",
             "CohereLabs/c4ai-command-r-08-2024",
-            "CohereLabs/command-a-reasoning-08-2025",
             "MiniMaxAI/MiniMax-M2.7",
             "MiniMaxAI/MiniMax-M3",
             "Qwen/Qwen3.6-27B",
             "Qwen/Qwen3.6-35B-A3B",
-            "XiaomiMiMo/MiMo-V2.5-Pro",
             "google/gemma-4-31B-it",
             "moonshotai/Kimi-K2.7-Code",
             "zai-org/GLM-5.2",
         },
-        "kilo": {
-            "nvidia/nemotron-3-ultra-550b-a55b:free",
-            "poolside/laguna-xs-2.1:free",
-        },
-        "openrouter": {"poolside/laguna-xs-2.1:free"},
+        "kilo": {"nvidia/nemotron-3-ultra-550b-a55b:free"},
     }
     expected_disabled = {
         "cloudflare": {"@cf/meta-llama/llama-2-7b-chat-hf-lora"},
+        "huggingface": {
+            "CohereLabs/aya-expanse-32b",
+            "CohereLabs/aya-vision-32b",
+            "CohereLabs/command-a-reasoning-08-2025",
+            "XiaomiMiMo/MiMo-V2.5-Pro",
+        },
+        "kilo": {"poolside/laguna-xs-2.1:free"},
         "llm7": {
             "qwen3-235b",
             "mistral-small-3.2",
@@ -106,6 +106,7 @@ def test_packaged_catalog_reflects_july_live_model_audit():
             "liquid/lfm-2.5-1.2b-thinking:free",
             "openai/gpt-oss-120b:free",
             "openrouter/owl-alpha",
+            "poolside/laguna-xs-2.1:free",
         },
         "ovh": {"Llama-3.1-8B-Instruct"},
     }
@@ -233,7 +234,8 @@ def test_packaged_catalog_retires_gemini_2_and_uses_live_verified_llm7_selectors
     gemini = providers["gemini"]
     assert not gemini.model("gemini-2.0-flash").enabled
     assert not gemini.model("gemini-2.0-flash-lite").enabled
-    assert gemini.model("gemini-2.5-flash").enabled
+    # Doc-based 2026-12-15: the 2026-12-01 shutdown date has passed.
+    assert not gemini.model("gemini-2.5-flash").enabled
     current_unverified = {
         "gemini-3.1-flash-lite",
         "gemini-3.5-flash",
@@ -334,16 +336,18 @@ def test_packaged_catalog_reflects_august_29_upstream_reconciliation():
     )
 
     kilo = providers["kilo"]
-    kilo_verified = {
-        "dots-studio/dots-3-note-preview:free",
-        "liquid/lfm-2.5-2.6b:free",
-        "nvidia/nemotron-3.5-lightning:free",
-        "poolside/laguna-s-2.1:free",
-    }
+    kilo_verified = {"nvidia/nemotron-3.5-lightning:free"}
     assert all(
         kilo.model(name) and kilo.model(name).enabled and kilo.model(name).auto
         for name in kilo_verified
     )
+    # Retired on Kilo after 2026-08-29; see the 2026-12-15 refresh.
+    kilo_retired = {
+        "dots-studio/dots-3-note-preview:free",
+        "liquid/lfm-2.5-2.6b:free",
+        "poolside/laguna-s-2.1:free",
+    }
+    assert all(kilo.model(name) and not kilo.model(name).enabled for name in kilo_retired)
     assert_disabled_pins(
         "kilo",
         {
@@ -396,7 +400,9 @@ def test_packaged_catalog_reflects_august_29_upstream_reconciliation():
     }
     for name in mistral_pin_only:
         model = providers["mistral"].model(name)
-        assert model is not None and model.enabled and not model.auto
+        # Pin-only on 2026-08-29; the 2026-12-15 refresh disabled every Mistral route
+        # because free mode no longer includes API usage.
+        assert model is not None and not model.enabled and not model.auto
 
     assert_disabled_pins(
         "ollama",
@@ -612,23 +618,16 @@ def test_packaged_catalog_reflects_october_7_local_refresh():
             assert not model(provider_id, name).enabled, f"{provider_id}/{name}"
 
     # Three repeat non-empty completions; all canaries within 15 s.
+    # Routes the 2026-12-15 refresh later retired are asserted there instead.
     automatic = {
-        "kilo": {"inclusionai/ling-3.0-flash-sante:free"},
-        "nvidia": {"nvidia/nemotron-3.5-lightning-30b-a3b", "z-ai/glm-5.3"},
-        "openrouter": {
-            "apodex/apodex-1.1-mini:free",
-            "dots-studio/dots-3-note-preview:free",
-            "inclusionai/ling-3.0-flash-sante:free",
-            "nvidia/nemotron-3.5-lightning:free",
-        },
+        "nvidia": {"nvidia/nemotron-3.5-lightning-30b-a3b"},
+        "openrouter": {"nvidia/nemotron-3.5-lightning:free"},
     }
     # Three repeat non-empty completions, kept out of automatic fan-out because
     # canaries were slow or the provider keeps one automatic selector.
     pin_only = {
         "llm7": {"gpt-oss:20b"},
-        "nvidia": {"google/gemma-4-31b-it", "moonshotai/kimi-k3"},
         "ovh": {"Qwen3.8-27B"},
-        "pollinations": {"ovh-reasoning"},
     }
     for provider_id, names in automatic.items():
         for name in names:
@@ -638,6 +637,137 @@ def test_packaged_catalog_reflects_october_7_local_refresh():
         for name in names:
             route = model(provider_id, name)
             assert route.enabled and not route.auto, f"{provider_id}/{name}"
+
+
+def test_packaged_catalog_reflects_december_15_local_refresh():
+    """Dispositions from docs/MODEL_ACTIVITY_AUDIT_2026-12-15.md."""
+    providers = {provider.id: provider for provider in load_catalog()}
+
+    def model(provider_id: str, name: str):
+        found = providers[provider_id].model(name)
+        assert found is not None, f"missing {provider_id}/{name}"
+        return found
+
+    # Same definitive failure (404/410, invalid model, or an official shutdown) in
+    # two or more passes.
+    retired = {
+        "cloudflare": {
+            "@cf/google/gemma-2b-it-lora",
+            "@cf/deepseek-ai/deepseek-r1-distill-qwen-32b",
+            "@cf/meta/llama-3.1-8b-instruct-fp8",
+            "@cf/meta/llama-3.2-1b-instruct",
+            "@cf/nvidia/nemotron-3-120b-a12b",
+            "@cf/qwen/qwen3-30b-a3b-fp8",
+            "@cf/google/gemma-7b-it-lora",
+            "@cf/qwen/qwq-32b",
+        },
+        "gemini": {"gemini-2.5-flash"},
+        "huggingface": {
+            "Qwen/Qwen3.5-122B-A10B",
+            "Qwen/Qwen3-4B-Instruct-2507",
+            "deepseek-ai/DeepSeek-R1",
+            "CohereLabs/aya-vision-32b",
+            "CohereLabs/aya-expanse-32b",
+            "CohereLabs/command-a-reasoning-08-2025",
+            "XiaomiMiMo/MiMo-V2.5-Pro",
+        },
+        "kilo": {
+            "stepfun/step-3.7-flash:free",
+            "nvidia/nemotron-3-super-120b-a12b:free",
+            "cohere/north-mini-code:free",
+            "dots-studio/dots-3-note-preview:free",
+            "liquid/lfm-2.5-2.6b:free",
+            "poolside/laguna-s-2.1:free",
+            "inclusionai/ling-3.0-flash-sante:free",
+            "poolside/laguna-xs-2.1:free",
+        },
+        "llm7": {"codestral-latest"},
+        "nvidia": {
+            "nvidia/nemotron-3-super-120b-a12b",
+            "google/gemma-4-31b-it",
+            "meta/llama-3.2-11b-vision-instruct",
+            "meta/llama-3.2-90b-vision-instruct",
+            "openai/gpt-oss-20b",
+            "moonshotai/kimi-k3",
+            "z-ai/glm-5.3",
+        },
+        "ollama": {"nemotron-3-nano:30b"},
+        "openrouter": {
+            "poolside/laguna-xs-2.1:free",
+            "nvidia/nemotron-3-super-120b-a12b:free",
+            "cohere/north-mini-code:free",
+            "dots-studio/dots-3-note-preview:free",
+            "apodex/apodex-1.1-mini:free",
+            "inclusionai/ling-3.0-flash-sante:free",
+        },
+        "ovh": {
+            "Mistral-Nemo-Instruct-2407",
+            "Mistral-7B-Instruct-v0.3",
+            "Qwen3-Coder-30B-A3B-Instruct",
+        },
+        "pollinations": {"openai-fast", "openai", "gpt-oss", "ovh-reasoning"},
+    }
+    for provider_id, names in retired.items():
+        for name in names:
+            assert not model(provider_id, name).enabled, f"{provider_id}/{name}"
+
+    # Mistral free mode has no API usage (HTTP 402), so no Mistral capability stays on.
+    assert not any(route.enabled for route in providers["mistral"].models)
+    mistral_embedders = {p.id: p for p in load_embedders()}["mistral"]
+    mistral_transcribers = {p.id: p for p in load_transcribers()}["mistral"]
+    assert not any(route.enabled for route in mistral_embedders.models)
+    assert not any(route.enabled for route in mistral_transcribers.models)
+
+    # Three repeat non-empty completions, all within 15 s: automatic.
+    automatic = {
+        "kilo": {
+            "meta/muse-ember-1.1:free",
+            "nvidia/nemotron-3.5-super-vl:free",
+            "recursive/flint-v1.1:free",
+        },
+        "openrouter": {
+            "meta/muse-ember-1.1:free",
+            "nvidia/nemotron-3.5-super-vl:free",
+            "recursive/flint-v1.1:free",
+        },
+    }
+    # Three repeat non-empty completions, kept pin-only (specialist, alpha, tiny, or an
+    # alias of an existing automatic route).
+    pin_only = {
+        "cloudflare": {"@cf/daily-co/phonellm-mini-alpha-2"},
+        "cohere": {"north-mini-code-1.0", "north-small-translate-1.0"},
+        "openrouter": {"liquid/lfm-3-1.7b:free"},
+    }
+    for provider_id, names in automatic.items():
+        for name in names:
+            route = model(provider_id, name)
+            assert route.enabled and route.auto, f"{provider_id}/{name}"
+    for provider_id, names in pin_only.items():
+        for name in names:
+            route = model(provider_id, name)
+            assert route.enabled and not route.auto, f"{provider_id}/{name}"
+
+    # Listed free but not yet at three canaries (or doc-based only): disabled pins.
+    disabled_pins = {
+        "gemini": {"gemini-4-hydrogen", "gemini-3.8-flash"},
+        "ovh": {
+            "DeepSeek-V4.1-Flash-1017",
+            "gemma-4-26b-a4b",
+            "qwen3.6-35b-a3b",
+            "laguna-xs-2.1",
+            "nemotron3-nano-30b",
+            "nemotron3-omni-30b",
+            "qwen3-vl-30b-a3b",
+        },
+        "zhipu": {"glm-4.6v-flash"},
+    }
+    for provider_id, names in disabled_pins.items():
+        for name in names:
+            route = model(provider_id, name)
+            assert not route.enabled and not route.auto, f"{provider_id}/{name}"
+
+    # OpenRouter's free cap is 50 requests/day without purchased credit.
+    assert all(route.rpd in (0, 50) for route in providers["openrouter"].models)
 
 
 def test_pollinations_catalog_matches_live_chat_selectors():
@@ -651,9 +781,10 @@ def test_pollinations_catalog_matches_live_chat_selectors():
         "gpt-oss-20b",
         "ovh-reasoning",
     }
-    assert models["gpt-oss"].enabled is True
+    # Disabled 2026-12-15: the legacy endpoint returns HTTP 400 for every selector.
+    assert models["gpt-oss"].enabled is False
     assert models["gpt-oss-20b"].enabled is False
-    assert models["ovh-reasoning"].enabled is True
+    assert models["ovh-reasoning"].enabled is False
     assert models["openai-fast"].auto is True
     assert models["openai"].auto is False
     assert models["gpt-oss"].auto is False
@@ -746,6 +877,88 @@ def test_split_provider_model_guards_against_slash_model_names():
     # no slash, or no provider set → unchanged
     assert split_provider_model("gpt-4o-mini", pids) == (None, "gpt-4o-mini")
     assert split_provider_model("groq/x", None) == (None, "groq/x")
+
+
+def test_resolve_model_selection_keeps_a_model_literal_on_a_named_provider():
+    from freellmpool.config import resolve_model_selection
+
+    pids = {"requesty", "nvidia", "kilo", "openrouter", "cerebras"}
+    # A named provider takes the model literally: no prefix split, no alias.
+    assert resolve_model_selection("nvidia/muse-glimmer-30b", ["requesty"], pids, {}) == (
+        ["requesty"],
+        "nvidia/muse-glimmer-30b",
+    )
+    assert resolve_model_selection("openrouter/free", ["kilo"], pids, {}) == (
+        ["kilo"],
+        "openrouter/free",
+    )
+    assert resolve_model_selection("gpt-oss-120b", ["cerebras"], pids, {}) == (
+        ["cerebras"],
+        "gpt-oss-120b",
+    )
+    assert resolve_model_selection("auto", ["cerebras"], pids, {}) == (["cerebras"], None)
+    # A model on its own may carry a provider prefix or be an alias.
+    assert resolve_model_selection("nvidia/muse-glimmer-30b", None, pids, {}) == (
+        ["nvidia"],
+        "muse-glimmer-30b",
+    )
+    assert resolve_model_selection("gpt-4o-mini", None, pids, {}) == (None, None)
+    assert resolve_model_selection(
+        "big", None, pids, {"FREELLMPOOL_ALIAS_BIG": "cerebras/gpt-oss-120b"}
+    ) == (["cerebras"], "gpt-oss-120b")
+    assert resolve_model_selection("Qwen/Qwen3-Coder", None, pids, {}) == (None, "Qwen/Qwen3-Coder")
+    assert resolve_model_selection(None, None, pids, {}) == (None, None)
+
+
+def test_resolve_model_selection_keeps_a_model_name_that_starts_with_its_provider_id():
+    """NVIDIA names its own models ``nvidia/...``; given the catalog, the bare
+    name selects that model instead of a model called ``llama-...`` on NVIDIA."""
+    from freellmpool.config import resolve_model_selection
+    from freellmpool.models import Model, Provider
+
+    def provider(pid, *names):
+        return Provider(
+            id=pid,
+            label=pid,
+            adapter="openai",
+            base_url=f"https://{pid}.test/v1",
+            auth="none",
+            models=tuple(Model(n) for n in names),
+        )
+
+    catalog = [
+        provider("nvidia", "nvidia/llama-3.1-nemotron-nano-8b-v1", "meta/llama-3.3-70b-instruct"),
+        provider("groq", "llama-3.1-8b-instant"),
+    ]
+    pids = {p.id for p in catalog}
+    bare = "nvidia/llama-3.1-nemotron-nano-8b-v1"
+    assert resolve_model_selection(bare, None, pids, {}, catalog=catalog) == (None, bare)
+    assert resolve_model_selection(f"nvidia/{bare}", None, pids, {}, catalog=catalog) == (
+        ["nvidia"],
+        bare,
+    )
+    assert resolve_model_selection(
+        "nvidia/meta/llama-3.3-70b-instruct", None, pids, {}, catalog=catalog
+    ) == (["nvidia"], "meta/llama-3.3-70b-instruct")
+    assert resolve_model_selection(
+        "groq/llama-3.1-8b-instant", None, pids, {}, catalog=catalog
+    ) == (["groq"], "llama-3.1-8b-instant")
+    # a catalog model whose name looks like a frontier name is not rerouted to auto
+    catalog.append(provider("ovh", "gpt-oss-120b"))
+    pids.add("ovh")
+    assert resolve_model_selection("gpt-oss-120b", None, pids, {}, catalog=catalog) == (
+        None,
+        "gpt-oss-120b",
+    )
+    assert resolve_model_selection("gpt-4o-mini", None, pids, {}, catalog=catalog) == (None, None)
+    assert resolve_model_selection(
+        "gpt-oss-120b", None, pids, {"FREELLMPOOL_ALIAS_GPT_OSS_120B": "groq"}, catalog=catalog
+    ) == (["groq"], None)  # an explicit user alias still wins
+    # without the catalog the old split stays (callers that only know ids)
+    assert resolve_model_selection(bare, None, pids, {}) == (
+        ["nvidia"],
+        "llama-3.1-nemotron-nano-8b-v1",
+    )
 
 
 def test_custom_provider_rejects_unsafe_environment_variable_names():
@@ -859,3 +1072,23 @@ def test_catalog_cache_invalidates_on_local_opt_in_and_same_size_replace(
     path.write_text(second)
     os.utime(path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
     assert load_catalog(path)[0].models[0].name == "model-b"
+
+
+def test_resolve_model_selection_turns_a_provider_only_alias_into_a_provider_filter(tmp_path):
+    from freellmpool.config import resolve_model_selection
+
+    pids = {"llm7", "groq", "cerebras"}
+    # `[aliases] quick = "llm7"` (config.toml.example) means any model on llm7, as in
+    # the proxy, not a model named "llm7".
+    env = {"FREELLMPOOL_ALIAS_QUICK": "llm7"}
+    assert resolve_model_selection("quick", None, pids, env) == (["llm7"], None)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[aliases]\nquick = "llm7"\n')
+    assert resolve_model_selection("quick", None, pids, {"FREELLMPOOL_CONFIG_FILE": str(cfg)}) == (
+        ["llm7"],
+        None,
+    )
+    # A bare provider id means the same as in the proxy.
+    assert resolve_model_selection("groq", None, pids, {}) == (["groq"], None)
+    # A model paired with an explicitly named provider is still used literally.
+    assert resolve_model_selection("quick", ["groq"], pids, env) == (["groq"], "quick")

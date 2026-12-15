@@ -302,3 +302,178 @@ def test_immediate_quota_at_fork_registry_does_not_retain_store(tmp_path):
     gc.collect()
 
     assert reference() is None
+
+
+def test_non_object_quota_file_is_treated_as_empty(tmp_path):
+    from freellmpool.quota import QuotaStore
+
+    path = tmp_path / "quota.json"
+    path.write_text("[1, 2, 3]", encoding="utf-8")
+    store = QuotaStore(path=path)
+    assert store.used("p", "m") == 0
+
+
+def test_oversized_integer_quota_file_is_treated_as_empty(tmp_path):
+    from freellmpool.quota import QuotaStore
+
+    path = tmp_path / "quota.json"
+    path.write_text("1" * 4301, encoding="utf-8")
+    store = QuotaStore(path=path)
+    assert store.used("p", "m") == 0
+    assert store.snapshot() == {}
+
+
+def test_non_object_day_bucket_is_reset(tmp_path):
+    import json
+
+    from freellmpool.quota import QuotaStore, _utc_day
+
+    path = tmp_path / "quota.json"
+    store = QuotaStore(path=path)
+    path.write_text(json.dumps({_utc_day(store._clock()): ["bad"]}), encoding="utf-8")
+    store = QuotaStore(path=path)
+    assert store.used("p", "m") == 0
+
+
+def test_batched_flush_repairs_non_object_day_bucket(tmp_path):
+    import json
+
+    from freellmpool.quota import QuotaStore, _utc_day
+
+    path = tmp_path / "quota.json"
+    store = QuotaStore(path=path, flush_every=3)
+    day = _utc_day(store._clock())
+    path.write_text(json.dumps({day: ["bad"]}), encoding="utf-8")
+    store = QuotaStore(path=path, flush_every=3)
+    for _ in range(3):
+        store.record("p", "m")
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved[day] == {store._key("p", "m"): 3}
+
+
+def test_snapshot_treats_non_object_day_bucket_as_empty(tmp_path):
+    import json
+
+    from freellmpool.quota import QuotaStore, _utc_day
+
+    path = tmp_path / "quota.json"
+    store = QuotaStore(path=path)
+    path.write_text(json.dumps({_utc_day(store._clock()): ["bad"]}), encoding="utf-8")
+    store = QuotaStore(path=path)
+    assert store.snapshot() == {}
+
+
+@pytest.mark.parametrize("bad", ["x", None, [1], {"a": 1}, float("-inf"), float("nan")])
+def test_non_numeric_counter_values_are_treated_as_zero(tmp_path, bad):
+    import json
+
+    from freellmpool.quota import QuotaStore, _utc_day
+
+    path = tmp_path / "quota.json"
+    store = QuotaStore(path=path)
+    day = _utc_day(store._clock())
+    key = store._key("p", "m")
+    path.write_text(json.dumps({day: {key: bad, "other::m": 5}}), encoding="utf-8")
+    store = QuotaStore(path=path, flush_every=100)
+    assert store.used("p", "m") == 0
+    assert store.record("p", "m") == 1
+    snap = store.snapshot()
+    assert snap[key] == 1
+    assert snap["other::m"] == 5
+    assert all(isinstance(v, int) for v in snap.values())
+
+
+def test_positive_infinite_counter_reads_as_exhausted(tmp_path):
+    import json
+
+    from freellmpool.quota import QuotaStore, _utc_day
+
+    path = tmp_path / "quota.json"
+    store = QuotaStore(path=path)
+    day = _utc_day(store._clock())
+    key = store._key("p", "m")
+    path.write_text(json.dumps({day: {key: float("inf")}}), encoding="utf-8")
+    store = QuotaStore(path=path)
+    assert store.over_budget("p", "m", rpd=1000)
+    assert store.used("p", "m") > 10**15
+
+
+def test_snapshot_is_not_changed_by_later_recordings(tmp_path):
+    store = QuotaStore(
+        path=tmp_path / "q.json",
+        clock=lambda: datetime(2026, 6, 2, 12, 0, tzinfo=UTC),
+        flush_every=10,
+        flush_interval=3600,
+    )
+    store.record("groq", "m")
+    snapshot = store.snapshot()
+
+    store.record("cerebras", "n")
+    store.record("groq", "m")
+
+    assert snapshot == {"groq::m": 1}
+    assert store.snapshot() == {"groq::m": 2, "cerebras::n": 1}
+
+
+def test_quota_directory_failure_does_not_fail_a_completed_request(tmp_path, monkeypatch):
+    from helpers import make_post
+
+    from freellmpool.models import Model, Provider
+    from freellmpool.router import Pool
+
+    path = tmp_path / "state" / "q.json"
+    store = QuotaStore(
+        path=path,
+        clock=lambda: datetime(2026, 6, 2, 12, 0, tzinfo=UTC),
+        flush_every=1,
+        flush_interval=3600,
+    )
+    provider = Provider(
+        id="x",
+        label="X",
+        adapter="openai",
+        base_url="https://x.test/v1",
+        key_env="X_KEY",
+        models=(Model("m"),),
+    )
+    pool = Pool([provider], quota=store, env={"X_KEY": "k"}, post=make_post({}))
+    real_mkdir = Path.mkdir
+
+    def refuse_state_dir(self, *args, **kwargs):
+        if self == path.parent:
+            raise PermissionError(13, "Permission denied")
+        return real_mkdir(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "mkdir", refuse_state_dir)
+        reply = pool.chat([{"role": "user", "content": "hi"}])
+
+    assert reply.text == "ok"
+    assert not path.exists()
+    assert store.used("x", "m") == 1
+    store.flush()  # what the retry timer runs once the directory can be made
+    assert QuotaStore(path=path, clock=store._clock).used("x", "m") == 1
+
+
+def test_quota_lock_that_cannot_be_opened_defers_the_write(tmp_path, monkeypatch):
+    import freellmpool.quota as quota_module
+
+    if quota_module.fcntl is None:
+        pytest.skip("cross-process file locking is unavailable")
+    path = tmp_path / "q.json"
+    clock = lambda: datetime(2026, 6, 2, 12, 0, tzinfo=UTC)  # noqa: E731
+    store = QuotaStore(path=path, clock=clock, flush_every=1, flush_interval=3600)
+    store.record("groq", "m")
+
+    def refuse_lock(file, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(file))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(quota_module, "open", refuse_lock, raising=False)
+        assert store.record("groq", "m") == 2
+
+    # No unlocked read-modify-write happened; the increment waits for the lock.
+    assert QuotaStore(path=path, clock=clock).used("groq", "m") == 1
+    assert store._flush_timer is not None
+    store.flush()
+    assert QuotaStore(path=path, clock=clock).used("groq", "m") == 2

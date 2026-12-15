@@ -18,6 +18,7 @@ import time
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
+from typing import Any, cast
 
 
 def default_cache_path() -> Path:
@@ -33,6 +34,9 @@ def default_max_entries() -> int:
     except ValueError:
         return 10000
 
+
+# 2: 0.14.0 stopped caching cut-off replies and tightened tool/JSON checks.
+_ENTRY_VERSION = 2
 
 class Cache:
     def __init__(
@@ -51,8 +55,7 @@ class Cache:
         # so every call must also close() it (via contextlib.closing) or it leaks a
         # file handle until GC. `, con` keeps the transaction-commit behavior.
         with closing(self._conn()) as con, con:
-            con.execute("PRAGMA journal_mode=WAL")
-            con.execute("PRAGMA busy_timeout=5000")
+            con.execute("PRAGMA journal_mode=WAL")  # _conn() sets busy_timeout
             con.execute(
                 "CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT, created REAL)"
             )
@@ -65,21 +68,24 @@ class Cache:
 
     @staticmethod
     def make_key(
-        messages,
-        model,
-        providers,
-        max_tokens,
-        temperature,
-        tools,
-        tool_choice=None,
-        routing=None,
-        response_format=None,
-        protocol=None,
-        task=None,
+        messages: Any,
+        model: Any,
+        providers: Any,
+        max_tokens: Any,
+        temperature: Any,
+        tools: Any,
+        tool_choice: Any = None,
+        routing: Any = None,
+        response_format: Any = None,
+        protocol: Any = None,
+        task: Any = None,
     ) -> str | None:
         try:
             payload = json.dumps(
                 {
+                    # Bump when stored replies or the checks a reply must pass
+                    # change, so entries written by an older version never hit.
+                    "version": _ENTRY_VERSION,
                     "messages": messages,
                     "model": model,
                     "providers": sorted(providers) if providers else None,
@@ -104,7 +110,7 @@ class Cache:
             return None
         return hashlib.sha256(payload.encode()).hexdigest()
 
-    def get(self, key: str | None) -> dict | None:
+    def get(self, key: str | None) -> dict[str, Any] | None:
         if not key:
             return None
         cutoff = self._clock() - self.ttl
@@ -118,11 +124,11 @@ class Cache:
         if not row or row[1] < cutoff:
             return None
         try:
-            return json.loads(row[0])
+            return cast(dict[str, Any], json.loads(row[0]))
         except (json.JSONDecodeError, ValueError):
             return None
 
-    def put(self, key: str | None, value: dict) -> None:
+    def put(self, key: str | None, value: dict[str, Any]) -> None:
         if not key:
             return
         try:

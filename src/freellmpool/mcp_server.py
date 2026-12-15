@@ -36,10 +36,11 @@ import logging
 import sys
 import threading
 import time
+from typing import Any
 
 from .battle import render_battle_markdown, run_battle
-from .config import resolve_alias, split_provider_model
-from .mode import current_mode, render_quota_wise_status
+from .config import resolve_model_selection
+from .mode import current_mode, provider_headroom_rows, render_quota_wise_status
 from .panel import (
     MAX_PANEL_COUNT,
     clamp_max_tokens,
@@ -48,12 +49,10 @@ from .panel import (
     run_panel,
 )
 from .recipes import (
-    MissingRecipeInputError,
-    MissingRecipeVariableError,
     RecipeError,
-    UnknownRecipeError,
     collect_recipe_input,
     get_recipe,
+    project_root,
 )
 from .roles import format_roles, valid_roles
 from .router import Pool
@@ -71,9 +70,11 @@ from .task_quality import (
     task_evidence_table,
     task_resolution,
 )
-from .tokenmax import HARD_CAP, RAINBOW_BANNER, fan_out, select_targets
+from .tokenmax import HARD_CAP, RAINBOW_BANNER, fan_out, max_models_field, select_targets
 
-_DEFAULT_PROTOCOL = "2025-06-18"
+# MCP protocol revisions this server speaks, newest first. `initialize` answers with
+# the client's requested revision when it is one of these, otherwise the newest.
+_SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _MAX_PANEL = MAX_PANEL_COUNT
 _log = logging.getLogger(__name__)
 
@@ -113,7 +114,7 @@ TOOLS = [
                 "system": {"type": "string", "description": "Optional system instruction."},
                 "model": {
                     "type": "string",
-                    "description": "Optional model name or provider/model (e.g. groq/llama-3.3-70b-versatile). Default: auto.",
+                    "description": "Optional model name or provider/model (e.g. groq/llama-3.3-70b-versatile). With 'provider' set, the model is used exactly as given on that provider. Default: auto.",
                 },
                 "provider": {
                     "type": "string",
@@ -270,7 +271,11 @@ TOOLS = [
                 },
                 "path": {
                     "type": "string",
-                    "description": "Optional glob for path-input recipes (e.g. `repo-summary --path 'src/**/*.py'`).",
+                    "description": (
+                        "Optional glob for path-input recipes (e.g. `repo-summary --path 'src/**/*.py'`). "
+                        "Relative to the project root (FREELLMPOOL_PROJECT_ROOT or the server's working "
+                        "directory); files outside it and credential files are never read."
+                    ),
                 },
                 "input": {
                     "type": "string",
@@ -428,24 +433,24 @@ TOOLS = [
 ]
 
 
-def _result(mid, result: dict) -> dict:
+def _result(mid: Any, result: dict[str, Any]) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": mid, "result": result}
 
 
-def _error(mid, code: int, message: str) -> dict:
+def _error(mid: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
 
 
-def _text(text: str, is_error: bool = False) -> dict:
+def _text(text: str, is_error: bool = False) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
 
-def _routing_arg(value) -> str | None:
+def _routing_arg(value: Any) -> str | None:
     """Map the tool's routing arg to a pool routing override (auto/unknown -> None)."""
     return routing_override(value)
 
 
-def _messages(system, prompt: str) -> list[dict[str, str]]:
+def _messages(system: Any, prompt: str) -> list[dict[str, str]]:
     msgs: list[dict[str, str]] = []
     if isinstance(system, str) and system.strip():
         msgs.append({"role": "system", "content": system})
@@ -453,38 +458,30 @@ def _messages(system, prompt: str) -> list[dict[str, str]]:
     return msgs
 
 
-def _clamp_int(value, default: int, lo: int, hi: int) -> int:
+def _clamp_int(value: Any, default: int, lo: int, hi: int) -> int:
     try:
         return max(lo, min(hi, int(value)))
     except (TypeError, ValueError):
         return default
 
 
-def _max_tokens(value, default: int) -> int:
+def _max_tokens(value: Any, default: int) -> int:
     return _clamp_int(value, default, 1, 8192)
 
 
-def _resolve_model(model, env, provider_ids=None) -> tuple[list[str] | None, str | None]:
-    """Resolve a model arg to (providers, model) filters, honoring aliases. Only splits a
-    ``provider/model`` prefix when it's a real provider id, so slash-bearing model names
-    (HF / OpenRouter / Kilo ids) aren't mis-split."""
-    if not (isinstance(model, str) and model):
-        return None, None
-    model = resolve_alias(model, env)
-    if model == "auto":
-        return None, None
-    return split_provider_model(model, provider_ids)
-
-
-def _call_tool(pool: Pool, params: dict, notify=None) -> dict:
+def _call_tool(pool: Pool, params: dict[str, Any], notify: Any = None) -> dict[str, Any]:
     name = params.get("name")
-    args = params.get("arguments") or {}
+    args = params.get("arguments")
+    if args is None:
+        args = {}
+    # A target or routing choice of the wrong type must not quietly become automatic routing.
+    for key in ("model", "provider", "routing"):
+        if args.get(key) is not None and not isinstance(args[key], str):
+            return _text(f"'{key}' must be a string", is_error=True)
     if name == "free_llm_ask":
         return _tool_ask(pool, args)
-    if name == "free_llm_panel":
+    if name in ("free_llm_panel", "free_llm_second_opinion"):  # second opinion = the panel
         return _tool_panel(pool, args)
-    if name == "free_llm_second_opinion":
-        return _tool_second_opinion(pool, args)
     if name == "free_llm_battle":
         return _tool_battle(pool, args)
     if name == "free_llm_recipe":
@@ -509,15 +506,19 @@ def _call_tool(pool: Pool, params: dict, notify=None) -> dict:
     return _text(f"unknown tool: {name}", is_error=True)
 
 
-def _tool_ask(pool: Pool, args: dict) -> dict:
+def _tool_ask(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
     prompt = args.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return _text("'prompt' is required", is_error=True)
     provider = args.get("provider")
-    providers = [provider] if provider else None
-    p_filter, model = _resolve_model(args.get("model"), pool.env, {p.id for p in pool.providers})
-    if p_filter is not None:
-        providers = p_filter
+    model = args.get("model")
+    providers, model = resolve_model_selection(
+        model if isinstance(model, str) else None,
+        [provider] if provider else None,
+        {p.id for p in pool.providers},
+        pool.env,
+        catalog=pool.providers,
+    )
     routing = _routing_arg(args.get("routing"))
     started = time.monotonic()
     try:
@@ -533,10 +534,16 @@ def _tool_ask(pool: Pool, args: dict) -> dict:
         return _text(f"{type(exc).__name__}: {exc}", is_error=True)
     ms = round((time.monotonic() - started) * 1000)
     tag = "cache" if reply.cached else f"{ms}ms"
-    return _text(f"{reply.text}\n\n— via {reply.provider_id}/{reply.model} ({tag})")
+    text = f"{reply.text}\n\n— via {reply.provider_id}/{reply.model} ({tag})"
+    if reply.finish_reason:
+        # A cut-off answer is not a complete result: keep it, but say so and flag it.
+        hint = "; raise max_tokens for a longer answer" if reply.finish_reason == "length" else ""
+        text += f"\n\nThe answer stopped early ({reply.finish_reason}) and is incomplete{hint}."
+        return _text(text, is_error=True)
+    return _text(text)
 
 
-def _tool_panel(pool: Pool, args: dict) -> dict:
+def _tool_panel(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
     prompt = args.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return _text("'prompt' is required", is_error=True)
@@ -552,18 +559,11 @@ def _tool_panel(pool: Pool, args: dict) -> dict:
     )
     if not result.answers:
         return _text("no providers configured", is_error=True)
-    return _text(render_panel_markdown(result))
+    # Every model failing is an error; the rendered per-model failures stay visible.
+    return _text(render_panel_markdown(result), is_error=not result.successful_answers)
 
 
-# `_tool_second_opinion` is the same callable as `_tool_panel` so the
-# "free_llm_second_opinion just runs the panel" contract is enforced by
-# Python identity, not just by convention — any future change to the panel
-# behavior automatically reaches both tools, and dispatch in `_call_tool`
-# routes the second-opinion tool name straight to the panel handler.
-_tool_second_opinion = _tool_panel
-
-
-def _tool_battle(pool: Pool, args: dict) -> dict:
+def _tool_battle(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
     prompt = args.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return _text("'prompt' is required", is_error=True)
@@ -578,18 +578,17 @@ def _tool_battle(pool: Pool, args: dict) -> dict:
     )
     if not result.answers:
         return _text("no providers configured", is_error=True)
-    return _text(render_battle_markdown(result))
+    # Every model failing is an error; the rendered per-model failures stay visible.
+    return _text(render_battle_markdown(result), is_error=not result.successful_answers)
 
 
-def _tool_recipe(pool: Pool, args: dict) -> dict:
+def _tool_recipe(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
     name = args.get("name")
     if not isinstance(name, str) or not name.strip():
         return _text("'name' is required", is_error=True)
     try:
         recipe = get_recipe(name.strip())
-    except UnknownRecipeError as exc:
-        return _text(f"{type(exc).__name__}: {exc}", is_error=True)
-    except RecipeError as exc:  # unknown schema / malformed JSON
+    except RecipeError as exc:  # unknown recipe / unknown schema / malformed JSON
         return _text(f"{type(exc).__name__}: {exc}", is_error=True)
 
     # Inline prompt (or `input`) is the recipe's `input` template variable.
@@ -613,26 +612,14 @@ def _tool_recipe(pool: Pool, args: dict) -> dict:
             stdin="",
             input_file=None,
             path=path_arg,
+            # A tool caller is a model, so a glob may only read the project tree
+            # (FREELLMPOOL_PROJECT_ROOT or the server's working directory).
+            path_root=project_root() if path_arg else None,
         )
-    except MissingRecipeInputError as exc:
+    except RecipeError as exc:
         return _text(f"{type(exc).__name__}: {exc}", is_error=True)
 
-    variables = {
-        "input": input_text,
-        "path": path_used or "",
-        "validation_output": validation_output,
-    }
-
-    # Fail-fast: surface missing-variable errors before any fan-out work.
-    # run_recipe would raise the same MissingRecipeVariableError itself, but
-    # doing the render_prompt check here keeps that contract explicit at the
-    # MCP boundary and returns a clean tool error in the same code path.
-    from .recipes import render_prompt, run_recipe
-
-    try:
-        render_prompt(recipe, variables)
-    except MissingRecipeVariableError as exc:
-        return _text(f"{type(exc).__name__}: {exc}", is_error=True)
+    from .recipes import run_recipe
 
     opinions = clamp_panel_count(args.get("opinions")) if args.get("opinions") is not None else 3
     max_tokens_arg = args.get("max_tokens")
@@ -641,6 +628,8 @@ def _tool_recipe(pool: Pool, args: dict) -> dict:
     else:
         max_tokens = 1024
 
+    # run_recipe renders the prompt first, so a missing variable is reported here
+    # before any provider is asked.
     try:
         run = run_recipe(
             pool,
@@ -652,8 +641,6 @@ def _tool_recipe(pool: Pool, args: dict) -> dict:
             synthesize=bool(args.get("synthesize")),
             max_tokens=max_tokens,
         )
-    except MissingRecipeVariableError as exc:
-        return _text(f"{type(exc).__name__}: {exc}", is_error=True)
     except Exception as exc:  # noqa: BLE001 - surface as a tool error, not a traceback
         return _text(f"{type(exc).__name__}: {exc}", is_error=True)
 
@@ -666,7 +653,7 @@ def _tool_recipe(pool: Pool, args: dict) -> dict:
     return _text(header + "\n\n" + run.output + footer)
 
 
-def _tool_roles(args: dict) -> dict:
+def _tool_roles(args: dict[str, Any]) -> dict[str, Any]:
     name = args.get("name")
     if isinstance(name, str) and name.strip():
         from .roles import get_role
@@ -691,7 +678,7 @@ def _tool_roles(args: dict) -> dict:
     return _text(format_roles())
 
 
-def _tool_tailnet_info(args: dict) -> dict:
+def _tool_tailnet_info(args: dict[str, Any]) -> dict[str, Any]:
     port = args.get("port")
     if port is None:
         port = 8080
@@ -736,7 +723,7 @@ def _tool_tailnet_info(args: dict) -> dict:
     return _text("\n".join(lines))
 
 
-def _tool_quota_wise(pool: Pool) -> dict:
+def _tool_quota_wise(pool: Pool) -> dict[str, Any]:
     snapshot = pool.quota.snapshot()
     active = current_mode(pool.env) == "wise"
     body = render_quota_wise_status(pool.providers, snapshot, active=active)
@@ -759,13 +746,16 @@ def _tool_quota_wise(pool: Pool) -> dict:
     return _text(body + "\n" + "\n".join(advice))
 
 
-def _tool_tokenmax(pool: Pool, args: dict, notify=None) -> dict:
+def _tool_tokenmax(pool: Pool, args: dict[str, Any], notify: Any = None) -> dict[str, Any]:
     prompt = args.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return _text("'prompt' is required", is_error=True)
     max_tokens = _max_tokens(args.get("max_tokens"), 350)
     msgs = _messages(args.get("system"), prompt)
-    picks, n_providers = select_targets(pool, msgs, args.get("max_models"))
+    try:
+        picks, n_providers = select_targets(pool, msgs, max_models_field(args))
+    except ValueError as exc:
+        return _text(str(exc), is_error=True)
     if not picks:
         return _text("no providers configured", is_error=True)
 
@@ -784,18 +774,21 @@ def _tool_tokenmax(pool: Pool, args: dict, notify=None) -> dict:
         f"{RAINBOW_BANNER} TOKENMAX — sent your prompt to {len(picks)} models selected across "
         f"{n_providers} providers; {len(answered)} answered, {len(failed)} unavailable. "
         f"{RAINBOW_BANNER}",
-        "Synthesize the single best, correct answer from all returned responses below "
-        "(weigh agreement, discard outliers):",
-        "",
     ]
+    if answered:
+        head += [
+            "Synthesize the single best, correct answer from all returned responses below "
+            "(weigh agreement, discard outliers):",
+            "",
+        ]
     body = [f"### {lbl}\n{txt}\n" for lbl, txt in answered]
     if failed:
         shown = ", ".join(failed[:30]) + ("…" if len(failed) > 30 else "")
         body.append(f"_{len(failed)} unavailable (rate-limited / errored): {shown}_")
-    return _text("\n".join(head + body))
+    return _text("\n".join(head + body), is_error=not answered)
 
 
-def _tool_route(pool: Pool, args: dict) -> dict:
+def _tool_route(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
     from .capability import capability_table, model_capability, prompt_difficulty
 
     prompt = args.get("prompt")
@@ -844,26 +837,20 @@ def _tool_route(pool: Pool, args: dict) -> dict:
 def _quota_summary(pool: Pool) -> str:
     from .savings import usd_saved
 
-    snap = pool.quota.snapshot()  # {provider::model: count} for today (UTC)
-    used: dict[str, int] = {}
-    for key, count in snap.items():
-        pid = key.split("::", 1)[0]
-        used[pid] = used.get(pid, 0) + count
-    # per-provider daily-limit hint = max rpd across its models (0 = unmetered)
-    limit: dict[str, int] = {}
-    for p in pool.providers:
-        rpds = [m.rpd for m in p.models if m.rpd > 0]
-        limit[p.id] = max(rpds) if rpds else 0
-
+    # Provider totals for today (UTC): a shared account cap counts once, and
+    # independently capped models each keep their own outstanding allowance.
+    rows = {
+        row.provider_id: row
+        for row in provider_headroom_rows(pool.providers, pool.quota.snapshot())
+    }
     lines = ["Today's free-tier usage (UTC):", ""]
-    lines.append(f"{'provider':<13}{'used':>6}  {'daily limit/model':<18}remaining")
+    lines.append(f"{'provider':<13}{'used':>6}  {'daily limit':<18}remaining")
     for p in pool.providers:
-        u = used.get(p.id, 0)
-        lim = limit[p.id]
-        if lim:
-            lines.append(f"{p.id:<13}{u:>6}  ~{lim:<17}{max(0, lim - u)}")
+        row = rows[p.id]
+        if row.remaining is None:
+            lines.append(f"{p.id:<13}{row.used:>6}  {'unmetered':<18}-")
         else:
-            lines.append(f"{p.id:<13}{u:>6}  {'unmetered':<18}-")
+            lines.append(f"{p.id:<13}{row.used:>6}  ~{row.limit:<17}{row.remaining}")
 
     s = pool.stats_snapshot()
     lines += [
@@ -895,13 +882,14 @@ def _lifetime_summary(pool: Pool) -> str:
     return "\n".join(lines)
 
 
-def _make_notify(params: dict, send_notification):
+def _make_notify(params: dict[str, Any], send_notification: Any) -> Any:
     """Build a progress callback that emits MCP `notifications/progress`, but only
     when the client supplied a progressToken (per the MCP spec) and we have a
     channel to send on. Otherwise return None so the tool runs silently."""
     if send_notification is None:
         return None
-    token = (params.get("_meta") or {}).get("progressToken")
+    meta = params.get("_meta")
+    token = meta.get("progressToken") if isinstance(meta, dict) else None
     if token is None:
         return None
 
@@ -923,14 +911,19 @@ def _make_notify(params: dict, send_notification):
 
 
 def handle_message(
-    pool: Pool, msg: dict, *, version: str = "0.0.0", send_notification=None
-) -> dict | None:
+    pool: Pool, msg: dict[str, Any], *, version: str = "0.0.0", send_notification: Any = None
+) -> dict[str, Any] | None:
     """Handle one JSON-RPC message. Returns a response dict, or None for
     notifications (which get no reply). `send_notification`, if given, is a
     callback the server can use to emit out-of-band notifications (e.g. progress)
     while a tool is still running."""
     if not isinstance(msg, dict):
         return _error(None, -32600, "invalid request: not a JSON-RPC object")
+    mid = msg.get("id")
+    if "id" in msg and (isinstance(mid, bool) or not isinstance(mid, (str, int, float))):
+        return _error(None, -32600, "invalid request: id must be a string or a number")
+    if msg.get("jsonrpc") != "2.0":
+        return _error(mid, -32600, 'invalid request: jsonrpc must be "2.0"')
     if "method" not in msg or not isinstance(msg["method"], str):
         # A request (has id) without a valid method is an invalid request; a
         # notification (no id) we simply drop.
@@ -938,11 +931,16 @@ def handle_message(
     method = msg["method"]
     if "id" not in msg:  # notification (e.g. notifications/initialized)
         return None
-    mid = msg["id"]
+    # Absent or null params mean none; any other non-object (a list, false) is invalid.
+    params = msg.get("params")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return _error(mid, -32602, "invalid params: params must be an object")
     try:
         if method == "initialize":
-            params = msg.get("params") or {}
-            protocol = params.get("protocolVersion") or _DEFAULT_PROTOCOL
+            requested = params.get("protocolVersion")
+            protocol = requested if requested in _SUPPORTED_PROTOCOLS else _SUPPORTED_PROTOCOLS[0]
             return _result(
                 mid,
                 {
@@ -957,7 +955,9 @@ def handle_message(
         if method == "tools/list":
             return _result(mid, {"tools": TOOLS})
         if method == "tools/call":
-            params = msg.get("params") or {}
+            arguments = params.get("arguments")
+            if arguments is not None and not isinstance(arguments, dict):
+                return _error(mid, -32602, "invalid params: arguments must be an object")
             notify = _make_notify(params, send_notification)
             return _result(mid, _call_tool(pool, params, notify=notify))
         return _error(mid, -32601, f"method not found: {method}")
@@ -980,16 +980,16 @@ def serve_stdio(pool: Pool, version: str = "0.0.0") -> None:
     # handle_message() call, or the workers' notifications would deadlock.
     write_lock = threading.Lock()
 
-    def write_obj(obj) -> None:
+    def write_obj(obj: Any) -> None:
         with write_lock:
             out.write(json.dumps(obj) + "\n")
             out.flush()
 
-    def emit(resp) -> None:
+    def emit(resp: Any) -> None:
         if resp is not None:
             write_obj(resp)
 
-    def send_notification(obj) -> None:
+    def send_notification(obj: Any) -> None:
         try:  # best-effort; a failed progress ping must never abort the tool
             write_obj(obj)
         except Exception:  # noqa: BLE001

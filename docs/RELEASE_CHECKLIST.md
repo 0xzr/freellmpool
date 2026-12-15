@@ -15,9 +15,7 @@ stop publication immediately.
 set -euo pipefail
 python3 -m pip install -e ".[dev,security]"
 ruff check .
-python3 -m mypy --follow-imports=skip src/freellmpool/routing_modes.py \
-  src/freellmpool/catalog_validation.py src/freellmpool/_version.py \
-  src/freellmpool/readiness.py
+python3 -m mypy src/freellmpool
 PYTHONPATH=src python3 -m pytest
 PYTHONPATH=src python3 -m pytest --cov=freellmpool --cov-branch \
   --cov-report=term-missing --cov-report=json:.coverage.json
@@ -79,7 +77,9 @@ be configured before dispatch.
 
 `check_release_ready.py` now bootstraps its own compatible `twine`/`pkginfo`
 environment before running `twine check`, so host packaging-tool drift does not
-block the full release smoke.
+block the full release smoke. Its wheel and PyPI smokes drop `PYTHONPATH`, run
+from a temporary directory, and fail unless `freellmpool` imports from the test
+venv, so `PYTHONPATH=src` above cannot make them test the checkout.
 
 Use the checksum-pinned GitHub CLI for all release and attestation operations.
 The distro CLI may be too old to verify immutable releases:
