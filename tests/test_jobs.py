@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from freellmpool import jobs
+from freellmpool import recipes as real_recipes
 from freellmpool.artifacts import RunRecordStore
 from freellmpool.jobs import (
     JOB_EVENT_CANCELLED,
@@ -100,7 +101,7 @@ def _fake_recipes_module(behaviour: Callable[[Job], _FakeRecipeRun] | None = Non
         def get_recipe(self, name: str):
             return _StubRecipe(name)
 
-        def collect_recipe_input(self, recipe, *, prompt, stdin, input_file, path):
+        def collect_recipe_input(self, recipe, *, prompt, stdin, input_file, path, cwd=None):
             return prompt or "stub-input", path
 
         def run_recipe(self, pool, recipe, *, input_text, path, **kwargs):
@@ -1656,7 +1657,7 @@ def test_recipe_job_cancelled_during_execution_does_not_complete(tmp_path):
         def get_recipe(self, _name):
             return _StubCancelRecipe()
 
-        def collect_recipe_input(self, _recipe, *, prompt, stdin, input_file, path):
+        def collect_recipe_input(self, _recipe, *, prompt, stdin, input_file, path, cwd=None):
             return prompt or "stub-input", path
 
         def run_recipe(self, _pool, _recipe, *, input_text, path, **kwargs):
@@ -1716,7 +1717,7 @@ def test_recipe_job_cancelled_before_exception_does_not_fail(tmp_path):
         def get_recipe(self, _name):
             return _StubCancelRecipe()
 
-        def collect_recipe_input(self, _recipe, *, prompt, stdin, input_file, path):
+        def collect_recipe_input(self, _recipe, *, prompt, stdin, input_file, path, cwd=None):
             return prompt or "stub-input", path
 
         def run_recipe(self, _pool, _recipe, *, input_text, path, **kwargs):
@@ -2153,3 +2154,66 @@ def test_run_after_partial_trailing_fragment_appends_valid_event(tmp_path):
     parsed = [json.loads(line) for line in raw_lines if line != "{not json"]
     events = [row["event"] for row in parsed]
     assert events == [JOB_EVENT_QUEUED, JOB_EVENT_STARTED, JOB_EVENT_COMPLETED]
+
+
+# ---- Relative recipe inputs ------------------------------------------
+
+
+def test_queued_recipe_reads_relative_inputs_from_where_it_was_queued(tmp_path, monkeypatch):
+    """`jobs add --input/--path/--validation-output-file` with relative paths
+    must not read another project's files when the queue runs elsewhere."""
+    from freellmpool.cli import main
+
+    queued_from, runner_dir = tmp_path / "queued-from", tmp_path / "runner-dir"
+    for directory in (queued_from, runner_dir):
+        directory.mkdir()
+        (directory / "notes.md").write_text(f"notes in {directory.name}", encoding="utf-8")
+        (directory / "checks.txt").write_text(f"checks in {directory.name}", encoding="utf-8")
+    jobs_path = tmp_path / "jobs.jsonl"
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(jobs_path))
+    monkeypatch.chdir(queued_from)
+    for argv in (
+        ["--recipe", "pr-review", "--input", "notes.md"],
+        ["--recipe", "repo-summary", "--path", "*.md"],
+        ["--recipe", "metaswarm-worker-review", "summary", "--validation-output-file", "checks.txt"],
+    ):
+        assert main(["jobs", "add", *argv]) == 0
+
+    monkeypatch.chdir(runner_dir)
+    pool = _FakePool(["a", "b", "c"])
+    outcome = run_pending_jobs(
+        JobStore(jobs_path),
+        pool_factory=_pool_factory(pool),
+        record_store=RunRecordStore(tmp_path / "runs.jsonl", reports_dir=tmp_path / "reports"),
+        recipes_module=real_recipes,
+    )
+
+    assert len(outcome.completed) == 3
+    prompts = [call["prompt"] for call in pool.calls]
+    assert "notes in queued-from" in prompts[0]
+    assert "notes in queued-from" in prompts[1]
+    assert "checks in queued-from" in prompts[2]
+    assert not any("runner-dir" in prompt for prompt in prompts)
+
+
+def test_recipe_job_queued_without_a_directory_reads_from_the_runner(tmp_path, monkeypatch):
+    (tmp_path / "notes.md").write_text("notes in runner", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    store = _store(tmp_path)
+    store.add(
+        JobSpec(
+            kind=JOB_KIND_RECIPE,
+            payload={"kind": "recipe", "recipe": "pr-review", "input": "notes.md"},
+        )
+    )
+    pool = _FakePool(["a"])
+
+    outcome = run_pending_jobs(
+        store,
+        pool_factory=_pool_factory(pool),
+        record_store=RunRecordStore(tmp_path / "runs.jsonl", reports_dir=tmp_path / "reports"),
+        recipes_module=real_recipes,
+    )
+
+    assert len(outcome.completed) == 1
+    assert "notes in runner" in pool.calls[0]["prompt"]

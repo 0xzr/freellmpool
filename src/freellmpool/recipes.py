@@ -173,6 +173,7 @@ def collect_recipe_input(
     input_file: str | None = None,
     path: str | None = None,
     path_root: Path | None = None,
+    cwd: str | Path | None = None,
 ) -> tuple[str, str | None]:
     """Collect a recipe's input text.
 
@@ -180,16 +181,18 @@ def collect_recipe_input(
     resolved first). The MCP tool passes :func:`project_root`; the CLI and local
     job queue run with the user's own authority and pass ``None``. Credential
     files and the freellmpool config directory are skipped either way.
+    A relative ``input_file`` or glob is read from ``cwd`` (default: the current
+    directory); a queued job passes the directory it was queued from.
     """
     if recipe.input_mode == "path":
         if not path:
             raise MissingRecipeInputError(
                 f"recipe '{recipe.name}' requires --path <glob>; prompt/stdin/--input are not enough"
             )
-        return _path_payload(path, root=path_root), path
+        return _path_payload(path, root=path_root, cwd=cwd), path
 
     if input_file:
-        return Path(input_file).read_text(encoding="utf-8"), None
+        return Path(cwd or "", input_file).read_text(encoding="utf-8"), None
     if stdin.strip():
         return stdin, None
     if prompt.strip():
@@ -364,10 +367,13 @@ def _read_capped(path: Path, limit: int) -> str:
     return text + ("\n<truncated>" if truncated else "")
 
 
-def _path_payload(pattern: str, *, root: Path | None = None) -> str:
+def _path_payload(
+    pattern: str, *, root: Path | None = None, cwd: str | Path | None = None
+) -> str:
+    base = root if root is not None else (Path(cwd) if cwd else None)
     matches = sorted(
         itertools.islice(
-            glob.iglob(pattern, root_dir=root, recursive=True), _MAX_PATH_MATCHES
+            glob.iglob(pattern, root_dir=base, recursive=True), _MAX_PATH_MATCHES
         )
     )
     if not matches:
@@ -378,7 +384,7 @@ def _path_payload(pattern: str, *, root: Path | None = None) -> str:
     outside = secret = 0
     for match in matches:
         shown = Path(match)
-        path = root / shown if root is not None and not shown.is_absolute() else shown
+        path = base / shown if base is not None and not shown.is_absolute() else shown
         try:
             real = path.resolve(strict=True)
         except (OSError, RuntimeError):

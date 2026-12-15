@@ -516,7 +516,9 @@ an append-only JSONL log under your config dir (override with
 one job at a time and records started/completed/failed/cancelled events.
 Completed ask jobs keep their output in the job log; completed recipe jobs also
 write run records and Markdown reports via the same report helpers used by
-`freellmpool report`.
+`freellmpool report`. A recipe job reads relative `--input`, `--path` and
+`--validation-output-file` paths from the directory it was queued from, so
+`jobs run` can run anywhere.
 
 ```bash
 # queue a recipe job

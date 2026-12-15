@@ -1922,6 +1922,9 @@ def cmd_jobs_add(args: argparse.Namespace) -> int:
                 "kind": JOB_KIND_RECIPE,
                 "recipe": args.recipe,
                 "prompt": args.prompt or "",
+                # Relative --input, --path and --validation-output-file are
+                # read from here when the job runs, wherever the runner is.
+                "cwd": os.getcwd(),
             }
             if args.input:
                 spec_payload["input"] = args.input

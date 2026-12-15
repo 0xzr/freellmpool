@@ -872,17 +872,21 @@ def _execute_recipe_job(
     job: Job, *, pool_factory: Callable[[], Any], recipes_module: Any
 ) -> Any:
     recipe = recipes_module.get_recipe(job.spec["recipe"])
+    # Relative inputs are read from the directory the job was queued from.
+    # Jobs queued before that was recorded read from the runner's directory.
+    cwd = job.spec.get("cwd")
     input_text, path = recipes_module.collect_recipe_input(
         recipe,
         prompt=job.spec.get("prompt", "") or "",
         stdin="",
         input_file=job.spec.get("input"),
         path=job.spec.get("path"),
+        cwd=cwd,
     )
     validation_output = job.spec.get("validation_output")
     validation_output_file = job.spec.get("validation_output_file")
     if validation_output_file:
-        validation_output = Path(validation_output_file).read_text(
+        validation_output = Path(cwd or "", validation_output_file).read_text(
             encoding="utf-8"
         )
     pool = pool_factory()
