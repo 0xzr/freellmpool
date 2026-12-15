@@ -113,10 +113,13 @@ Dependabot kept the workflow actions and dev tools current (#148, #154).
 - `freellmpool keys add` no longer overwrites a `config.toml` or key inventory
   it cannot parse, which dropped every other key and setting; it stops with an
   error before writing. A `config.toml` that is not UTF-8 is reported as a
-  config diagnostic instead of crashing every command.
+  config diagnostic instead of crashing every command. It also keeps dotted
+  and colon alias keys intact, refuses a layout it cannot rewrite unchanged,
+  replaces both files atomically at mode 0600, and never drops existing
+  inventory records; provider add refuses a catalog it would make invalid.
 
-The fixes below came from two rounds of independent audit of this release by
-GPT-6.3 Astra.
+The fixes below came from three rounds of independent audit of this release
+by GPT-6.3 Astra.
 
 - Answers cut off at the token limit or by a content filter are reported as
   such on every protocol (`finish_reason: length`, Anthropic `max_tokens` or
@@ -133,11 +136,13 @@ GPT-6.3 Astra.
   `provider/model` pin is never rerouted.
 - Malformed tool calls are dropped, and a reply with no text and no tool call,
   or no tool call when `tool_choice` requires one, fails over instead of
-  counting as a success. So does a call to a tool that was not offered, a
-  forced function the model did not call, arguments that are not a JSON
-  object, or tool calls cut off at the token limit. JSON answers parse
-  strictly, and cache entries from older versions or removed routes are not
-  replayed.
+  counting as a success. So does a call to a tool that was not offered (even
+  with a malformed `tools` list), a forced function the model did not call,
+  arguments that are not a JSON object, a tool call cut off at the token limit
+  or by a content filter, or any call under Anthropic `tool_choice: none`.
+  Plugin tool calls are normalized before they are converted. JSON answers
+  parse strictly, and cache entries from older versions, removed routes, or
+  an endpoint whose URL or adapter has changed are not replayed.
 - Embedding vectors are matched to inputs by index, and a count mismatch fails
   over. Malformed usage counters no longer turn a good reply into an error,
   and async chat accepts multipart text like sync chat.
@@ -150,9 +155,10 @@ GPT-6.3 Astra.
   for the rest of its `Retry-After`.
 - One interrupted stream records one failure, a stream counts as a success
   (in events, route health and `/status`) only once it is fully read and
-  delivered, and local connection-pool saturation is not blamed on the
-  provider. Error events inside a stream, including per-choice errors, fail
-  the attempt.
+  delivered (replayed tool streams included), and local connection-pool
+  saturation is not blamed on the provider. An explicit upstream error fails
+  the attempt, in a stream or in a buffered reply (`finish_reason: error` or
+  an `error` object).
 - An explicit model-and-provider pin can use a disabled embedding or
   transcription route.
 - Two concurrent job runners no longer run the same job; quota and stats keep
@@ -167,29 +173,45 @@ GPT-6.3 Astra.
 - The OpenCode served-model toast only names the reply it belongs to, and
   stays quiet for other providers, for messages without a provider id, or
   when the match is ambiguous (builds on #150).
-- A deferred retry is dropped once its account runs out of credit, a
-  streamed chat request falls back to a buffered answer when no route can
-  stream (Gemini-only pools returned 503), parallel Responses function calls
-  replay as one assistant turn, and the async pool uses a plugin adapter
-  registered over a built-in name.
+- A deferred retry is dropped once its account runs out of credit. A streamed
+  request falls back to a buffered answer when its streamable routes fail
+  before anything is sent (Gemini-only pools returned 503, and a context
+  overflow returned 413 even when a larger buffered-only route existed).
+  Parallel Responses function calls replay as one assistant turn, and
+  multipart text outputs are kept. Plugin adapters, including one registered
+  over a built-in name, are used by the async pool and never streamed
+  natively.
 - Images inside Anthropic `tool_result` blocks reach the model (after the tool
-  results, routed to a vision model) instead of becoming empty text; an image
-  source the pool cannot carry is a 400. Chunked request bodies get a 411
-  instead of being read as empty.
+  results, labelled with their tool call, routed to a vision model) instead of
+  becoming empty text; an image source the pool cannot carry is a 400.
+  Chunked request bodies get a 411 instead of being read as empty.
 - Shared daily caps count once in readiness, capacity, the dashboard and
   `/v1/providers` (which now has provider `used_today`, `daily_limit` and
-  `remaining`); usage summaries count unmetered models too; and wise-mode
-  TOKENMAX stops picking a provider whose shared allowance is spent.
-- An invalid `max_models` is rejected instead of fanning out to every model.
+  `remaining`); usage summaries count unmetered models too; a model with no
+  cap of its own can use what a shared allowance has left; and wise-mode
+  TOKENMAX and second opinions stop picking a provider whose shared allowance
+  is spent.
+- An invalid `max_models`, including an explicit `null`, is rejected instead
+  of fanning out to every model.
   The MCP panel, second-opinion, battle and TOKENMAX tools report an error
   when every model fails, and CLI `tokenmax` exits 4.
 - `ask --model provider/model` accepts every provider in the running pool,
-  including plugins, and a model paired with `--providers` is used as given;
-  `local import` prints a pin that works.
+  including plugins, and a model paired with a named provider (CLI
+  `--providers` or MCP) is used exactly as given, even when its name contains
+  a slash; `local import` prints a pin that works.
+- `providers health` probes only enabled catalog models, with an exact
+  8-token budget for reasoning models too, and lists a provider with nothing
+  to probe as skipped. A quota lock that cannot be set up no longer fails a
+  completed request, and quota snapshots are copies.
+- Release tooling: the wheel smoke test checks the installed wheel rather
+  than the checkout, catalog vetting calls a model retired only on removal
+  evidence (not rate limits, plan or parameter errors), and the catalog
+  sentinel's first successful listing sets its baseline.
 - The job runner refuses to run when it cannot take its lock (with a Windows
   lock as well), a job cancelled during its final step counts as cancelled,
   and a recipe job interrupted after saving its result finishes from that
-  record instead of calling the provider again. `local import` never writes a
+  record instead of calling the provider again, waiting if that record cannot
+  be read yet. `local import` never writes a
   catalog it cannot parse back, and route health and conformance never save
   over state they failed to read.
 
