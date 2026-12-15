@@ -557,7 +557,8 @@ def _tool_panel(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
     )
     if not result.answers:
         return _text("no providers configured", is_error=True)
-    return _text(render_panel_markdown(result))
+    # Every model failing is an error; the rendered per-model failures stay visible.
+    return _text(render_panel_markdown(result), is_error=not result.successful_answers)
 
 
 # `_tool_second_opinion` is the same callable as `_tool_panel` so the
@@ -583,7 +584,8 @@ def _tool_battle(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
     )
     if not result.answers:
         return _text("no providers configured", is_error=True)
-    return _text(render_battle_markdown(result))
+    # Every model failing is an error; the rendered per-model failures stay visible.
+    return _text(render_battle_markdown(result), is_error=not result.successful_answers)
 
 
 def _tool_recipe(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
@@ -795,15 +797,18 @@ def _tool_tokenmax(pool: Pool, args: dict[str, Any], notify: Any = None) -> dict
         f"{RAINBOW_BANNER} TOKENMAX — sent your prompt to {len(picks)} models selected across "
         f"{n_providers} providers; {len(answered)} answered, {len(failed)} unavailable. "
         f"{RAINBOW_BANNER}",
-        "Synthesize the single best, correct answer from all returned responses below "
-        "(weigh agreement, discard outliers):",
-        "",
     ]
+    if answered:
+        head += [
+            "Synthesize the single best, correct answer from all returned responses below "
+            "(weigh agreement, discard outliers):",
+            "",
+        ]
     body = [f"### {lbl}\n{txt}\n" for lbl, txt in answered]
     if failed:
         shown = ", ".join(failed[:30]) + ("…" if len(failed) > 30 else "")
         body.append(f"_{len(failed)} unavailable (rate-limited / errored): {shown}_")
-    return _text("\n".join(head + body))
+    return _text("\n".join(head + body), is_error=not answered)
 
 
 def _tool_route(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:

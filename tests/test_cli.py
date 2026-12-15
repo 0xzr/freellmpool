@@ -443,6 +443,24 @@ def test_cli_tokenmax_smoke(providers, env, quota, monkeypatch, capsys):
     assert "###" in out  # at least one model's answer
 
 
+def test_cli_tokenmax_fails_when_no_model_answers(providers, env, quota, monkeypatch, capsys):
+    from helpers import make_post
+
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    post = make_post({"test": (400, {"error": "bad"})})
+    pool = Pool(providers, quota=quota, env=env, post=post)
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    assert main(["tokenmax", "hi"]) == 4
+    err = capsys.readouterr().err
+    assert "alpha/alpha-small" in err  # which models failed stays visible
+    assert "no model answered" in err
+    assert not any("Synthesize" in str(call["body"]) for call in post.calls)
+
+
 def test_cli_tokenmax_synthesizes_by_default(providers, env, quota, monkeypatch, capsys):
     from helpers import make_post
 

@@ -355,8 +355,11 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
     if failed:
         shown = ", ".join(failed[:30]) + ("…" if len(failed) > 30 else "")
         print(f"({len(failed)} unavailable: {shown})\n", file=sys.stderr)
+    if not answered:
+        print("freellmpool: no model answered", file=sys.stderr)
+        return 4
 
-    if not args.no_synthesize and answered:
+    if not args.no_synthesize:
         blob = "\n\n".join(f"[{lbl}]\n{txt}" for lbl, txt in answered)
         syn_prompt = (
             "Below are many models' answers to the same question. Synthesize the single "

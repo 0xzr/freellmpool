@@ -997,3 +997,41 @@ def test_tokenmax_rejects_invalid_max_models(providers, env, quota, bad):
     assert resp["result"]["isError"] is True
     assert "max_models must be a positive integer" in resp["result"]["content"][0]["text"]
     assert post.calls == []  # nothing was sent to any provider
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("free_llm_panel", {"prompt": "hi", "n": 2}),
+        ("free_llm_second_opinion", {"prompt": "hi", "n": 2}),
+        ("free_llm_battle", {"prompt": "hi", "n": 2}),
+        ("tokenmax", {"prompt": "hi"}),
+    ],
+)
+def test_multi_model_tools_report_error_when_every_model_fails(env, quota, tool, arguments):
+    from freellmpool.models import Model, Provider
+
+    providers = [
+        Provider(
+            id=pid,
+            label=pid.title(),
+            adapter="openai",
+            base_url=f"https://{pid}.test/v1",
+            auth="none",
+            models=(Model(f"{pid}-model"),),
+        )
+        for pid in ("alpha", "beta")
+    ]
+    pool = _pool(providers, env, quota, post=make_post({"test": (400, {"error": "bad"})}))
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        },
+    )
+    assert resp["result"]["isError"] is True
+    text = resp["result"]["content"][0]["text"]
+    assert "alpha/alpha-model" in text and "beta/beta-model" in text  # per-model detail kept
