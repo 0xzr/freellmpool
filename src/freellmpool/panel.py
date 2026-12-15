@@ -11,11 +11,17 @@ from __future__ import annotations
 import concurrent.futures as _cf
 import re
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from .capability import normalize_model_name
+from .mode import (
+    declared_quota_exhausted,
+    declared_targets,
+    shared_allowance,
+    targets_with_declared_headroom,
+)
 from .router import Pool
 
 DEFAULT_PANEL_COUNT = 3
@@ -97,6 +103,7 @@ def select_panel_targets(
     model: str | None = None,
     providers: Iterable[str] | None = None,
     task: str | None = None,
+    quota_snapshot: Mapping[str, int] | None = None,
 ) -> list[Any]:
     """Pick a small, diverse set of targets for a second-opinion panel.
 
@@ -104,6 +111,11 @@ def select_panel_targets(
     model families are detectable, one target per family. If all candidates
     collapse to one family or no family can be detected, it falls back to the
     existing distinct-provider behavior used by the old MCP panel.
+
+    With a ``quota_snapshot`` (wise mode) the panel spends only declared free
+    quota, as wise TOKENMAX does: targets with declared headroom when any have it,
+    a shared provider allowance drawn down per pick, and nothing at all once every
+    declared target is exhausted.
     """
 
     limit = clamp_panel_count(n)
@@ -114,6 +126,12 @@ def select_panel_targets(
         providers=providers,
         task=task,
     )
+    take = None
+    if quota_snapshot is not None:
+        if declared_quota_exhausted(candidates, quota_snapshot):
+            return []
+        candidates = targets_with_declared_headroom(candidates, quota_snapshot) or candidates
+        take = shared_allowance(quota_snapshot)
     if not candidates:
         return []
 
@@ -134,6 +152,8 @@ def select_panel_targets(
         if require_new_provider and provider_id in seen_providers:
             return False
         if require_new_family and family is not None and family in seen_families:
+            return False
+        if take is not None and not take(target):
             return False
         selected.append(target)
         seen_targets.add(key)
@@ -173,7 +193,10 @@ def run_panel(
     timeout: float = DEFAULT_TIMEOUT,
     synthesize: bool = False,
     task: str | None = None,
+    quota_snapshot: Mapping[str, int] | None = None,
 ) -> PanelResult:
+    """Ask a small diverse panel; ``quota_snapshot`` turns on wise-mode spending
+    (see :func:`select_panel_targets`), which also covers the synthesis call."""
     requested_count = _int_or_default(n, DEFAULT_PANEL_COUNT)
     selected_count = clamp_panel_count(n)
     token_limit = clamp_max_tokens(max_tokens)
@@ -187,6 +210,7 @@ def run_panel(
         model=model,
         providers=providers,
         task=task,
+        quota_snapshot=quota_snapshot,
     )
     if not picks:
         return PanelResult(
@@ -237,7 +261,13 @@ def run_panel(
     with _cf.ThreadPoolExecutor(max_workers=min(_WORKERS, len(picks))) as ex:
         answers = tuple(ex.map(ask_one, picks))
 
-    synthesis = _synthesize(pool, prompt, msgs, answers, token_limit, timeout) if synthesize else None
+    synthesis = (
+        _synthesize(
+            pool, prompt, msgs, answers, token_limit, timeout, wise=quota_snapshot is not None
+        )
+        if synthesize
+        else None
+    )
     return PanelResult(
         prompt=prompt,
         answers=answers,
@@ -288,6 +318,8 @@ def _synthesize(
     answers: Sequence[PanelAnswer],
     max_tokens: int,
     timeout: float,
+    *,
+    wise: bool = False,
 ) -> PanelSynthesis | None:
     successful = [answer for answer in answers if answer.ok]
     if not successful:
@@ -298,9 +330,27 @@ def _synthesize(
         "best, correct, concise answer, resolving any disagreements.\n\n"
         f"Question: {prompt}\n\n{blob}"
     )
+    syn_messages = messages_from_prompt(syn_prompt)
+    model = None
+    providers = None
+    if wise:
+        # Recheck: the panel itself has just spent declared quota.
+        targets = pool.rank_targets(syn_messages, routing="quality")
+        headroom = targets_with_declared_headroom(targets, pool.quota.snapshot())
+        if headroom:
+            model, providers = headroom[0].model, [headroom[0].provider.id]
+        elif declared_targets(targets):
+            return PanelSynthesis(
+                provider_id=None,
+                model=None,
+                text=None,
+                error="skipped: declared local free quota is exhausted in wise mode",
+            )
     try:
         reply = pool.chat(
-            messages_from_prompt(syn_prompt),
+            syn_messages,
+            model=model,
+            providers=providers,
             routing="quality",
             max_tokens=max(max_tokens, 1024),
             timeout=timeout,

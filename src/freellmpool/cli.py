@@ -47,8 +47,8 @@ from .mode import (
     declared_quota_exhausted,
     declared_targets,
     is_wise_enabled,
-    provider_used,
     render_quota_wise_status,
+    shared_allowance,
     targets_with_declared_headroom,
 )
 from .panel import render_panel_markdown, run_panel
@@ -141,29 +141,13 @@ def cmd_ask(args: argparse.Namespace) -> int:
     task = args.task if args.task is not None else (role.task if role is not None else None)
 
     second_opinion = bool(args.second_opinion or (role is not None and role.name == "second-opinion"))
-    if second_opinion:
-        if args.json:
-            print("freellmpool: --json is not supported with --second-opinion", file=sys.stderr)
-            return 2
-        result = run_panel(
-            pool,
-            prompt=prompt,
-            system=system,
-            n=args.opinions,
-            routing=routing or "quality",
-            model=model_filter,
-            providers=provider_filter,
-            max_tokens=max_tokens,
-            timeout=args.timeout,
-            synthesize=args.synthesize,
-            task=task,
-        )
-        if not result.answers:
-            print("freellmpool: no providers configured", file=sys.stderr)
-            return 3
-        print(render_panel_markdown(result, title="freellmpool second opinion panel"))
-        return 0 if result.successful_answers else 4
+    if second_opinion and args.json:
+        print("freellmpool: --json is not supported with --second-opinion", file=sys.stderr)
+        return 2
 
+    # Unless a target is pinned, wise mode spends only declared free quota, for a
+    # single answer and a second-opinion panel alike.
+    wise_snapshot = None
     if wise and not args.model and not args.providers:
         messages = []
         if system:
@@ -176,15 +160,38 @@ def cmd_ask(args: argparse.Namespace) -> int:
             providers=provider_filter,
             task=task,
         )
-        snapshot = pool.quota.snapshot()
-        if declared_quota_exhausted(targets, snapshot):
+        wise_snapshot = pool.quota.snapshot()
+        if declared_quota_exhausted(targets, wise_snapshot):
             print(
                 "freellmpool: declared local free quota is exhausted in wise mode; "
                 "rerun with an explicit --model or --providers if you want to override.",
                 file=sys.stderr,
             )
             return 4
-        headroom_targets = targets_with_declared_headroom(targets, snapshot)
+
+    if second_opinion:
+        result = run_panel(
+            pool,
+            prompt=prompt,
+            system=system,
+            n=args.opinions,
+            routing=routing or "quality",
+            model=model_filter,
+            providers=provider_filter,
+            max_tokens=max_tokens,
+            timeout=args.timeout,
+            synthesize=args.synthesize,
+            task=task,
+            quota_snapshot=wise_snapshot,
+        )
+        if not result.answers:
+            print("freellmpool: no providers configured", file=sys.stderr)
+            return 3
+        print(render_panel_markdown(result, title="freellmpool second opinion panel"))
+        return 0 if result.successful_answers else 4
+
+    if wise_snapshot is not None:
+        headroom_targets = targets_with_declared_headroom(targets, wise_snapshot)
         if headroom_targets:
             target = headroom_targets[0]
             provider_filter = [target.provider.id]
@@ -294,21 +301,13 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
         if headroom_targets:
             candidates = headroom_targets
         limit = WISE_TOKENMAX_DEFAULT_MODELS if max_models is None else max_models
-        # Every pick spends one request, so a provider-wide allowance (OpenRouter's
-        # shared 50/day) is drawn down as models are picked, not checked per model.
-        shared_left: dict[str, int] = {}
+        take = shared_allowance(snapshot)
         picks: list[Any] = []
         for target in candidates:
             if len(picks) >= limit:
                 break
-            provider = target.provider
-            shared = int(getattr(provider, "rpd", 0) or 0)
-            if shared > 0:
-                left = shared_left.get(provider.id, shared - provider_used(snapshot, provider.id))
-                if left <= 0:
-                    continue
-                shared_left[provider.id] = left - 1
-            picks.append(target)
+            if take(target):
+                picks.append(target)
         n_providers = len({target.provider.id for target in picks})
     else:
         if routing_for_mode is None:

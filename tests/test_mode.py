@@ -440,3 +440,92 @@ def test_wise_tokenmax_draws_down_a_shared_provider_allowance(quota, monkeypatch
     hosts = [call["url"].split("/")[2] for call in post.calls]
     assert sorted(hosts) == ["other.test", "shared.test"]  # not 2-3 calls to "shared"
     assert sum(quota.snapshot().get(f"shared::s{i}", 0) for i in range(3)) == 50
+
+
+def _shared_pool(quota, *, other_rpd=None):
+    """Three models sharing one 50/day provider allowance (OpenRouter-style), plus an
+    optional second provider with its own per-model cap."""
+    from helpers import make_post
+
+    from freellmpool.models import Model, Provider
+    from freellmpool.router import Pool
+
+    providers = [
+        Provider(
+            id="shared",
+            label="Shared",
+            adapter="openai",
+            base_url="https://shared.test/v1",
+            auth="none",
+            models=tuple(Model(f"s{i}", rpd=50) for i in range(3)),
+            rpd=50,
+        )
+    ]
+    if other_rpd is not None:
+        providers.append(
+            Provider(
+                id="other",
+                label="Other",
+                adapter="openai",
+                base_url="https://other.test/v1",
+                auth="none",
+                models=(Model("o1", rpd=other_rpd),),
+            )
+        )
+    post = make_post({})
+    return Pool(providers, quota=quota, env={"FREELLMPOOL_MODE": "wise"}, post=post), post
+
+
+def _shared_used(quota):
+    return sum(quota.snapshot().get(f"shared::s{i}", 0) for i in range(3))
+
+
+def test_wise_second_opinion_draws_down_a_shared_provider_allowance(quota, monkeypatch, capsys):
+    """49 of a shared 50/day used: the wise panel asks one model there, not all three."""
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    quota.record("shared", "s0", 49)
+    pool, post = _shared_pool(quota)
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    assert main(["ask", "hello", "--mode", "wise", "--second-opinion", "--opinions", "3"]) == 0
+
+    assert len(post.calls) == 1
+    assert _shared_used(quota) == 50
+
+
+def test_wise_second_opinion_rechecks_headroom_before_synthesis(quota, monkeypatch, capsys):
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    quota.record("shared", "s0", 49)
+    pool, post = _shared_pool(quota, other_rpd=1)
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    argv = ["ask", "hello", "--mode", "wise", "--second-opinion", "--opinions", "3", "--synthesize"]
+    assert main(argv) == 0
+
+    hosts = sorted(call["url"].split("/")[2] for call in post.calls)
+    assert hosts == ["other.test", "shared.test"]  # the panel only; no synthesis call
+    assert _shared_used(quota) == 50
+    assert "skipped: declared local free quota is exhausted" in capsys.readouterr().out
+
+
+def test_wise_second_opinion_refuses_when_declared_quota_is_exhausted(
+    quota, monkeypatch, capsys
+):
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    quota.record("shared", "s0", 50)
+    pool, post = _shared_pool(quota)
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+
+    assert main(["ask", "hello", "--mode", "wise", "--second-opinion"]) == 4
+
+    assert post.calls == []
+    assert "declared local free quota is exhausted" in capsys.readouterr().err

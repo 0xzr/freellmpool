@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, TextIO
 
@@ -117,6 +117,31 @@ def targets_with_declared_headroom(
     targets: Iterable[Any], snapshot: Mapping[str, int]
 ) -> list[Any]:
     return [target for target in targets if (target_remaining(target, snapshot) or 0) > 0]
+
+
+def shared_allowance(snapshot: Mapping[str, int]) -> Callable[[Any], bool]:
+    """Return ``take(target)`` for picking fan-out targets under shared daily caps.
+
+    Every pick spends one request, so a provider-wide allowance (OpenRouter's one
+    50/day across its free models) is drawn down as targets are picked, not checked
+    per model. ``take`` spends one request of the target's provider allowance, or
+    returns False (spending nothing) once that allowance is gone. A provider without
+    a shared cap is always taken.
+    """
+    left: dict[str, int] = {}
+
+    def take(target: Any) -> bool:
+        provider = target.provider
+        shared = _shared_rpd(provider)
+        if shared <= 0:
+            return True
+        remaining = left.get(provider.id, shared - provider_used(snapshot, provider.id))
+        if remaining <= 0:
+            return False
+        left[provider.id] = remaining - 1
+        return True
+
+    return take
 
 
 def provider_ids_with_declared_headroom(
