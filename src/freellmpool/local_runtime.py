@@ -792,6 +792,16 @@ def import_runtime(runtime: LocalRuntime, *, path: Path | None = None) -> Path:
         else:
             separator = "" if not existing else ("\n" if existing.endswith("\n") else "\n\n")
             updated = existing + separator + block
+        # An existing ``provider = []`` or ``[provider]`` table cannot take a
+        # ``[[provider]]`` entry; never replace a valid file with invalid TOML.
+        try:
+            written = _provider_ids(updated)
+        except ValueError:
+            written = ()
+        if runtime.provider_id not in written:
+            raise ValueError(
+                "existing provider catalog does not use [[provider]] entries; refusing import"
+            )
         # Re-assert the private-file contract even for an idempotent re-import.
         _atomic_write(access, updated)
     return path
