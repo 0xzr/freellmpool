@@ -1458,7 +1458,8 @@ class Pool:
                 prompt_tokens=reply.prompt_tokens or 0,
                 completion_tokens=reply.completion_tokens or 0,
             )
-            if self._cache is not None and cache_key is not None:
+            # A cut-off answer is never cached: a hit would replay it as complete.
+            if self._cache is not None and cache_key is not None and not reply.finish_reason:
                 self._cache.put(
                     cache_key,
                     {
@@ -1498,7 +1499,9 @@ class Pool:
         """Stream content deltas with token-level streaming.
 
         Yields a meta dict ``{"provider", "model"}`` first, then content-delta
-        strings. Failover happens *before* the first token (on a non-200); once
+        strings. If the provider stopped early, the same meta dict gains
+        ``finish_reason`` ("length" or "content_filter") once the stream is
+        drained. Failover happens *before* the first token (on a non-200); once
         tokens flow, freellmpool is committed to that provider. Gemini-adapter
         providers are skipped (no OpenAI-shape stream). ``timeout`` is one
         overall deadline shared by every pre-stream failover attempt.
@@ -1575,6 +1578,7 @@ class Pool:
                 emit(self._on_event, "circuit_skip", target=target.name, stream=True)
                 continue
             emit(self._on_event, "attempt", target=target.name, stream=True)
+            outcome: dict[str, Any] = {}
             gen = _client.stream_call(
                 target.provider,
                 target.model,
@@ -1585,6 +1589,7 @@ class Pool:
                 temperature=temperature,
                 timeout=remaining,
                 stream_post=self._stream_post,
+                outcome=outcome,
             )
             try:
                 first = next(gen)  # triggers connection + status check
@@ -1647,11 +1652,12 @@ class Pool:
             )
             self.quota.record(target.provider.id, target.model)
             self._bump_stats(requests=1)
-            yield {
+            meta: dict[str, Any] = {
                 "provider": target.provider.id,
                 "model": target.model,
                 "attempts": len(attempts) + 1,
             }
+            yield meta
             # Accumulate the streamed text so we can record token usage when the stream
             # ends. Providers rarely send a usage block on a stream, so without this the
             # session + lifetime token / savings totals — and the dashboard's tok/s — never
@@ -1680,6 +1686,8 @@ class Pool:
                 raise
             else:
                 drained = True
+                if outcome.get("finish_reason"):
+                    meta["finish_reason"] = outcome["finish_reason"]
                 self.metrics.record_success(target.name, latency_ms)
                 self._record_route_success(target, latency_ms, lease)
             finally:

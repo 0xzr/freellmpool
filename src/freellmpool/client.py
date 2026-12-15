@@ -71,6 +71,25 @@ def _token_count(value: object) -> int | None:
     return None
 
 
+# Provider stop reasons that mean "the answer is not complete", normalized to the
+# OpenAI names. Anything else (stop, tool_calls, STOP, ...) is a normal finish.
+_EARLY_FINISH = {
+    "length": "length",
+    "max_tokens": "length",
+    "MAX_TOKENS": "length",
+    "content_filter": "content_filter",
+    "SAFETY": "content_filter",
+    "RECITATION": "content_filter",
+    "BLOCKLIST": "content_filter",
+    "PROHIBITED_CONTENT": "content_filter",
+    "SPII": "content_filter",
+}
+
+
+def _early_finish(value: object) -> str | None:
+    return _EARLY_FINISH.get(value) if isinstance(value, str) else None
+
+
 def _usage_of(body: dict[str, Any], key: str = "usage") -> dict[str, Any]:
     usage = body.get(key)
     return usage if isinstance(usage, dict) else {}
@@ -129,6 +148,7 @@ def _openai_reply(provider: Any, model: str, body: dict[str, Any]) -> Reply:
         prompt_tokens=_token_count(usage.get("prompt_tokens")),
         completion_tokens=_token_count(usage.get("completion_tokens")),
         message=message,
+        finish_reason=_early_finish(choices[0].get("finish_reason")),
     )
 
 
@@ -150,6 +170,7 @@ def _gemini_reply(provider: Any, model: str, body: dict[str, Any]) -> Reply:
         raw=body,
         prompt_tokens=_token_count(usage.get("promptTokenCount")),
         completion_tokens=_token_count(usage.get("candidatesTokenCount")),
+        finish_reason=_early_finish(candidates[0].get("finishReason")),
     )
 
 
@@ -505,12 +526,15 @@ def stream_call(
     temperature: float = 0.0,
     timeout: float = 90.0,
     stream_post: StreamPostFn = default_stream_post,
+    outcome: dict[str, Any] | None = None,
 ) -> Iterator[str]:
     """Stream content deltas from an OpenAI-shape provider.
 
     Raises :class:`ProviderHTTPError` on the first iteration if the provider did
     not return 200 — so the router can still fail over *before* any bytes are
     sent to the client. Once tokens start flowing there is no mid-stream failover.
+    If the provider stops early (length, content filter), ``outcome`` (when
+    given) receives ``finish_reason``.
     """
     base_url = provider.base_url
     if provider.adapter == "cloudflare":
@@ -592,6 +616,9 @@ def stream_call(
             content = delta.get("content") if isinstance(delta, dict) else None
             if isinstance(content, str) and content:
                 yield content
+            early = _early_finish(choice.get("finish_reason")) if isinstance(choice, dict) else None
+            if early and outcome is not None:
+                outcome["finish_reason"] = early
         if not done:
             raise ProviderHTTPError(
                 502,

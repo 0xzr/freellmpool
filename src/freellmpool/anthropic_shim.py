@@ -164,6 +164,16 @@ def _tool_choice(choice: Any) -> Any:
     return None
 
 
+_ANTHROPIC_EARLY_STOP = {"length": "max_tokens", "content_filter": "refusal"}
+
+
+def anthropic_stop_reason(finish_reason: object, default: str = "end_turn") -> str:
+    """Anthropic ``stop_reason`` for a pool finish_reason (None = normal stop)."""
+    if isinstance(finish_reason, str):
+        return _ANTHROPIC_EARLY_STOP.get(finish_reason, default)
+    return default
+
+
 def _content_blocks(reply: Any) -> tuple[list[dict[str, Any]], str]:
     """Build Anthropic content blocks + stop_reason from a pool Reply."""
     blocks: list[dict[str, Any]] = []
@@ -185,9 +195,9 @@ def _content_blocks(reply: Any) -> tuple[list[dict[str, Any]], str]:
                     "input": inp,
                 }
             )
-        return blocks, "tool_use"
+        return blocks, anthropic_stop_reason(getattr(reply, "finish_reason", None), "tool_use")
     blocks.append({"type": "text", "text": reply.text})
-    return blocks, "end_turn"
+    return blocks, anthropic_stop_reason(getattr(reply, "finish_reason", None))
 
 
 def reply_to_message(reply: Any, model: str, msg_id: str = "msg_freellmpool") -> dict[str, Any]:

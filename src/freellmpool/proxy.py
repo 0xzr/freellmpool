@@ -44,7 +44,13 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
-from .anthropic_shim import estimate_tokens, reply_to_message, reply_to_sse, request_to_chat
+from .anthropic_shim import (
+    anthropic_stop_reason,
+    estimate_tokens,
+    reply_to_message,
+    reply_to_sse,
+    request_to_chat,
+)
 from .config import known_aliases, resolve_alias
 from .errors import (
     AllProvidersExhausted,
@@ -1081,7 +1087,11 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                             {
                                 "type": "message_delta",
                                 "delta": {
-                                    "stop_reason": "end_turn",
+                                    "stop_reason": anthropic_stop_reason(
+                                        meta.get("finish_reason")
+                                        if isinstance(meta, dict)
+                                        else None
+                                    ),
                                     "stop_sequence": None,
                                 },
                                 "usage": {"output_tokens": output_tokens},
@@ -1525,7 +1535,13 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                         _chunk_block(cid, model_id, content=delta, created=created).encode()
                     )
                 self.wfile.write(
-                    _chunk_block(cid, model_id, finish="stop", created=created).encode()
+                    _chunk_block(
+                        cid,
+                        model_id,
+                        finish=(meta.get("finish_reason") if isinstance(meta, dict) else None)
+                        or "stop",
+                        created=created,
+                    ).encode()
                 )
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
@@ -1761,7 +1777,11 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                 if succeeded and not disconnected:
                     text = "".join(text_parts)
                     part = {"type": "output_text", "text": text, "annotations": []}
-                    item = _responses_text_item(item_id, text, "completed")
+                    incomplete = _responses_incomplete(
+                        meta.get("finish_reason") if isinstance(meta, dict) else None
+                    )
+                    status = "incomplete" if incomplete else "completed"
+                    item = _responses_text_item(item_id, text, status)
                     try:
                         emit(
                             "response.output_text.done",
@@ -1793,15 +1813,16 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                             },
                         )
                         emit(
-                            "response.completed",
+                            f"response.{status}",
                             {
-                                "type": "response.completed",
+                                "type": f"response.{status}",
                                 "response": _responses_live_text_object(
                                     provider_id,
                                     model_name,
                                     text,
                                     created_at=created_at,
-                                    status="completed",
+                                    status=status,
+                                    incomplete_details=incomplete,
                                 ),
                             },
                         )
@@ -2060,6 +2081,7 @@ def _to_openai_response(reply: Any) -> dict[str, Any]:
     if reply.message and reply.message.get("tool_calls"):
         message["tool_calls"] = reply.message["tool_calls"]
         finish = "tool_calls"
+    finish = getattr(reply, "finish_reason", None) or finish
     return {
         "id": f"chatcmpl-freellmpool-{reply.provider_id}",
         "object": "chat.completion",
@@ -2617,7 +2639,7 @@ def _sse_chunks(reply: Any) -> Iterator[Any]:
                 "choices": [{"index": 0, "delta": {"tool_calls": indexed}, "finish_reason": None}],
             }
         )
-    finish = "tool_calls" if tool_calls else "stop"
+    finish = getattr(reply, "finish_reason", None) or ("tool_calls" if tool_calls else "stop")
     yield block({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
     yield "data: [DONE]\n\n"
 
@@ -2838,6 +2860,7 @@ def _responses_live_text_object(
     created_at: int,
     status: str,
     error: dict[str, Any] | None = None,
+    incomplete_details: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the response snapshot carried by live Responses SSE terminals."""
     finished = status == "completed"
@@ -2847,7 +2870,7 @@ def _responses_live_text_object(
         output.append(_responses_text_item(f"msg-{provider_id}", text, item_status))
     output_tokens = max(0, len(text) // 4)
     usage = None
-    if finished:
+    if status in ("completed", "incomplete"):
         usage = {
             "input_tokens": 0,
             "output_tokens": output_tokens,
@@ -2860,7 +2883,7 @@ def _responses_live_text_object(
         "status": status,
         "completed_at": int(time.time()) if finished else None,
         "error": error,
-        "incomplete_details": None,
+        "incomplete_details": incomplete_details,
         "instructions": None,
         "max_output_tokens": None,
         "model": f"{provider_id}/{model_name}",
@@ -2883,15 +2906,26 @@ def _responses_live_text_object(
     }
 
 
+def _responses_incomplete(finish_reason: object) -> dict[str, Any] | None:
+    """Responses ``incomplete_details`` for an early stop, or None when complete."""
+    if finish_reason == "length":
+        return {"reason": "max_output_tokens"}
+    if finish_reason == "content_filter":
+        return {"reason": "content_filter"}
+    return None
+
+
 def _to_responses_object(reply: Any) -> dict[str, Any]:
     rid = f"resp-freellmpool-{reply.provider_id}"
+    incomplete = _responses_incomplete(getattr(reply, "finish_reason", None))
+    status = "incomplete" if incomplete else "completed"
     output = []
     if reply.text:
         output.append(
             {
                 "type": "message",
                 "id": f"msg-{reply.provider_id}",
-                "status": "completed",
+                "status": status,
                 "role": "assistant",
                 "content": [
                     {
@@ -2908,7 +2942,7 @@ def _to_responses_object(reply: Any) -> dict[str, Any]:
             {
                 "type": "message",
                 "id": f"msg-{reply.provider_id}",
-                "status": "completed",
+                "status": status,
                 "role": "assistant",
                 "content": [{"type": "output_text", "text": "", "annotations": []}],
             }
@@ -2917,10 +2951,10 @@ def _to_responses_object(reply: Any) -> dict[str, Any]:
         "id": rid,
         "object": "response",
         "created_at": int(time.time()),
-        "status": "completed",
-        "completed_at": int(time.time()),
+        "status": status,
+        "completed_at": None if incomplete else int(time.time()),
         "error": None,
-        "incomplete_details": None,
+        "incomplete_details": incomplete,
         "instructions": None,
         "max_output_tokens": None,
         "model": f"{reply.provider_id}/{reply.model}",
@@ -3080,7 +3114,8 @@ def _responses_sse_events(reply: Any) -> Iterator[Any]:
                 "item": item,
             },
         )
-    yield event("response.completed", {"type": "response.completed", "response": obj})
+    terminal = f"response.{obj['status']}"
+    yield event(terminal, {"type": terminal, "response": obj})
 
 
 def serve(

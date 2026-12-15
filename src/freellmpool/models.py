@@ -78,6 +78,8 @@ class Reply:
     attempts: int = 1  # how many providers were tried before this one succeeded
     message: dict[str, Any] | None = None  # raw assistant message (carries tool_calls, etc.)
     cached: bool = False  # True if served from the response cache
+    # "length" or "content_filter" when the provider stopped early; None otherwise.
+    finish_reason: str | None = None
 
     def __str__(self) -> str:  # pragma: no cover - convenience
         return self.text
