@@ -297,3 +297,58 @@ def test_cache_disabled_by_default(providers, env, quota):
     pool.ask("hello")
     pool.ask("hello")
     assert len(post.calls) == 2  # both hit the provider
+
+
+def test_cache_key_changes_with_entry_version(monkeypatch):
+    import freellmpool.cache as cache_module
+
+    args = ([{"role": "user", "content": "hi"}], None, None, 16, 0.0, None)
+    current = Cache.make_key(*args)
+    monkeypatch.setattr(cache_module, "_ENTRY_VERSION", 1)
+    assert Cache.make_key(*args) != current
+
+
+def test_cached_answer_from_a_removed_target_is_not_served(providers, env, quota, tmp_path):
+    cache = Cache(ttl=999.0, path=tmp_path / "c.db")
+    first = Pool(providers[:1], quota=quota, env=env, post=make_post({}), cache=cache)
+    assert first.ask("hello").provider_id == "alpha"
+
+    post = make_post({})
+    second = Pool(providers[1:2], quota=quota, env=env, post=post, cache=cache)
+    reply = second.ask("hello")
+
+    assert reply.provider_id == "beta" and not reply.cached
+    assert len(post.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"text": None, "provider_id": "alpha", "model": "alpha-small"},
+        {"text": "ok", "provider_id": "alpha", "model": "alpha-small", "message": "x"},
+        {"text": "ok", "provider_id": 3, "model": "alpha-small"},
+    ],
+)
+def test_malformed_cache_entries_are_misses(providers, env, quota, tmp_path, entry):
+    cache = Cache(ttl=999.0, path=tmp_path / "c.db")
+    pool = Pool(providers[:1], quota=quota, env=env, post=make_post({}), cache=cache)
+    pool.ask("hello")
+    [key] = _keys(cache)
+    cache.put(key, entry)
+    assert not pool.ask("hello").cached
+
+
+def test_cached_string_usage_counters_are_normalized(providers, env, quota, tmp_path):
+    cache = Cache(ttl=999.0, path=tmp_path / "c.db")
+    pool = Pool(providers[:1], quota=quota, env=env, post=make_post({}), cache=cache)
+    pool.ask("hello")
+    key = next(iter(_keys(cache)))
+    cache.put(key, {"text": "ok", "provider_id": "alpha", "model": "alpha-small",
+                    "prompt_tokens": "7", "completion_tokens": "x"})
+    reply = pool.ask("hello")
+    assert reply.cached and reply.prompt_tokens == 7 and reply.completion_tokens is None
+
+
+def _keys(cache):
+    with sqlite3.connect(cache.path) as conn:
+        return [row[0] for row in conn.execute("SELECT key FROM cache")]

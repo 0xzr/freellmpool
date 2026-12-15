@@ -444,7 +444,6 @@ class AsyncPool:
             cached = _cached_reply(
                 await asyncio.to_thread(p._cache.get, cache_key),  # blocking sqlite off-loop
                 candidates,
-                feature_gated=bool(features) and not exact_pin and p.conformance is not None,
             )
             if cached is not None:
                 emit(p._on_event, "cache_hit", key=cache_key)

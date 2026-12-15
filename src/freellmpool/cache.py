@@ -35,6 +35,9 @@ def default_max_entries() -> int:
         return 10000
 
 
+# 2: 0.14.0 stopped caching cut-off replies and tightened tool/JSON checks.
+_ENTRY_VERSION = 2
+
 class Cache:
     def __init__(
         self,
@@ -81,6 +84,9 @@ class Cache:
         try:
             payload = json.dumps(
                 {
+                    # Bump when stored replies or the checks a reply must pass
+                    # change, so entries written by an older version never hit.
+                    "version": _ENTRY_VERSION,
                     "messages": messages,
                     "model": model,
                     "providers": sorted(providers) if providers else None,

@@ -189,29 +189,31 @@ def _cache_entry(reply: Reply) -> dict[str, Any]:
     }
 
 
-def _cached_reply(
-    hit: dict[str, Any] | None,
-    candidates: Iterable[Target],
-    *,
-    feature_gated: bool,
-) -> Reply | None:
-    """A cache hit as a Reply, or None when it cannot serve this request: for a
-    feature-gated request the cached target must still be a candidate."""
-    if hit is None:
+def _cached_reply(hit: dict[str, Any] | None, candidates: Iterable[Target]) -> Reply | None:
+    """A cache hit as a Reply, or None when it cannot serve this request: the
+    entry must be well formed and its target must still be a candidate (it may
+    have been disabled, removed, or excluded by a feature requirement since)."""
+    if not isinstance(hit, dict):
         return None
-    if feature_gated and not any(
-        target.provider.id == hit.get("provider_id") and target.model == hit.get("model")
-        for target in candidates
+    text, provider_id, model = hit.get("text"), hit.get("provider_id"), hit.get("model")
+    message = hit.get("message")
+    if not (
+        isinstance(text, str)
+        and isinstance(provider_id, str)
+        and isinstance(model, str)
+        and (message is None or isinstance(message, dict))
     ):
         return None
+    if not any(t.provider.id == provider_id and t.model == model for t in candidates):
+        return None
     return Reply(
-        text=hit.get("text", ""),
-        provider_id=hit.get("provider_id", "cache"),
-        model=hit.get("model", "?"),
+        text=text,
+        provider_id=provider_id,
+        model=model,
         raw={},
-        prompt_tokens=hit.get("prompt_tokens"),
-        completion_tokens=hit.get("completion_tokens"),
-        message=hit.get("message"),
+        prompt_tokens=_client._token_count(hit.get("prompt_tokens")),
+        completion_tokens=_client._token_count(hit.get("completion_tokens")),
+        message=message,
         cached=True,
     )
 
@@ -1343,11 +1345,7 @@ class Pool:
                 protocol=protocol,
                 task=resolved_task,
             )
-            cached = _cached_reply(
-                self._cache.get(cache_key),
-                candidates,
-                feature_gated=bool(features) and not exact_pin and self.conformance is not None,
-            )
+            cached = _cached_reply(self._cache.get(cache_key), candidates)
             if cached is not None:
                 emit(self._on_event, "cache_hit", key=cache_key)
                 self._bump_stats(cache_hits=1)
