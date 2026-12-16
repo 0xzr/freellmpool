@@ -18,6 +18,13 @@ All notable changes to this project are documented here. The format is based on
   `upstage/solar-mini-4-5` twin is not cataloged. The catalog now has 120
   enabled chat routes (135 capability routes).
 
+### Changed
+- The release checklist now applies the documented GitHub About description,
+  and a test keeps that description, its `gh repo edit --description` command,
+  and the PyPI summary on one string. The live About text had stayed on 0.12-era
+  counts (22 providers, 178 routes) while the docs said the refresh was applied;
+  it now matches the docs again.
+
 ### Fixed
 - The strict type check passes again under mypy 2.5.0, released on 2026-12-16,
   which asked for an explicit type on the Responses stream's `created` event
