@@ -61,7 +61,7 @@ What it does:
 Current catalog:
 
 - 24 cataloged providers
-- 119 enabled chat routes
+- 117 enabled chat routes
 - 467 cataloged chat models
 - keyless start when default keyless routes are available, more capacity when
   you add your own free keys

@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+- `meta/muse-ember-1.1:free` is disabled on Kilo and OpenRouter. Both answered
+  404 in two passes on 2026-12-16 (Kilo: "does not exist"; OpenRouter:
+  "unavailable for free", only the paid slug is left), and both free listings
+  dropped it. The catalog now has 117 enabled chat routes (132 capability
+  routes).
+- The results card (`assets/tokenmax-results.svg`) shows 24 cataloged providers;
+  since Vaaya it still showed 23. The count gate and the card test only checked
+  the SVG description, so they now also check the visible metrics.
+
 ### Fixed
 - A request no longer sleeps on one provider's Retry-After while another
   provider's model is ready. When every first-choice route failed, the router

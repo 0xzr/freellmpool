@@ -659,6 +659,14 @@ def test_packaged_catalog_reflects_october_7_local_refresh():
             assert route.enabled and not route.auto, f"{provider_id}/{name}"
 
 
+def test_packaged_catalog_disables_muse_ember_free_after_repeat_404s():
+    """Kilo and OpenRouter answered 404 for the free Muse Ember slug twice on 2026-12-16."""
+    providers = {p.id: p for p in load_catalog()}
+    for provider_id in ("kilo", "openrouter"):
+        row = next(m for m in providers[provider_id].models if m.name == "meta/muse-ember-1.1:free")
+        assert not row.enabled, provider_id
+
+
 def test_packaged_catalog_reflects_december_15_local_refresh():
     """Dispositions from docs/MODEL_ACTIVITY_AUDIT_2026-12-15.md."""
     providers = {provider.id: provider for provider in load_catalog()}
@@ -741,12 +749,10 @@ def test_packaged_catalog_reflects_december_15_local_refresh():
     # Three repeat non-empty completions, all within 15 s: automatic.
     automatic = {
         "kilo": {
-            "meta/muse-ember-1.1:free",
             "nvidia/nemotron-3.5-super-vl:free",
             "recursive/flint-v1.1:free",
         },
         "openrouter": {
-            "meta/muse-ember-1.1:free",
             "nvidia/nemotron-3.5-super-vl:free",
             "recursive/flint-v1.1:free",
         },

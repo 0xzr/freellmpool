@@ -127,8 +127,9 @@ models = [
     { name = "kwaipilot/kat-coder-pro-v2.5:free", rpd = 0, enabled = false },
     # Three repeat non-empty completions on 2026-10-07.
     { name = "inclusionai/ling-3.0-flash-sante:free", rpd = 0, enabled = false },
+    # 404 "does not exist" in two passes on 2026-12-16 and gone from the listing.
+    { name = "meta/muse-ember-1.1:free", rpd = 0, enabled = false },
     # Three repeat non-empty keyless completions on 2026-12-15, all within 2.1 s.
-    { name = "meta/muse-ember-1.1:free", rpd = 0 },
     { name = "nvidia/nemotron-3.5-super-vl:free", rpd = 0 },
     { name = "recursive/flint-v1.1:free", rpd = 0 },
 ]
@@ -510,9 +511,11 @@ models = [
     { name = "apodex/apodex-1.1-mini:free", rpd = 0, enabled = false },
     # Three repeat non-empty completions on 2026-10-07.
     { name = "inclusionai/ling-3.0-flash-sante:free", rpd = 0, enabled = false },
+    # 404 "unavailable for free" (only the paid slug is left) in two passes on
+    # 2026-12-16 and gone from the free listing.
+    { name = "meta/muse-ember-1.1:free", rpd = 50, enabled = false },
     # Three repeat non-empty completions on 2026-12-15, all within 3.9 s. The 1.7B
     # liquid/lfm-3 route stays pin-only.
-    { name = "meta/muse-ember-1.1:free", rpd = 50 },
     { name = "nvidia/nemotron-3.5-super-vl:free", rpd = 50 },
     { name = "recursive/flint-v1.1:free", rpd = 50 },
     { name = "liquid/lfm-3-1.7b:free", rpd = 50, auto = false },

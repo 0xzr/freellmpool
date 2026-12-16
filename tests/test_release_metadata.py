@@ -384,7 +384,7 @@ def test_pypi_metadata_has_launch_surfaces() -> None:
     assert len(project["description"]) <= 120
     assert f"> {project['description']}" in discovery
     assert (
-        "Catalog on `main`: 24 cataloged providers, 119 enabled chat routes, 467"
+        "Catalog on `main`: 24 cataloged providers, 117 enabled chat routes, 467"
         in promotion
     )
 
