@@ -71,6 +71,13 @@ _MAX_CLASSIFICATION = 64
 _SAFE_CLASSIFICATION = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _MAX_CANARY_FEATURES = len(FEATURES)
 _CANARY_MAX_TOKENS = 16
+# A reasoning model spends output tokens on hidden reasoning before it answers,
+# so 16 leaves it nothing to answer with: gpt-oss replies empty, and Groq turns
+# the forced tool call into 400 tool_use_failed, which reads as "unsupported"
+# and drops the route from tool requests. The tool canary measured about 100
+# tokens on gpt-oss-120b; 512 leaves room while staying far under the
+# 4,096-token floor routed requests get.
+_CANARY_REASONING_MAX_TOKENS = 512
 _OK_PROMPT = "Reply with exactly OK."
 _JSON_PROMPT = 'Return exactly this JSON object: {"ok":true}'
 _TOOL_PROMPT = "Call record_number exactly once with number 7. Do not answer in text."
@@ -481,6 +488,13 @@ def classify_canary_exception(exc: Exception) -> str:
     return "transport"
 
 
+def _canary_max_tokens(model: str) -> int:
+    """The output budget a canary sends: small, but enough for a reasoning model."""
+    from .client import _is_thinking
+
+    return _CANARY_REASONING_MAX_TOKENS if _is_thinking(model) else _CANARY_MAX_TOKENS
+
+
 def _normalized_ok(text: str) -> bool:
     return text.strip().rstrip(".").strip().casefold() == "ok"
 
@@ -582,6 +596,7 @@ def run_target_canaries(
         # stream; an injected stream callable keeps its own signature.
         stream_fn = stream_fn or functools.partial(client.stream_call, enforce_thinking_floor=False)
     api_key = provider.api_key(env)
+    budget = _canary_max_tokens(model)
     target = None
     if quota is not None:
         from .mode import target_remaining
@@ -607,7 +622,7 @@ def run_target_canaries(
                         [{"role": "user", "content": _OK_PROMPT}],
                         api_key=api_key,
                         env=env,
-                        max_tokens=_CANARY_MAX_TOKENS,
+                        max_tokens=budget,
                         temperature=0.0,
                         timeout=bounded_timeout,
                     )
@@ -640,7 +655,7 @@ def run_target_canaries(
                     translated = request_to_chat(
                         {
                             "model": model,
-                            "max_tokens": _CANARY_MAX_TOKENS,
+                            "max_tokens": budget,
                             "messages": [{"role": "user", "content": _OK_PROMPT}],
                         }
                     )
@@ -676,7 +691,7 @@ def run_target_canaries(
                     messages,
                     api_key=api_key,
                     env=env,
-                    max_tokens=_CANARY_MAX_TOKENS,
+                    max_tokens=budget,
                     temperature=0.0,
                     timeout=bounded_timeout,
                     enforce_thinking_floor=False,
