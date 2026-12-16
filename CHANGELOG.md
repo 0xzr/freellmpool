@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.14.2] — 2026-12-16
+
+Adds the Vaaya provider and fixes protocol canaries for reasoning models.
+
 ### Added
 - **Vaaya provider.** A `VAAYA_API_KEY` adds four free chat routes
   (`openai/gpt-oss-120b:free`, `openai/gpt-oss-20b:free`,

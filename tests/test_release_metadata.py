@@ -19,7 +19,7 @@ def test_release_metadata_versions_match_package() -> None:
     demo = (ROOT / "assets" / "demo.svg").read_text()
     readme = (ROOT / "README.md").read_text()
 
-    assert version == "0.14.1"
+    assert version == "0.14.2"
     assert __version__ == version
     assert server["version"] == version
     assert server["packages"][0]["version"] == version
@@ -318,7 +318,7 @@ def test_pages_dates_match_current_documentation_pass() -> None:
     ) in sitemap
     assert (
         "<loc>https://0xzr.github.io/freellmpool/free-llm-api-providers-list.html</loc>"
-        "<lastmod>2026-12-15</lastmod>"
+        "<lastmod>2026-12-16</lastmod>"
     ) in sitemap
 
 

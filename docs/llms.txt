@@ -13,10 +13,10 @@
 > buffered, and stream failover is allowed only before the downstream response is committed.
 
 ## Release status
-- Latest release: 0.14.1, a bug-fix release on 0.14.0 (`NO_PROXY` parsing,
-  UTF-8 BOM config files, unique proxy reply IDs). GitHub and PyPI include the
-  Claude Code plugin, the
-  OpenCode v2 plugins, the Requesty provider, the keyless proxy's browser guard,
+- Latest release: 0.14.2, which adds the Vaaya provider and fixes canaries for
+  reasoning models (0.14.1 fixed `NO_PROXY` parsing, UTF-8 BOM config files,
+  unique proxy reply IDs). GitHub and PyPI include the Claude Code plugin, the
+  OpenCode v2 plugins, the Vaaya and Requesty providers, the keyless proxy's browser guard,
   MCP recipe path confinement, `spread` routing, `/livez`, `/readyz`,
   `/v1/providers`, `/v1/models?ready=true`, and the 2026-12-15 catalog refresh.
 - OpenCode npm registry publication is pending; `opencode-freellmpool` and
