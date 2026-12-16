@@ -109,8 +109,7 @@ def load_inventory(path: Path | None = None) -> list[KeyRecord]:
     """Load [[keys]] records from TOML. Missing or invalid files return []."""
     path = path or default_inventory_path()
     try:
-        with path.open("rb") as fh:
-            data = tomllib.load(fh)
+        data = tomllib.loads(path.read_bytes().decode("utf-8-sig"))
     except (OSError, ValueError, RecursionError):  # TOMLDecodeError and bad UTF-8 are ValueErrors
         return []
     records = []
@@ -188,9 +187,10 @@ def _keys_lock(*paths: Path) -> Iterator[None]:
 def read_existing_toml(path: Path) -> tuple[str, dict[str, Any]]:
     """Read and parse a file we are about to rewrite: ("", {}) if it does not
     exist, and a ValueError if it exists but cannot be read, so it is never
-    overwritten."""
+    overwritten. A leading UTF-8 BOM (some Windows editors add one) is dropped,
+    as the config loader drops it, so the rewrite is plain UTF-8."""
     try:
-        text = path.read_bytes().decode("utf-8")
+        text = path.read_bytes().decode("utf-8-sig")
         return text, tomllib.loads(text)
     except FileNotFoundError:
         return "", {}

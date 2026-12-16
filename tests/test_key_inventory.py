@@ -405,3 +405,22 @@ def test_inventory_append_locks_the_inventory_it_writes(tmp_path, monkeypatch):
     writer.join(10)
 
     assert [record.provider for record in load_inventory(inventory)] == ["groq"]
+
+
+def test_key_writers_accept_a_bom_signed_config_and_inventory(tmp_path):
+    import codecs
+    import tomllib
+
+    config = tmp_path / "config.toml"
+    inventory = tmp_path / "keys.toml"
+    config.write_text('[settings]\nlabel = "Caf\u00e9"\n[keys]\nA_KEY = "a"\n', encoding="utf-8-sig")
+    inventory.write_text('[[keys]]\nprovider = "groq"\nenv_var = "GROQ_API_KEY"\n', encoding="utf-8-sig")
+
+    assert [r.provider for r in load_inventory(inventory)] == ["groq"]
+    upsert_config_key("B_KEY", "b", config)
+    append_inventory_record(KeyRecord(provider="vaaya", env_var="VAAYA_API_KEY"), inventory)
+
+    assert not config.read_bytes().startswith(codecs.BOM_UTF8)
+    data = tomllib.loads(config.read_text(encoding="utf-8"))
+    assert data == {"settings": {"label": "Caf\u00e9"}, "keys": {"A_KEY": "a", "B_KEY": "b"}}
+    assert [r.provider for r in load_inventory(inventory)] == ["groq", "vaaya"]

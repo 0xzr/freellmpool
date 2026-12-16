@@ -657,7 +657,8 @@ def _read_catalog(access: _CatalogAccess) -> str:
             raise ValueError("local runtime catalog changed during read") from None
         if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(opened, named):
             raise ValueError("local runtime catalog must be a stable regular file")
-        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        # utf-8-sig: a leading BOM is dropped, as the catalog loader drops it.
+        with os.fdopen(fd, "r", encoding="utf-8-sig") as handle:
             fd = -1
             text = handle.read()
         _assert_catalog_parent(access)
