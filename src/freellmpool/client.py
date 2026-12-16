@@ -38,6 +38,7 @@ _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 # if the caller left max_tokens at a small default.
 _THINKING_HINTS = (
     "glm-4.7",
+    "glm-5",  # GLM-5.x reasons first; a small budget comes back with no content
     "-r1",
     "reasoning",
     "thinking",

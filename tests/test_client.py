@@ -81,6 +81,13 @@ def test_thinking_model_bumps_max_tokens():
     assert seen["max_tokens"] >= 4096  # reasoning model got headroom
 
 
+def test_glm_5_family_gets_reasoning_headroom():
+    """GLM-5.3 free answered empty at max_tokens=24 on Kilo and OpenRouter (2026-12-16)."""
+    for model in ("z-ai/glm-5.3:free", "zai/glm-5.2", "glm-5.3-flash"):
+        assert C.effective_max_tokens(model, 24) == C._THINKING_FLOOR, model
+    assert C.effective_max_tokens("z-ai/glm-5.3:free", 24, thinking_floor=False) == 24
+
+
 def test_thinking_model_floor_can_be_disabled_for_strictly_bounded_canary():
     seen = {}
 

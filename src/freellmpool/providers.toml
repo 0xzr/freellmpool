@@ -132,6 +132,10 @@ models = [
     # Three repeat non-empty keyless completions on 2026-12-15, all within 2.1 s.
     { name = "nvidia/nemotron-3.5-super-vl:free", rpd = 0 },
     { name = "recursive/flint-v1.1:free", rpd = 0 },
+    # 429 "Provider returned error" on 2026-12-15; on 2026-12-16 three sequential
+    # non-empty keyless completions, all within 2.1 s. It reasons, so the client
+    # gives it the reasoning-token floor.
+    { name = "z-ai/glm-5.3:free", rpd = 0 },
 ]
 
 # OpenCode Zen: keyless OpenAI-compatible gateway. Free promotional routes expire
@@ -519,6 +523,10 @@ models = [
     { name = "nvidia/nemotron-3.5-super-vl:free", rpd = 50 },
     { name = "recursive/flint-v1.1:free", rpd = 50 },
     { name = "liquid/lfm-3-1.7b:free", rpd = 50, auto = false },
+    # 429 "Provider returned error" on 2026-12-15; on 2026-12-16 three sequential
+    # non-empty completions, all within 2.6 s. It reasons, so the client gives it
+    # the reasoning-token floor.
+    { name = "z-ai/glm-5.3:free", rpd = 50 },
 ]
 
 # Requesty: OpenAI-compatible router. The no-card free tier allows 200 requests
