@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.14.1] — 2026-12-16
+
+A bug-fix release. Thank you to [@ujjwalD16](https://github.com/ujjwalD16) for
+spotting the `NO_PROXY` failure.
+
 ### Fixed
 - A `NO_PROXY` entry that httpx can't parse, such as a bracketed IPv6 address
   (`[::1]`, `[::1]:8080`), an IPv6 range, or a non-ASCII host name, no longer

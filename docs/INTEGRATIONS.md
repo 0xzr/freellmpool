@@ -17,7 +17,9 @@ model setting untouched — just set the base URL and any API key.
 
 ## Release status
 
-Latest release: 0.14.0. GitHub and PyPI both provide the Claude Code plugin,
+Latest release: 0.14.1, a bug-fix release on 0.14.0 (`NO_PROXY` parsing, UTF-8
+BOM config files, unique proxy reply IDs). GitHub and PyPI both provide the
+Claude Code plugin,
 the OpenCode v2 plugins, the Hermes profile, the readiness/provider operations
 APIs, `spread` routing, and the 2026-12-15 provider refresh. Install it with
 `python -m pip install freellmpool`.

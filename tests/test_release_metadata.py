@@ -19,7 +19,7 @@ def test_release_metadata_versions_match_package() -> None:
     demo = (ROOT / "assets" / "demo.svg").read_text()
     readme = (ROOT / "README.md").read_text()
 
-    assert version == "0.14.0"
+    assert version == "0.14.1"
     assert __version__ == version
     assert server["version"] == version
     assert server["packages"][0]["version"] == version
@@ -301,20 +301,20 @@ def test_pages_dates_match_current_documentation_pass() -> None:
     opencode_guide = (ROOT / "docs" / "run-opencode-on-free-models.html").read_text(
         encoding="utf-8"
     )
-    assert "Page updated 2026-12-15" in index
-    assert "Updated 2026-12-15" in agent_guide
-    assert "Updated 2026-12-15" in opencode_guide
+    assert "Page updated 2026-12-16" in index
+    assert "Updated 2026-12-16" in agent_guide
+    assert "Updated 2026-12-16" in opencode_guide
     assert (
         "<loc>https://0xzr.github.io/freellmpool/</loc>"
-        "<lastmod>2026-12-15</lastmod>"
+        "<lastmod>2026-12-16</lastmod>"
     ) in sitemap
     assert (
         "<loc>https://0xzr.github.io/freellmpool/run-coding-agents-on-free-models.html</loc>"
-        "<lastmod>2026-12-15</lastmod>"
+        "<lastmod>2026-12-16</lastmod>"
     ) in sitemap
     assert (
         "<loc>https://0xzr.github.io/freellmpool/run-opencode-on-free-models.html</loc>"
-        "<lastmod>2026-12-15</lastmod>"
+        "<lastmod>2026-12-16</lastmod>"
     ) in sitemap
     assert (
         "<loc>https://0xzr.github.io/freellmpool/free-llm-api-providers-list.html</loc>"
