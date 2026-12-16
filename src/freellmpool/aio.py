@@ -44,6 +44,7 @@ from .router import (
     _exhausted,
     _is_account_quota_exhaustion,
     _is_health_failure,
+    _next_attempt,
     _reply_problem,
 )
 from .routing_modes import normalize_routing_mode
@@ -475,12 +476,9 @@ class AsyncPool:
         ctx_overflow = False
         non_ctx_failure = False
         while pending or deferred or fallback:
-            if pending:
-                attempt = pending.popleft()
-            elif deferred:
-                attempt = deferred.popleft()
-            else:
-                attempt = fallback.popleft()
+            attempt = _next_attempt(
+                pending, deferred, fallback, unavailable_providers, p._clock()
+            )
             target = attempt.target
             is_deferred = attempt.retry_at is not None
             if is_deferred and target.provider.id in exhausted_accounts:

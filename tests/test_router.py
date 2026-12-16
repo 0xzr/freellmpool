@@ -571,6 +571,91 @@ def test_retry_after_sleep_is_deferred_until_distinct_provider_attempt(
     assert events == ["alpha", "beta", "sleep", "alpha"]
 
 
+def _deferral_providers():
+    from freellmpool.models import Model, Provider
+
+    return [
+        Provider(
+            id="alpha",
+            label="ALPHA",
+            adapter="openai",
+            base_url="https://alpha.test/v1",
+            auth="none",
+            models=(Model("shared"),),
+        ),
+        Provider(
+            id="beta",
+            label="BETA",
+            adapter="openai",
+            base_url="https://beta.test/v1",
+            auth="none",
+            models=(Model("shared"), Model("spare")),
+        ),
+    ]
+
+
+def test_ready_second_model_runs_before_waiting_on_retry_after(quota, monkeypatch):
+    """A 25 s Retry-After on one provider must not idle a request another can serve."""
+    from freellmpool import client as client_module
+    from freellmpool.client import HTTPResult
+
+    events: list[str] = []
+
+    def post_once(url, headers, body, timeout, deadline):
+        provider = "alpha" if "alpha.test" in url else "beta"
+        events.append(provider)
+        if provider == "alpha":
+            return HTTPResult(429, {"error": "slow"}, "slow", headers={"Retry-After": "25"})
+        if events.count("beta") == 1:
+            return HTTPResult(503, {"error": "down"}, "down")
+        return HTTPResult(200, openai_body("ok"), "ok")
+
+    def retry_delay(remaining, attempt, deadline, clock):
+        events.append("wait")
+        return 0.0
+
+    monkeypatch.setattr(client_module, "_post_once", post_once)
+    monkeypatch.setattr(client_module, "_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(client_module, "_retry_delay_seconds", retry_delay)
+    pool = Pool(_deferral_providers(), quota=quota, env={})
+
+    reply = pool.chat([{"role": "user", "content": "hi"}])
+    assert reply.provider_id == "beta"
+    assert events == ["alpha", "beta", "beta"]
+
+
+def test_rate_limited_provider_second_model_still_waits_for_retry(quota, monkeypatch):
+    """A second model on the provider that sent the 429 does not jump the wait."""
+    from freellmpool import client as client_module
+    from freellmpool.client import HTTPResult
+
+    events: list[str] = []
+
+    def post_once(url, headers, body, timeout, deadline):
+        provider = "alpha" if "alpha.test" in url else "beta"
+        events.append(provider)
+        if provider == "beta" and events.count("beta") == 1:
+            return HTTPResult(429, {"error": "slow"}, "slow", headers={"Retry-After": "25"})
+        if provider == "alpha":
+            return HTTPResult(500, {"error": "down"}, "down")
+        return HTTPResult(200, openai_body("ok"), "ok")
+
+    def retry_delay(remaining, attempt, deadline, clock):
+        events.append("wait")
+        return 0.0
+
+    monkeypatch.setattr(client_module, "_post_once", post_once)
+    monkeypatch.setattr(client_module, "_RETRY_BACKOFF_S", 30.0)
+    monkeypatch.setattr(client_module, "_retry_delay_seconds", retry_delay)
+    monkeypatch.setattr("freellmpool.router.time.sleep", lambda delay: None)
+    pool = Pool(_deferral_providers(), quota=quota, env={})
+
+    reply = pool.chat([{"role": "user", "content": "hi"}], providers=["beta", "alpha"])
+    assert reply.provider_id == "beta"
+    # beta's spare model is not tried while beta's own Retry-After is pending.
+    assert "beta" not in events[events.index("beta") + 1 : events.index("wait")]
+
+
 def test_local_pool_timeout_fails_over_without_poisoning_provider(
     quota, tmp_path, monkeypatch
 ):

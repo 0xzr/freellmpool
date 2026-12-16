@@ -403,6 +403,33 @@ def _provider_first_wave(targets: list[Target]) -> tuple[list[Target], list[Targ
     return first, remaining
 
 
+def _next_attempt(
+    pending: deque[_ChatAttempt],
+    deferred: deque[_ChatAttempt],
+    fallback: deque[_ChatAttempt],
+    unavailable_providers: set[str],
+    now: float,
+) -> _ChatAttempt:
+    """Pick the next attempt of one buffered chat (shared by sync and async).
+
+    The plan comes first. A deferred retry that still has to wait for its
+    Retry-After goes behind a fallback model whose provider has not rate-limited
+    this request, so one slow 429 never idles a request that another provider
+    can answer now. Once no such model is left, the deferred retry runs.
+    """
+    if pending:
+        return pending.popleft()
+    head = deferred[0] if deferred else None
+    if head is not None and head.retry_at is not None and head.retry_at > now:
+        for index, attempt in enumerate(fallback):
+            if attempt.target.provider.id not in unavailable_providers:
+                del fallback[index]
+                return attempt
+    if deferred:
+        return deferred.popleft()
+    return fallback.popleft()
+
+
 @dataclass
 class _ProviderOrderStats:
     """Precomputed routing stats for one provider in a candidate set."""
@@ -1021,7 +1048,9 @@ class Pool:
         once so a concurrent 429 cannot put it in both buckets. Among the rest,
         conformance-verified targets come first. With several usable providers,
         each tier tries one target per provider (those may defer a Retry-After)
-        before a second model of the same provider.
+        before a second model of the same provider. A deferred retry still waiting
+        on its Retry-After yields to a second model whose provider has not
+        rate-limited this request (``_next_attempt``).
         """
         now = self._clock()
         targets = [t for t in targets if t in verified] + [t for t in targets if t not in verified]
@@ -1412,12 +1441,9 @@ class Pool:
         ctx_overflow = False
         non_ctx_failure = False
         while pending or deferred or fallback:
-            if pending:
-                attempt = pending.popleft()
-            elif deferred:
-                attempt = deferred.popleft()
-            else:
-                attempt = fallback.popleft()
+            attempt = _next_attempt(
+                pending, deferred, fallback, unavailable_providers, self._clock()
+            )
             target = attempt.target
             is_deferred = attempt.retry_at is not None
             if is_deferred and target.provider.id in exhausted_accounts:
