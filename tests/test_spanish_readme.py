@@ -26,9 +26,9 @@ def test_spanish_readme_tracks_current_launch_surface():
 
     assert "Puede quedar por detrás" in spanish
     assert "![demostración de freellmpool tokenmax en terminal](assets/demo.svg)" in spanish
-    assert "23 proveedores" in spanish
-    assert "115 rutas de chat" in spanish
-    assert "463 modelos de chat" in spanish
+    assert "24 proveedores" in spanish
+    assert "119 rutas de chat" in spanish
+    assert "467 modelos de chat" in spanish
     assert "Última versión: 0.14.1" in spanish
     assert "main contiene cambios aún no publicados" not in spanish
     assert "0.11.4" not in spanish

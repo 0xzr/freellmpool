@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+- **Vaaya provider.** A `VAAYA_API_KEY` adds four free chat routes
+  (`openai/gpt-oss-120b:free`, `openai/gpt-oss-20b:free`,
+  `deepseek/deepseek-v4-flash:free`, `google/gemma-4-26b-a4b-it:free`) and a free
+  Whisper transcriber (`openai/whisper-large-v3-turbo:free`). The free allowance
+  is 200,000 tokens a day and 30 requests a minute per account, and the key
+  needs a GitHub account at least 90 days old. The same key reaches paid models,
+  so only `:free` ids are cataloged, and catalog discovery keeps only `:free`
+  Vaaya ids. The catalog now has 24 providers, 119 enabled chat routes and 467
+  cataloged chat models.
+
 ## [0.14.1] — 2026-12-16
 
 A bug-fix release. Thank you to [@ujjwalD16](https://github.com/ujjwalD16) for

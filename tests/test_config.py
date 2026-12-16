@@ -228,6 +228,25 @@ def test_packaged_catalog_lists_requesty_zero_priced_routes():
         assert not model.auto
 
 
+def test_packaged_catalog_lists_only_vaaya_free_routes():
+    vaaya = {provider.id: provider for provider in load_catalog()}["vaaya"]
+
+    assert vaaya.base_url == "https://vaaya.ai/api/llm/v1"
+    assert vaaya.key_env == "VAAYA_API_KEY"
+    assert vaaya.rpd == 100
+    assert [model.name for model in vaaya.models if model.enabled and model.auto] == [
+        "openai/gpt-oss-120b:free",
+        "deepseek/deepseek-v4-flash:free",
+        "google/gemma-4-26b-a4b-it:free",
+        "openai/gpt-oss-20b:free",
+    ]
+    assert all(model.name.endswith(":free") for model in vaaya.models)
+
+    transcriber = {t.id: t for t in load_transcribers()}["vaaya"]
+    assert transcriber.key_env == "VAAYA_API_KEY"
+    assert [model.name for model in transcriber.models] == ["openai/whisper-large-v3-turbo:free"]
+
+
 def test_packaged_catalog_retires_gemini_2_and_uses_live_verified_llm7_selectors():
     providers = {provider.id: provider for provider in load_catalog()}
 

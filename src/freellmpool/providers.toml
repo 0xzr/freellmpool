@@ -542,6 +542,29 @@ models = [
     { name = "nvidia/nemotron-3.5-lightning-30b-a3b", rpd = 0, enabled = false, auto = false },
 ]
 
+# Vaaya: OpenAI-compatible gateway run by Vaaya Inc. The free allowance is 200,000
+# tokens a day and 30 requests a minute per account, shared by the `:free` models,
+# and resets at midnight IST (https://vaaya.ai/free-llm-api, checked 2026-12-16). It
+# needs a GitHub account at least 90 days old, one allowance per GitHub account. The
+# same key also reaches paid models, so only `:free` ids are cataloged; `vaaya/free`
+# is an alias of gpt-oss-120b and is left out so failover never retries one backend
+# twice. rpd is a request hint for a token cap: 100 assumes about 2,000 tokens a
+# request, so long agent prompts can reach Vaaya's own limit first. All four returned
+# non-empty keyed completions, streamed replies and tool calls on 2026-12-16.
+[[provider]]
+id = "vaaya"
+label = "Vaaya (free models)"
+adapter = "openai"
+base_url = "https://vaaya.ai/api/llm/v1"
+key_env = "VAAYA_API_KEY"
+rpd = 100
+models = [
+    { name = "openai/gpt-oss-120b:free", rpd = 100, context = 131072 },
+    { name = "deepseek/deepseek-v4-flash:free", rpd = 100, context = 1048576 },
+    { name = "google/gemma-4-26b-a4b-it:free", rpd = 100, context = 262144 },
+    { name = "openai/gpt-oss-20b:free", rpd = 100, context = 131072 },
+]
+
 [[provider]]
 id = "gemini"
 label = "Google Gemini"
@@ -888,6 +911,19 @@ key_env = "GROQ_API_KEY"
 models = [
     { name = "whisper-large-v3", rpd = 0 },
     { name = "whisper-large-v3-turbo", rpd = 0 },
+]
+
+# Vaaya — Whisper Large v3 Turbo on the same key as the chat routes: 30 minutes of
+# audio a day, separate from the 200,000-token chat allowance. Live-validated
+# 2026-12-16 (multipart upload, plain-text reply).
+[[transcriber]]
+id = "vaaya"
+label = "Vaaya (Whisper)"
+adapter = "openai"
+base_url = "https://vaaya.ai/api/llm/v1"
+key_env = "VAAYA_API_KEY"
+models = [
+    { name = "openai/whisper-large-v3-turbo:free", rpd = 0 },
 ]
 
 # OVHcloud — KEYLESS Whisper, no key/signup; the always-available ASR fallback (anon ~2 RPM/IP).

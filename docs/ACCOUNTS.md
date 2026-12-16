@@ -78,6 +78,24 @@ That's enough to start. Run `freellmpool ask "hello"`.
    limit on the key from the Requesty API Keys page, so a repriced route cannot
    bill you more than you allow.
 
+### Vaaya (*200K free tokens/day plus Whisper, no card*)
+1. <https://vaaya.ai/free-llm-api/key> → sign in → connect a GitHub account that
+   is at least 90 days old (one free allowance per GitHub account) → copy the key.
+2. `export VAAYA_API_KEY=vaaya_sk_...`
+
+   The free allowance is 200,000 tokens a day and 30 requests a minute per
+   account. It is shared by `openai/gpt-oss-120b:free`, `openai/gpt-oss-20b:free`,
+   `deepseek/deepseek-v4-flash:free` and `google/gemma-4-26b-a4b-it:free`, and it
+   resets at midnight IST. The same key also gets 30 minutes of Whisper
+   transcription a day, which freellmpool uses as a transcriber. Free models are
+   not available in mainland China.
+
+   The key also reaches Vaaya's paid models. freellmpool catalogs only `:free`
+   ids, but an explicit pin to any other id bills the account if it has credit,
+   so keep no paid credit on the account you use here. Vaaya's terms forbid
+   sharing or reselling the free allowance, so don't expose a proxy that holds
+   your key to other people.
+
 ### Google Gemini (AI Studio) — *free tier on selected models*
 1. <https://aistudio.google.com/apikey> → **Create API key**.
 2. `export GEMINI_API_KEY=...`
