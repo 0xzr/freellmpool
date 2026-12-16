@@ -126,7 +126,9 @@ class AsyncPool:
                     pass
                 self._aclient = None
             if self._aclient is None:
-                self._aclient = httpx.AsyncClient(
+                self._aclient = _client._http_client(
+                    httpx.AsyncClient,
+                    httpx.AsyncHTTPTransport,
                     headers={"User-Agent": _USER_AGENT},
                     limits=httpx.Limits(
                         max_keepalive_connections=20, max_connections=100, keepalive_expiry=30.0
