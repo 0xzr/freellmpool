@@ -7,11 +7,11 @@ rate-limits you mid-run (exactly when long agent loops tend to die).
 
 ## Release status
 
-- **Latest release: 0.14.2.** GitHub and PyPI both provide 0.14.2, which adds
-  the Vaaya provider (four free chat models and free Whisper transcription)
-  and stops `conformance run` from failing reasoning models. 0.14.1 fixed
-  `NO_PROXY` parsing, UTF-8 BOM config files and duplicate proxy reply IDs.
-  It includes the Claude Code plugin, the
+- **Latest release: 0.14.3.** GitHub and PyPI both provide 0.14.3, a bug-fix
+  release on 0.14.2: a request no longer waits out one provider's Retry-After
+  while another provider can answer, and the retired free Muse Ember routes
+  are disabled. 0.14.2 added the Vaaya provider (four free chat models and
+  free Whisper transcription). It includes the Claude Code plugin, the
   OpenCode v2 plugins, the Hermes profile,
   `freellmpool/spread` routing, public `/livez` and `/readyz`, authenticated
   `/v1/providers`, `/v1/models?ready=true`, and the 2026-12-15 provider refresh.
