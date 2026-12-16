@@ -220,8 +220,8 @@ def test_vercel_acceptance_claims_match_the_recorded_evidence() -> None:
         "acceptance remain blocked by Vercel customer verification"
         in compact(release_notes)
     )
-    assert "publicly price-verified zero-price Poolside route" in readme_row
-    assert "Poolside con precio público verificado en cero" in spanish_row
+    assert "no automatic route since Vercel withdrew the zero-price Poolside route" in readme_row
+    assert "sin ruta automática desde que Vercel retiró la ruta gratuita de Poolside" in spanish_row
     assert "customer verification" in account_guidance.casefold()
     assert "After Vercel has cleared" in account_guidance
     assert "Customer verification/card may be required" in env_example
@@ -384,7 +384,7 @@ def test_pypi_metadata_has_launch_surfaces() -> None:
     assert len(project["description"]) <= 120
     assert f"> {project['description']}" in discovery
     assert (
-        "Catalog on `main`: 24 cataloged providers, 119 enabled chat routes, 470"
+        "Catalog on `main`: 24 cataloged providers, 118 enabled chat routes, 470"
         in promotion
     )
 

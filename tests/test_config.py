@@ -561,9 +561,8 @@ def test_packaged_catalog_includes_frontier_free_providers():
     assert vercel.key_env == "AI_GATEWAY_API_KEY"
     assert vercel.extra_env == ()
     assert vercel.is_configured({"AI_GATEWAY_API_KEY": "free-tier-key"})
-    assert {model.name for model in vercel.models if model.enabled and model.auto} == {
-        "poolside/laguna-s-2.1-free",
-    }
+    assert {model.name for model in vercel.models if model.enabled and model.auto} == set()
+    assert vercel.model("poolside/laguna-s-2.1-free").enabled is False
     assert {model.name for model in vercel.models if model.enabled and not model.auto} == {
         "nvidia/nemotron-3.5-lightning",
         "deepseek/deepseek-v4-flash-0731",
@@ -672,6 +671,14 @@ def test_packaged_catalog_disables_unmapped_hugging_face_command_r():
     row = providers["huggingface"].model("CohereLabs/c4ai-command-r-08-2024")
     assert row is not None and not row.enabled
     assert providers["cohere"].model("command-r-08-2024").enabled
+
+
+def test_packaged_catalog_disables_withdrawn_vercel_laguna_free():
+    """Vercel's model endpoint answered 404 model_not_found twice on 2026-12-16."""
+    vercel = {p.id: p for p in load_catalog()}["vercel"]
+    row = vercel.model("poolside/laguna-s-2.1-free")
+    assert row is not None and not row.enabled
+    assert not [m.name for m in vercel.models if m.enabled and m.auto]
 
 
 def test_packaged_catalog_adds_glm_5_3_free_after_three_clean_canaries():

@@ -72,7 +72,7 @@ Use cases that have worked well:
   model;
 - route quick "what changed here?" questions away from the main agent.
 
-The current packaged catalog has 24 cataloged providers, 119 enabled chat
+The current packaged catalog has 24 cataloged providers, 118 enabled chat
 routes, and 470 cataloged chat models. It can start with default
 keyless/key-optional routes when they are available, and provider keys can be
 added for more capacity.

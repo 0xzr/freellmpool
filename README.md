@@ -4,11 +4,11 @@
 
 ![freellmpool tokenmax terminal demo](assets/demo.svg)
 
-![119 enabled chat routes, 24 LLM providers cataloged, keyless start when available](assets/tokenmax-results.svg)
+![118 enabled chat routes, 24 LLM providers cataloged, keyless start when available](assets/tokenmax-results.svg)
 
 freellmpool catalogs 24 LLM providers as distinct groups spanning recurring
 free tiers, keyless endpoints, finite trials, pin-only routes, and disabled
-candidates. It exposes 119 enabled chat routes and 470 cataloged chat models,
+candidates. It exposes 118 enabled chat routes and 470 cataloged chat models,
 and automatically pools only
 enabled routes you can access behind one OpenAI-compatible endpoint — as a CLI,
 a Python library, or a local proxy. It can start without credentials when an
@@ -597,7 +597,7 @@ payment-method caveats, are in
 | Aion Labs | `AION_API_KEY` | 20K free tokens/day, no card |
 | ModelScope API Inference | `MODELSCOPE_API_KEY` | 2,000 free calls/day |
 | Morph | `MORPH_API_KEY` | current priced aliases are retained disabled for explicit future verification |
-| Vercel AI Gateway | `AI_GATEWAY_API_KEY` | automatic routing is limited to the publicly price-verified zero-price Poolside route; other routes are pin-only or disabled; set a gateway-side budget |
+| Vercel AI Gateway | `AI_GATEWAY_API_KEY` | no automatic route since Vercel withdrew the zero-price Poolside route (2026-12-16); other routes are pin-only or disabled; set a gateway-side budget |
 | SiliconFlow | `SILICONFLOW_API_KEY` | free models; identity verification required |
 | Cohere, SambaNova, Z.ai, Ollama Cloud | see `.env.example` | |
 | Mistral | `MISTRAL_API_KEY` | free mode has no API usage; routes are disabled until the key has API access |

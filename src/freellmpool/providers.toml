@@ -290,8 +290,9 @@ models = [
 ]
 
 # Vercel AI Gateway: the Hobby team receives $5/month of recurring gateway
-# credit. Automatic routing is restricted by maintainer policy to the one route
-# whose public aggregate and endpoint prices are verified as zero. Credentialed
+# credit. Automatic routing is restricted by maintainer policy to routes whose
+# public aggregate and endpoint prices are verified as zero; since Vercel
+# withdrew the zero-price Laguna route (2026-12-16) there is none. Credentialed
 # completion, serving-provider provenance, and response-cost acceptance remain
 # blocked by Vercel customer verification. Other routes are pinnable or disabled
 # pending equivalent evidence. RPD is only a request-count hint, never a monetary
@@ -304,7 +305,11 @@ adapter = "openai"
 base_url = "https://ai-gateway.vercel.sh/v1"
 key_env = "AI_GATEWAY_API_KEY"
 models = [
-    { name = "poolside/laguna-s-2.1-free", rpd = 0 },
+    # Withdrawn: absent from the public listing since 2026-12-15, and
+    # GET /v1/models/poolside/laguna-s-2.1-free answered 404 model_not_found in
+    # two passes on 2026-12-16 (zai/glm-5.2 control 200). The same free model
+    # already 404s on Kilo and OpenRouter.
+    { name = "poolside/laguna-s-2.1-free", rpd = 0, enabled = false },
     { name = "inclusionai/ling-3.0-flash-fin-free", rpd = 0, enabled = false, auto = false },
     { name = "inclusionai/ling-3.0-flash-fin", rpd = 0, enabled = false, auto = false },
     { name = "minimax/minimax-m2.7-free", rpd = 0, enabled = false, auto = false },

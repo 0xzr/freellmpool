@@ -21,7 +21,7 @@ It can run as:
 - an experimental Anthropic-compatible proxy path for coding agents;
 - an MCP server with tools like `free_llm_ask`, `free_llm_panel`, and `tokenmax`.
 
-The current catalog has 24 cataloged providers, 119 enabled chat routes, and 470 cataloged
+The current catalog has 24 cataloged providers, 118 enabled chat routes, and 470 cataloged
 chat models. Some routes work without any API key, so the quickstart can produce
 a first reply after `pip install freellmpool`; adding your own free-tier keys for
 Groq, Cerebras, Gemini, Mistral, OpenRouter, NVIDIA, Cohere, and others expands

@@ -212,8 +212,10 @@ That's enough to start. Run `freellmpool ask "hello"`.
    caps: the request that crosses a limit may finish before later requests are
    rejected, so leave headroom below the included credit.
 
-   A configured key makes only the currently zero-priced
-   `poolside/laguna-s-2.1-free` route eligible for automatic routing. The priced
+   A configured key currently adds no automatic routes: Vercel withdrew the
+   zero-priced `poolside/laguna-s-2.1-free` route on 2026-12-16, and the
+   verifier below reports `no_automatic_models` until another zero-price route
+   is verified. The priced
    `deepseek/deepseek-v4-flash-0731` and unsuffixed
    `nvidia/nemotron-3.5-lightning` routes require explicit pins. The zero-price
    Ling and MiniMax candidates remain disabled pending provenance, completion,
