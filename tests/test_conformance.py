@@ -1071,6 +1071,56 @@ def test_evidence_is_bound_to_the_effective_endpoint(tmp_path):
     assert target_fingerprint(plain, "model-1", env={}) == target_fingerprint(plain, "model-1")
 
 
+def test_evidence_from_the_16_token_canary_no_longer_excludes_a_reasoning_model(tmp_path):
+    """An `unsupported` row a reasoning model got from the old 16-token canary
+    (stored under the plain target fingerprint) is not read, so the route is
+    eligible again without a rerun; other models keep their evidence."""
+    from freellmpool.conformance import target_fingerprint
+    from freellmpool.router import Target
+
+    provider = Provider(
+        id="groq",
+        label="groq",
+        adapter="openai",
+        base_url="https://groq.test/v1",
+        auth="none",
+        models=(Model("openai/gpt-oss-120b"), Model("llama-3.3-70b")),
+    )
+    path = tmp_path / "conformance.json"
+    row = {
+        "status": STATUS_UNSUPPORTED,
+        "classification": "unsupported",
+        "verified_at": "2026-12-15T00:00:00Z",
+        "verification_count": 1,
+    }
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "targets": {
+                    f"groq/{model}": {
+                        "fingerprint": target_fingerprint(provider, model),
+                        "features": {FEATURE_TOOLS: row},
+                    }
+                    for model in ("openai/gpt-oss-120b", "llama-3.3-70b")
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = ConformanceStore(path)
+    reasoning = Target(provider, "openai/gpt-oss-120b", 0)
+    plain = Target(provider, "llama-3.3-70b", 0)
+
+    assert store.evidence(provider, "openai/gpt-oss-120b") == {}
+    assert store.eligible_targets([reasoning, plain], {FEATURE_TOOLS}) == [reasoning]
+
+    store.record(
+        provider, "openai/gpt-oss-120b", FEATURE_TOOLS, status=STATUS_PASS, classification="verified"
+    )
+    assert store.evidence(provider, "openai/gpt-oss-120b")[FEATURE_TOOLS]["status"] == STATUS_PASS
+
+
 def test_streaming_canary_sends_its_exact_budget_to_a_reasoning_model(monkeypatch):
     """The streamed canary sends the same bounded reasoning budget as the
     buffered ones, not the 4,096-token floor routed requests get."""

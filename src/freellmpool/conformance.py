@@ -78,6 +78,11 @@ _CANARY_MAX_TOKENS = 16
 # tokens on gpt-oss-120b; 512 leaves room while staying far under the
 # 4,096-token floor routed requests get.
 _CANARY_REASONING_MAX_TOKENS = 512
+# Evidence a reasoning model got from a 16-token canary was a false failure, and
+# an `unsupported` row from then keeps the route out of tool requests. Salting a
+# reasoning model's evidence identity retires those rows, and any row an older
+# process still writes, without touching evidence for other models.
+_REASONING_EVIDENCE_SALT = "canary-budget-512"
 _OK_PROMPT = "Reply with exactly OK."
 _JSON_PROMPT = 'Return exactly this JSON object: {"ok":true}'
 _TOOL_PROMPT = "Call record_number exactly once with number 7. Do not answer in text."
@@ -129,6 +134,20 @@ def target_fingerprint(
         base_url = effective_base_url(provider, env)
     value = "\0".join((provider.id, provider.adapter, base_url, model))
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _evidence_fingerprint(
+    provider: Provider, model: str, *, env: dict[str, str] | None = None
+) -> str:
+    """The identity evidence is stored under: the target fingerprint, salted for
+    reasoning models so results from the old 16-token canary are never read."""
+    from .client import _is_thinking
+
+    fingerprint = target_fingerprint(provider, model, env=env)
+    if not _is_thinking(model):
+        return fingerprint
+    salted = f"{fingerprint}\0{_REASONING_EVIDENCE_SALT}"
+    return hashlib.sha256(salted.encode("utf-8")).hexdigest()
 
 
 def _empty_state() -> dict[str, Any]:
@@ -323,7 +342,7 @@ class ConformanceStore:
             state = self._load(for_write=True)
             targets = state["targets"]
             raw = targets.get(key)
-            fingerprint = target_fingerprint(provider, model, env=self.env)
+            fingerprint = _evidence_fingerprint(provider, model, env=self.env)
             if not isinstance(raw, dict) or raw.get("fingerprint") != fingerprint:
                 if key not in targets and len(targets) >= _MAX_TARGETS:
                     oldest = min(
@@ -364,7 +383,7 @@ class ConformanceStore:
         if not isinstance(raw_targets, Mapping):
             return {}
         raw = raw_targets.get(f"{provider.id}/{model}")
-        fingerprint = target_fingerprint(provider, model, env=self.env)
+        fingerprint = _evidence_fingerprint(provider, model, env=self.env)
         if not isinstance(raw, dict) or raw.get("fingerprint") != fingerprint:
             return {}
         return {name: dict(row) for name, row in raw.get("features", {}).items()}
@@ -570,7 +589,8 @@ def run_target_canaries(
     """Run a deterministic, quota-bounded feature matrix for one exact target.
 
     Each selected feature performs at most one provider call with at most 16 output
-    tokens. Inputs are module constants only. Returned rows contain no response,
+    tokens, or 512 for a reasoning model, which spends output tokens on hidden
+    reasoning before it answers. Inputs are module constants only. Returned rows contain no response,
     exception, credential, prompt, repository, or user content. Each answer is
     counted in ``quota`` as a routed request is, even one that fails validation,
     and the matrix stops (leaving the remaining features out of the result) once

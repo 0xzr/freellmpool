@@ -13,8 +13,9 @@ All notable changes to this project are documented here. The format is based on
   and Groq answered the forced tool call with 400 `tool_use_failed`, which was
   recorded as `unsupported`. That removed Groq's gpt-oss-120b from every tool
   request on a machine that had run the canaries. Reasoning models now get a
-  512-token canary budget; other models keep 16. Re-run `freellmpool
-  conformance run` to replace old evidence.
+  512-token canary budget; other models keep 16. Results a reasoning model
+  got from the old 16-token canary are no longer read, so the route is eligible
+  again without a rerun; run `freellmpool conformance run` to record fresh ones.
 
 ## [0.14.1] — 2026-12-16
 
