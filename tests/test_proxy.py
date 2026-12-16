@@ -3023,3 +3023,62 @@ def test_audio_transcription_verbose_json_keeps_the_provider_fields(providers, e
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+@pytest.mark.parametrize("route", ["chat/completions", "responses", "messages"])
+def test_new_id_each_turn_but_stable_within_a_stream(server, route):
+    endpoint = server + "/v1/" + route
+    ids, message_ids = [], []
+    for mode in ("plain", "live", "buffered"):
+        for _ in range(2):
+            body = {"model": "alpha/alpha-small", "max_tokens": 32, "stream": mode != "plain"}
+            if route == "responses":
+                body["input"] = "Hello"
+                if mode == "buffered":
+                    body["tools"] = [
+                        {"type": "function", "name": "size", "parameters": {"type": "object"}}
+                    ]
+            else:
+                body["messages"] = [{"role": "user", "content": "Hello"}]
+                if mode == "buffered" and route == "chat/completions":
+                    body["tools"] = [
+                        {"type": "function", "function": {
+                            "name": "size", "parameters": {"type": "object"},
+                        }}
+                    ]
+                if mode == "buffered" and route == "messages":
+                    body["tools"] = [{"name": "size", "input_schema": {"type": "object"}}]
+            if mode == "plain":
+                _, output = _post_json(endpoint, body)
+                ids.append(output["id"])
+                if route == "responses":
+                    message_ids.append(output["output"][0]["id"])
+                continue
+
+            request = urllib.request.Request(
+                endpoint, data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(request) as response:  # noqa: S310 (local proxy)
+                raw = response.read().decode()
+            if route == "chat/completions":
+                stream_ids = {
+                    json.loads(line[6:])["id"] for line in raw.splitlines()
+                    if line.startswith("data: {")
+                }
+            elif route == "messages":
+                stream_ids = {
+                    event["message"]["id"] for name, event in _sse_event_pairs(raw)
+                    if name == "message_start"
+                }
+            else:
+                events = _responses_stream_events(raw)
+                stream_ids = {e["response"]["id"] for e in events if "response" in e}
+                item_id = events[-1]["response"]["output"][0]["id"]
+                assert {e["item_id"] for e in events if "item_id" in e} == {item_id}
+                message_ids.append(item_id)
+            assert len(stream_ids) == 1
+            ids.extend(stream_ids)
+    assert len(set(ids)) == 6
+    if route == "responses":
+        assert len(set(message_ids)) == 6

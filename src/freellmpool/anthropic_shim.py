@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from typing import Any
+from uuid import uuid4
 
 
 def _flatten_text(blocks: Any) -> str:
@@ -244,7 +245,7 @@ def _content_blocks(reply: Any) -> tuple[list[dict[str, Any]], str]:
             blocks.append(
                 {
                     "type": "tool_use",
-                    "id": tc.get("id") or "toolu_0",
+                    "id": tc.get("id") or f"toolu_{uuid4().hex}",
                     "name": fn.get("name"),
                     "input": inp,
                 }
@@ -254,10 +255,10 @@ def _content_blocks(reply: Any) -> tuple[list[dict[str, Any]], str]:
     return blocks, anthropic_stop_reason(getattr(reply, "finish_reason", None))
 
 
-def reply_to_message(reply: Any, model: str, msg_id: str = "msg_freellmpool") -> dict[str, Any]:
+def reply_to_message(reply: Any, model: str, msg_id: str | None = None) -> dict[str, Any]:
     blocks, stop_reason = _content_blocks(reply)
     return {
-        "id": msg_id,
+        "id": msg_id if msg_id is not None else f"msg_freellmpool_{uuid4().hex}",
         "type": "message",
         "role": "assistant",
         "model": model,
@@ -271,7 +272,7 @@ def reply_to_message(reply: Any, model: str, msg_id: str = "msg_freellmpool") ->
     }
 
 
-def reply_to_sse(reply: Any, model: str, msg_id: str = "msg_freellmpool") -> Iterator[str]:
+def reply_to_sse(reply: Any, model: str, msg_id: str | None = None) -> Iterator[str]:
     """Yield Anthropic SSE event blocks (buffered replay of a finished reply)."""
     blocks, stop_reason = _content_blocks(reply)
 
@@ -283,7 +284,7 @@ def reply_to_sse(reply: Any, model: str, msg_id: str = "msg_freellmpool") -> Ite
         {
             "type": "message_start",
             "message": {
-                "id": msg_id,
+                "id": msg_id if msg_id is not None else f"msg_freellmpool_{uuid4().hex}",
                 "type": "message",
                 "role": "assistant",
                 "model": model,

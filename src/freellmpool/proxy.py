@@ -43,6 +43,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 from . import __version__
 from .anthropic_shim import (
@@ -1029,7 +1030,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             model_name = str(meta.get("model", "auto")) if isinstance(meta, dict) else "auto"
             attempts = meta.get("attempts", 1) if isinstance(meta, dict) else 1
             attempts = attempts if isinstance(attempts, int) else 1
-            msg_id = f"msg-freellmpool-{provider_id}"
+            msg_id = f"msg-freellmpool-{uuid4().hex}"
             text_parts: list[str] = []
             input_tokens = estimate_tokens(req)
             disconnected = False
@@ -1534,7 +1535,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             provider_id = meta["provider"] if isinstance(meta, dict) else "auto"
             model_name = meta["model"] if isinstance(meta, dict) else "auto"
             attempts = meta.get("attempts", 1) if isinstance(meta, dict) else 1
-            cid = f"chatcmpl-freellmpool-{provider_id}"
+            cid = f"chatcmpl-freellmpool-{uuid4().hex}"
             model_id = f"{provider_id}/{model_name}"
             created = int(time.time())
             self.send_response(200)
@@ -1690,7 +1691,8 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
             attempts = attempts if isinstance(attempts, int) else 1
             created_at = int(time.time())
             parallel = req.get("parallel_tool_calls", True) is not False
-            item_id = f"msg-{provider_id}"
+            response_token = uuid4().hex
+            item_id = f"msg-{response_token}"
             sequence_number = 0
             text_parts: list[str] = []
             disconnected = False
@@ -1714,6 +1716,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                                 model_name,
                                 "",
                                 created_at=created_at,
+                                response_token=response_token,
                                 parallel_tool_calls=parallel,
                                 status="in_progress",
                             ),
@@ -1728,6 +1731,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                                 model_name,
                                 "",
                                 created_at=created_at,
+                                response_token=response_token,
                                 parallel_tool_calls=parallel,
                                 status="in_progress",
                             ),
@@ -1776,6 +1780,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                                         model_name,
                                         partial,
                                         created_at=created_at,
+                                        response_token=response_token,
                                         parallel_tool_calls=parallel,
                                         status="failed",
                                         error={
@@ -1855,6 +1860,7 @@ def make_handler(pool: Pool, api_key: str | None = None) -> Any:
                                     model_name,
                                     text,
                                     created_at=created_at,
+                                    response_token=response_token,
                                     parallel_tool_calls=parallel,
                                     status=status,
                                     incomplete_details=incomplete,
@@ -2203,7 +2209,7 @@ def _to_openai_response(reply: Any) -> dict[str, Any]:
         finish = "tool_calls"
     finish = getattr(reply, "finish_reason", None) or finish
     return {
-        "id": f"chatcmpl-freellmpool-{reply.provider_id}",
+        "id": f"chatcmpl-freellmpool-{uuid4().hex}",
         "object": "chat.completion",
         "created": int(time.time()),
         "model": f"{reply.provider_id}/{reply.model}",
@@ -2608,7 +2614,7 @@ def _sse_chunks(reply: Any) -> Iterator[Any]:
     Carries tool_calls (and the ``tool_calls`` finish_reason) when present, so a
     streaming request that asked for tools doesn't silently lose them.
     """
-    cid = f"chatcmpl-freellmpool-{reply.provider_id}"
+    cid = f"chatcmpl-freellmpool-{uuid4().hex}"
     model = f"{reply.provider_id}/{reply.model}"
     base = {
         "id": cid,
@@ -2889,7 +2895,7 @@ def _responses_function_call_items(reply: Any) -> list[dict[str, Any]]:
     if not isinstance(tool_calls, list):
         return []
     items = []
-    for index, tool_call in enumerate(tool_calls):
+    for tool_call in tool_calls:
         if not isinstance(tool_call, dict):
             continue
         function = tool_call.get("function")
@@ -2903,7 +2909,7 @@ def _responses_function_call_items(reply: Any) -> list[dict[str, Any]]:
         call_id = (
             raw_call_id
             if isinstance(raw_call_id, str) and raw_call_id
-            else f"call-{reply.provider_id}-{index}"
+            else f"call-{uuid4().hex}"
         )
         items.append(
             {
@@ -2943,6 +2949,7 @@ def _responses_live_text_object(
     text: str,
     *,
     created_at: int,
+    response_token: str,
     status: str,
     error: dict[str, Any] | None = None,
     incomplete_details: dict[str, Any] | None = None,
@@ -2953,7 +2960,7 @@ def _responses_live_text_object(
     output = []
     if status != "in_progress":
         item_status = "completed" if finished else "incomplete"
-        output.append(_responses_text_item(f"msg-{provider_id}", text, item_status))
+        output.append(_responses_text_item(f"msg-{response_token}", text, item_status))
     output_tokens = max(0, len(text) // 4)
     usage = None
     if status in ("completed", "incomplete"):
@@ -2963,7 +2970,7 @@ def _responses_live_text_object(
             "total_tokens": output_tokens,
         }
     return {
-        "id": f"resp-freellmpool-{provider_id}",
+        "id": f"resp-freellmpool-{response_token}",
         "object": "response",
         "created_at": created_at,
         "status": status,
@@ -3011,14 +3018,15 @@ def _keep_first_tool_call(reply: Any) -> None:
 
 
 def _to_responses_object(reply: Any, *, parallel_tool_calls: bool = True) -> dict[str, Any]:
-    rid = f"resp-freellmpool-{reply.provider_id}"
+    response_token = uuid4().hex
+    rid = f"resp-freellmpool-{response_token}"
     incomplete = _responses_incomplete(getattr(reply, "finish_reason", None))
     status = "incomplete" if incomplete else "completed"
     calls = _responses_function_call_items(reply)
     # Text first, then calls; with neither, one empty text message keeps
     # ``output`` non-empty for clients that read output[0].
     output = [] if calls and not reply.text else [
-        _responses_text_item(f"msg-{reply.provider_id}", reply.text or "", status)
+        _responses_text_item(f"msg-{response_token}", reply.text or "", status)
     ]
     output.extend(calls)
     return {

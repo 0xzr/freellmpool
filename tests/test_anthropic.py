@@ -443,3 +443,18 @@ def test_parallel_tool_result_images_keep_their_call():
     labels = [p["text"] for p in one_two[-1]["content"] if p["type"] == "text"]
     assert labels == ["Images returned by tool call a:", "Images returned by tool call b:"]
     assert "2 image(s)" in one_two[0]["content"] and "1 image(s)" in one_two[1]["content"]
+
+
+def test_explicit_message_id_and_fresh_missing_tool_ids():
+    call = {"type": "function", "function": {"name": "size", "arguments": "{}"}}
+    reply = Reply(
+        text="", provider_id="alpha", model="m", raw={},
+        message={"tool_calls": [call, call, {**call, "id": "existing"}]},
+    )
+    msg = reply_to_message(reply, "m", msg_id="provided")
+    assert msg["id"] == "provided"
+    ids = [block["id"] for block in msg["content"]]
+    assert len(set(ids)) == 3
+    assert ids[-1] == "existing"
+    first_event = next(reply_to_sse(reply, "m", msg_id="provided"))
+    assert json.loads(first_event.split("data: ", 1)[1])["message"]["id"] == "provided"
