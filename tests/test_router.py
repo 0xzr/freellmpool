@@ -656,6 +656,40 @@ def test_rate_limited_provider_second_model_still_waits_for_retry(quota, monkeyp
     assert "beta" not in events[events.index("beta") + 1 : events.index("wait")]
 
 
+def test_cooling_provider_second_model_does_not_jump_a_retry_after(quota, monkeypatch):
+    """A provider already cooling down when the chat starts stays behind the retry."""
+    import time as _time
+
+    from freellmpool import client as client_module
+    from freellmpool.client import HTTPResult
+
+    events: list[str] = []
+
+    def post_once(url, headers, body, timeout, deadline):
+        provider = "alpha" if "alpha.test" in url else "beta"
+        events.append(provider)
+        if provider == "alpha" and events.count("alpha") == 1:
+            return HTTPResult(429, {"error": "slow"}, "slow", headers={"Retry-After": "25"})
+        if provider == "alpha":
+            return HTTPResult(200, openai_body("ok"), "ok")
+        return HTTPResult(503, {"error": "down"}, "down")
+
+    def retry_delay(remaining, attempt, deadline, clock):
+        events.append("wait")
+        return 0.0
+
+    monkeypatch.setattr(client_module, "_post_once", post_once)
+    monkeypatch.setattr(client_module, "_RETRY_BACKOFF_S", 30.0)
+    monkeypatch.setattr(client_module, "_retry_delay_seconds", retry_delay)
+    monkeypatch.setattr("freellmpool.router.time.sleep", lambda delay: None)
+    pool = Pool(_deferral_providers(), quota=quota, env={})
+    pool._mark_cooldown("beta", _time.monotonic())
+
+    reply = pool.chat([{"role": "user", "content": "hi"}])
+    assert reply.provider_id == "alpha"
+    assert events == ["alpha", "beta", "wait", "alpha"]
+
+
 def test_local_pool_timeout_fails_over_without_poisoning_provider(
     quota, tmp_path, monkeypatch
 ):

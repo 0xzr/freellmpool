@@ -407,22 +407,23 @@ def _next_attempt(
     pending: deque[_ChatAttempt],
     deferred: deque[_ChatAttempt],
     fallback: deque[_ChatAttempt],
-    unavailable_providers: set[str],
+    held_back: Callable[[str, float], bool],
     now: float,
 ) -> _ChatAttempt:
     """Pick the next attempt of one buffered chat (shared by sync and async).
 
     The plan comes first. A deferred retry that still has to wait for its
-    Retry-After goes behind a fallback model whose provider has not rate-limited
-    this request, so one slow 429 never idles a request that another provider
-    can answer now. Once no such model is left, the deferred retry runs.
+    Retry-After goes behind a fallback model whose provider is not ``held_back``
+    (rate-limited this request, cooling down, or backed off), so one slow 429
+    never idles a request that another provider can answer now. Once no such
+    model is left, the deferred retry runs.
     """
     if pending:
         return pending.popleft()
     head = deferred[0] if deferred else None
     if head is not None and head.retry_at is not None and head.retry_at > now:
         for index, attempt in enumerate(fallback):
-            if attempt.target.provider.id not in unavailable_providers:
+            if not held_back(attempt.target.provider.id, now):
                 del fallback[index]
                 return attempt
     if deferred:
@@ -724,6 +725,10 @@ class Pool:
             self._cooldown_until[provider_id] = max(
                 self._cooldown_until.get(provider_id, 0.0), until
             )
+
+    def _held_back(self, provider_id: str, now: float) -> bool:
+        """Cooling down after a 429 or backed off after account exhaustion."""
+        return self._cooled(provider_id, now) or self._account_backed_off(provider_id, now)
 
     def _cooled(self, provider_id: str, now: float) -> bool:
         with self._cooldown_lock:
@@ -1050,15 +1055,11 @@ class Pool:
         each tier tries one target per provider (those may defer a Retry-After)
         before a second model of the same provider. A deferred retry still waiting
         on its Retry-After yields to a second model whose provider has not
-        rate-limited this request (``_next_attempt``).
+        rate-limited this request and is not cooling down (``_next_attempt``).
         """
         now = self._clock()
         targets = [t for t in targets if t in verified] + [t for t in targets if t not in verified]
-        cooled = {
-            t
-            for t in targets
-            if self._cooled(t.provider.id, now) or self._account_backed_off(t.provider.id, now)
-        }
+        cooled = {t for t in targets if self._held_back(t.provider.id, now)}
         sequence = [t for t in targets if t not in cooled] + [t for t in targets if t in cooled]
         usable = {
             t.provider.id
@@ -1441,8 +1442,13 @@ class Pool:
         ctx_overflow = False
         non_ctx_failure = False
         while pending or deferred or fallback:
+            now = self._clock()
             attempt = _next_attempt(
-                pending, deferred, fallback, unavailable_providers, self._clock()
+                pending,
+                deferred,
+                fallback,
+                lambda pid, at: pid in unavailable_providers or self._held_back(pid, at),
+                now,
             )
             target = attempt.target
             is_deferred = attempt.retry_at is not None

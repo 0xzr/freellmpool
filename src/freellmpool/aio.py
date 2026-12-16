@@ -476,8 +476,13 @@ class AsyncPool:
         ctx_overflow = False
         non_ctx_failure = False
         while pending or deferred or fallback:
+            now = p._clock()
             attempt = _next_attempt(
-                pending, deferred, fallback, unavailable_providers, p._clock()
+                pending,
+                deferred,
+                fallback,
+                lambda pid, at: pid in unavailable_providers or p._held_back(pid, at),
+                now,
             )
             target = attempt.target
             is_deferred = attempt.retry_at is not None
