@@ -85,18 +85,30 @@ def test_normalized_routing_bypasses_and_proxies_the_right_hosts(monkeypatch):
         assert not direct(http_client, "https://api.groq.com/openai/v1")
 
 
+def proxy_of(mount):
+    """The proxy a mount sends traffic through, or None for a direct route."""
+    if mount is None:
+        return None
+    url = mount._pool._proxy_url
+    return (url.scheme, url.host, url.port)
+
+
 def test_the_fallback_matches_httpx_for_every_entry_httpx_accepts(monkeypatch):
-    monkeypatch.setenv("HTTP_PROXY", "proxy.invalid:3128")
-    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("HTTP_PROXY", "proxy-http.invalid:3128")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy-https.invalid:3129")
+    monkeypatch.setenv("ALL_PROXY", "http://proxy-all.invalid:3130")
     monkeypatch.setenv(
         "NO_PROXY",
         "localhost,.internal.example,*.corp,10.0.0.0/8,::1,fe80::1%eth0,"
         "http://plain.example,localhost:8080",
     )
     with httpx.Client() as reference:
-        expected = {pattern.pattern: mount is None for pattern, mount in reference._mounts.items()}
+        expected = {pattern.pattern: proxy_of(mount) for pattern, mount in reference._mounts.items()}
     mounts = client._environment_proxy_mounts(httpx.HTTPTransport, LIMITS)
-    assert {key: mount is None for key, mount in mounts.items()} == expected
+    assert {key: proxy_of(mount) for key, mount in mounts.items()} == expected
+    assert expected["http://"] == (b"http", b"proxy-http.invalid", 3128)
+    assert expected["https://"] == (b"http", b"proxy-https.invalid", 3129)
+    assert expected["all://"] == (b"http", b"proxy-all.invalid", 3130)
 
 
 def test_working_environments_keep_httpx_own_client(monkeypatch):
