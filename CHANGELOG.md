@@ -18,6 +18,13 @@ All notable changes to this project are documented here. The format is based on
   minutes for PyPI's install index to list a fresh upload, instead of failing
   in the short window after the upload appears in PyPI's JSON API. It then
   installs once, with a timeout, so a real install failure shows at once.
+- Every proxy response gets its own ID. Chat Completions, Responses and
+  Messages replies reused one ID per provider (`chatcmpl-freellmpool-groq`),
+  so a client that keys turns by ID could merge two separate replies. A
+  stream keeps one ID from its first event to its last. Tool calls the
+  provider sent without an ID get unique ones too: Messages replies gave all
+  of them `toolu_0`, so a reply with parallel calls could not match each
+  result to its call (#160).
 
 ## [0.14.0] — 2026-12-15
 
