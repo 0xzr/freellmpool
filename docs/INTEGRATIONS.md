@@ -17,9 +17,9 @@ model setting untouched — just set the base URL and any API key.
 
 ## Release status
 
-Latest release: 0.14.3, a bug-fix release on 0.14.2 (no Retry-After wait while
-another provider can answer; retired free Muse Ember routes disabled). 0.14.2
-added the Vaaya provider. GitHub and PyPI both provide the
+Latest release: 0.14.4, which adds GLM-5.3 and Solar Mini 4.5 free routes and
+gives GLM-5 models reasoning-token headroom (0.14.3: no Retry-After wait while
+another provider can answer). GitHub and PyPI both provide the
 Claude Code plugin,
 the OpenCode v2 plugins, the Hermes profile, the readiness/provider operations
 APIs, `spread` routing, and the 2026-12-15 provider refresh. Install it with

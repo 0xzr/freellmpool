@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.14.4] — 2026-12-16
+
+Three free routes join automatic routing (GLM-5.3 on Kilo and OpenRouter,
+Solar Mini 4.5 on keyless Kilo), and GLM-5 models get reasoning-token headroom.
+
 ### Added
 - `z-ai/glm-5.3:free` on Kilo and OpenRouter joins automatic routing. On
   2026-12-15 both answered 429 "Provider returned error"; on 2026-12-16 each
