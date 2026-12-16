@@ -17,9 +17,9 @@ model setting untouched — just set the base URL and any API key.
 
 ## Release status
 
-Latest release: 0.14.4, which adds GLM-5.3 and Solar Mini 4.5 free routes and
-gives GLM-5 models reasoning-token headroom (0.14.3: no Retry-After wait while
-another provider can answer). GitHub and PyPI both provide the
+Latest release: 0.14.5, a catalog fix that takes two withdrawn routes out of
+automatic routing (0.14.4 added GLM-5.3 and Solar Mini 4.5 free routes and
+GLM-5 reasoning-token headroom). GitHub and PyPI both provide the
 Claude Code plugin,
 the OpenCode v2 plugins, the Hermes profile, the readiness/provider operations
 APIs, `spread` routing, and the 2026-12-15 provider refresh. Install it with

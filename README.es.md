@@ -25,12 +25,12 @@ comparaciones.
 
 ## Estado de versión y distribución
 
-- **Última versión: 0.14.4.** La versión de GitHub y el paquete de PyPI son
-  0.14.4, que añade tres rutas gratis al enrutado automático (GLM-5.3 en Kilo
-  y OpenRouter, Solar Mini 4.5 en Kilo sin clave) y da a los modelos GLM-5 el
-  margen de tokens de razonamiento que necesitan para responder peticiones
-  cortas. 0.14.3 evitó que una petición esperara el Retry-After de un
-  proveedor mientras otro podía responder. Se instala con `pip install freellmpool` e incluye el plugin de Claude Code, los plugins de OpenCode v2, el
+- **Última versión: 0.14.5.** La versión de GitHub y el paquete de PyPI son
+  0.14.5, una corrección del catálogo sobre 0.14.4: salen del enrutado
+  automático dos rutas que sus proveedores retiraron (`c4ai-command-r-08-2024`
+  en Hugging Face y la ruta Laguna de precio cero de Vercel), y la
+  comprobación pública de Vercel vuelve a funcionar. 0.14.4 añadió GLM-5.3
+  (Kilo y OpenRouter) y Solar Mini 4.5 (Kilo sin clave). Se instala con `pip install freellmpool` e incluye el plugin de Claude Code, los plugins de OpenCode v2, el
   proveedor Requesty, la protección del proxy sin clave frente a sitios web,
   el confinamiento de rutas de las recetas MCP y la actualización del catálogo
   del 2026-12-15.
