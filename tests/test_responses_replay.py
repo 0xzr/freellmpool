@@ -202,3 +202,52 @@ def test_reasoning_items_are_skipped_and_developer_becomes_system():
         {"role": "system", "content": "be brief"},
         {"role": "user", "content": "hi"},
     ]
+
+
+def test_replaying_typed_output_and_calls_restores_the_original_assistant_turn():
+    output = {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "id": "msg-response",
+        "content": [{"type": "output_text", "text": "Checking sizes.", "annotations": []}],
+    }
+    messages = _responses_input_to_messages(
+        {
+            "input": [
+                {"role": "user", "content": "Sizes?"},
+                output,
+                _call("a", "apple"),
+                _call("b", "pear"),
+                _output("a", "4"),
+                _output("b", "7"),
+            ]
+        }
+    )
+    assert [message["role"] for message in messages] == ["user", "assistant", "tool", "tool"]
+    assert messages[1]["content"] == [{"type": "text", "text": "Checking sizes."}]
+    assert [call["id"] for call in messages[1]["tool_calls"]] == ["a", "b"]
+    assert "tool_calls" not in output
+
+
+@pytest.mark.parametrize("detail", ["low", "high", "auto", "original"])
+def test_image_detail_survives_conversion_to_a_chat_part(detail):
+    url = "data:image/png;base64,eA=="
+    image = {"type": "input_image", "image_url": url, "detail": detail}
+    messages = _responses_input_to_messages({"input": [{"role": "user", "content": [image]}]})
+    assert messages[0]["content"] == [{"type": "image_url", "image_url": {"url": url, "detail": detail}}]
+
+
+@pytest.mark.parametrize(
+    "bad_part",
+    [
+        "not a part",
+        {"type": "input_text", "text": None},
+        {"type": "input_image", "image_url": ""},
+        {"type": "unknown_content"},
+    ],
+)
+def test_incomplete_content_never_silently_loses_the_second_part(bad_part):
+    parts = [{"type": "input_text", "text": "Summarize the attachment."}, bad_part]
+    with pytest.raises(ValueError):
+        _responses_input_to_messages({"input": [{"role": "user", "content": parts}]})

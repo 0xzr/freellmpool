@@ -285,7 +285,7 @@ def test_agent_stays_in_strongest_capability_tier_and_spreads_usage(
 
 def test_agent_spreads_by_provider_not_catalog_width(monkeypatch, quota):
     """A provider must not earn extra traffic merely by listing more models."""
-    monkeypatch.setattr("freellmpool.router.capability_table", lambda: {})
+    monkeypatch.setattr("freellmpool.router.capability_table", lambda _env: {})
     monkeypatch.setattr("freellmpool.router.model_capability", lambda _name, _table: 0.99)
     wide = Provider(
         id="wide",
@@ -671,3 +671,77 @@ def test_observed_account_billing_messages_back_off_the_whole_provider(status, m
     assert not _is_account_quota_exhaustion(
         ProviderHTTPError(402, "This model requires a paid plan.", retryable=False)
     )
+
+
+@pytest.mark.parametrize("task", ["general", "grounded-reading"])
+@pytest.mark.parametrize(
+    "change", ["pool_override", "replacement", "interrupted", "unavailable", "utf8_signature"]
+)
+def test_quality_routing_tracks_score_file_state(
+    tmp_path, monkeypatch, quota, task, change,
+):
+    import json
+    import os
+
+    names = ("orchid-local", "iris-local")
+    is_task = task != "general"
+    variable = "FREELLMPOOL_TASK_EVIDENCE_FILE" if is_task else "FREELLMPOOL_CAPABILITY_FILE"
+
+    def write(path, scores):
+        data = dict(zip(names, scores, strict=True))
+        if is_task:
+            data = {task: {
+                name: {
+                    "score": score, "source": "fixture", "trials": 20,
+                    "passed": round(score * 20),
+                    "fixture_sha256": _task_quality.GROUNDED_FIXTURE_SHA256,
+                }
+                for name, score in data.items()
+            }}
+        path.write_text(json.dumps({"version": 1, "scores": data}), encoding="utf-8")
+
+    active, fresh = tmp_path / "active.json", tmp_path / "fresh.json"
+    scores = (0.9, 0.4) if is_task else (0.4, 0.9)
+    write(active, scores)
+    write(fresh, scores[::-1])
+    monkeypatch.setenv(variable, str(active))
+    provider = Provider(
+        id="local", label="test", adapter="openai", auth="none",
+        base_url="https://local.test/v1", models=tuple(Model(name) for name in names),
+    )
+    pool = Pool([provider], env={}, quota=quota, post=make_post({}), routing="quality")
+    assert pool.rank_targets(_EASY, task=task)[0].model == names[0]
+
+    if change == "replacement":
+        # A copied snapshot can preserve both the size and modification time.
+        stamp = active.stat().st_mtime_ns
+        os.utime(fresh, ns=(stamp, stamp))
+        fresh.replace(active)
+    elif change in ("pool_override", "unavailable", "utf8_signature"):
+        pool = Pool(
+            [provider], env={variable: str(fresh)}, quota=quota, post=make_post({}),
+            routing="quality",
+        )
+        if change == "utf8_signature":
+            fresh.write_text(fresh.read_text(encoding="utf-8"), encoding="utf-8-sig")
+        if change == "unavailable":
+            # A temporary lock can deny the read even though stat() succeeds.
+            # After release, the file has exactly the same revision.
+            from pathlib import Path
+
+            read = Path.read_text
+
+            def locked(path, *args, **kwargs):
+                if path == fresh:
+                    raise PermissionError("score file temporarily in use")
+                return read(path, *args, **kwargs)
+
+            with monkeypatch.context() as ctx:
+                ctx.setattr(Path, "read_text", locked)
+                assert pool.rank_targets(_EASY, task=task)[0].model == names[0]
+    else:
+        active.write_bytes('{"source":"café'.encode()[:-1])
+
+    expected = names[0] if change == "interrupted" else names[1]
+    assert pool.rank_targets(_EASY, task=task)[0].model == expected
+    assert pool.chat(_EASY, task=task).model == expected

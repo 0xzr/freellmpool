@@ -1273,3 +1273,266 @@ def test_a_non_object_meta_does_not_crash_tools_call(providers, env, quota):
     )
     assert "error" not in resp, resp
     assert resp["result"]["isError"] is False
+
+
+def _invoke(pool, name, **arguments):
+    message = {
+        "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    }
+    return handle_message(pool, message)["result"]
+
+
+@pytest.mark.parametrize("tool", ["free_llm_ask", "free_llm_route"])
+def test_conflicting_provider_and_model_filters_do_not_dispatch(providers, env, quota, tool):
+    post = make_post({})
+    pool = _pool(providers, env, quota, post)
+    result = _invoke(pool, tool, prompt="Hello", provider="alpha", model="beta/beta-1")
+    assert not post.calls
+    assert result["isError"]
+    assert "provider" in result["content"][0]["text"]
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, "wide"),
+        ({"max_tokens": 50}, "small"),
+        ({"max_tokens": 50, "system": "Answer in French. " * 50}, "wide"),
+        ({"max_tokens": 50, "model": "alpha/wide"}, "wide"),
+    ],
+)
+def test_route_preview_matches_ask_on_context_and_pins(providers, env, quota, options, expected):
+    from dataclasses import replace
+
+    from freellmpool.models import Model
+
+    post = make_post({})
+    models = (Model("small", context=80), Model("wide", context=4096))
+    pool = _pool([replace(providers[0], models=models)], env, quota, post)
+    args = {"prompt": "Hello", "routing": "fair", **options}
+    preview = _invoke(pool, "free_llm_route", **args)
+    assert not preview["isError"]
+    assert not post.calls
+    first = next(line for line in preview["content"][0]["text"].splitlines() if "1. " in line)
+    reply = _invoke(pool, "free_llm_ask", **args)
+    assert not reply["isError"]
+    assert len(post.calls) == 1
+    assert post.calls[0]["body"]["model"] == expected
+    assert f"alpha/{expected} " in first
+
+
+def test_route_preview_with_no_fitting_model_does_not_advertise_one(providers, env, quota):
+    from dataclasses import replace
+
+    from freellmpool.models import Model
+
+    post = make_post({})
+    tiny = replace(providers[0], models=(Model("tiny", context=32),))
+    pool = _pool([tiny, providers[1]], env, quota, post)
+    result = _invoke(pool, "free_llm_route", prompt="Hello", provider="alpha")
+    text = result["content"][0]["text"]
+    assert "alpha/tiny" not in text and "beta/" not in text
+    assert "context" in text
+    assert not post.calls
+
+
+def test_mcp_preview_respects_reasoning_headroom_and_learned_limits(providers, env, quota):
+    from dataclasses import replace
+
+    from freellmpool.models import Model
+
+    post = make_post({})
+    models = (
+        Model("gpt-oss:20b", context=3000),
+        Model("learned", context=8192),
+        Model("room", context=8192),
+    )
+    pool = _pool([replace(providers[0], models=models)], env, quota, post)
+    pool._learn_context_limit("alpha/learned", 2048)
+    args = {"prompt": "Hello", "routing": "fair", "max_tokens": 2048}
+    preview = _invoke(pool, "free_llm_route", **args)
+    text = preview["content"][0]["text"]
+    assert "alpha/room" in text
+    assert "alpha/gpt-oss" not in text and "alpha/learned" not in text
+    assert not post.calls
+    assert not _invoke(pool, "free_llm_ask", **args)["isError"]
+    assert [call["body"]["model"] for call in post.calls] == ["room"]
+
+
+def test_slow_progress_sink_cannot_reorder_completed_ticks(providers, env, quota):
+    import threading
+
+    pool = _pool(providers[:2], env, quota)
+    received = []
+    second = threading.Event()
+
+    def slow_sink(notification):
+        step = notification["params"]["progress"]
+        if step == 1:
+            # Simulate a slow first write while the second model finishes.
+            second.wait(timeout=0.15)
+        received.append(step)
+        if step == 2:
+            second.set()
+
+    response = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {
+                "name": "tokenmax",
+                "arguments": {"prompt": "Compare", "max_models": 2},
+                "_meta": {"progressToken": "run-7"},
+            },
+        },
+        send_notification=slow_sink,
+    )
+    assert not response["result"]["isError"]
+    assert received == [1, 2]
+
+
+@pytest.mark.parametrize("encoding", ["cp1252", "ascii", "utf-16-le"])
+def test_mcp_pipes_use_utf8_independent_of_the_locale(providers, env, quota, monkeypatch, encoding):
+    import io
+    import json
+    import sys
+
+    from freellmpool.mcp_server import serve_stdio
+
+    ids = ["Café", "東京", 3]
+    requests = [{"jsonrpc": "2.0", "id": req_id, "method": "ping"} for req_id in ids]
+    raw = "".join(json.dumps(req, ensure_ascii=False) + "\r\n" for req in requests)
+    stdin = io.TextIOWrapper(io.BytesIO(raw.encode("utf-8")), encoding=encoding)
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding=encoding)
+    monkeypatch.setattr(sys, "stdin", stdin)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    serve_stdio(_pool(providers, env, quota))
+    lines = stdout.buffer.getvalue().decode("utf-8").splitlines()
+    assert [json.loads(line)["id"] for line in lines] == ids
+    # The server must not reconfigure its caller's text streams.
+    assert (stdin.encoding, stdout.encoding) == (encoding, encoding)
+
+
+@pytest.mark.parametrize("tool", ["panel", "second_opinion", "battle", "recipe"])
+@pytest.mark.parametrize(("flag", "calls"), [
+    ("false", 0), (1, 0), (False, 2), (True, 3),
+])
+def test_mcp_synthesis_requires_an_explicit_boolean(providers, env, quota, tool, flag, calls):
+    post = make_post({})
+    pool = _pool(providers[:2], env, quota, post)
+    args = {"prompt": "Compare two colors", "synthesize": flag}
+    if tool == "recipe":
+        args.update(name="second-opinion", opinions=2)
+    else:
+        args["n"] = 2
+    response = handle_message(pool, {
+        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+        "params": {"name": f"free_llm_{tool}", "arguments": args},
+    })
+    result = response["result"]
+    assert len(post.calls) == calls
+    assert result["isError"] == (calls == 0)
+    if not calls:
+        assert "synthesize" in result["content"][0]["text"]
+
+
+def test_tokenmax_returns_answers_when_the_progress_stream_closes(providers, env, quota):
+    import io
+
+    pool = _pool(providers, env, quota)
+    display = io.StringIO()
+    display.close()
+    ticks = []
+
+    def notify(msg):
+        ticks.append(msg["params"]["progress"])
+        display.write(msg["params"]["message"])
+
+    resp = handle_message(
+        pool,
+        {
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "tokenmax",
+                "arguments": {"prompt": "hi", "max_models": 2},
+                "_meta": {"progressToken": 0},
+            },
+        },
+        send_notification=notify,
+    )
+    assert ticks == [1]
+    assert resp["result"]["isError"] is False
+    assert "2 answered" in resp["result"]["content"][0]["text"]
+    assert pool.stats_snapshot()["requests"] == 2
+
+
+@pytest.mark.parametrize(
+    "recipe,extras,context,budget",
+    [
+        ("second-opinion", {}, 900, 512),
+        ("second-opinion", {"max_tokens": 320}, 900, 320),
+        ("pr-review", {}, 4096, 1024),
+    ],
+)
+def test_recipe_mcp_honors_advertised_token_defaults(recipe, extras, context, budget, quota):
+    from freellmpool.models import Model, Provider
+
+    provider = Provider(
+        "demo", "Demo", "openai", "https://demo.test/v1",
+        (Model("sample", context=context),), auth="none",
+    )
+    post = make_post({})
+    result = handle_message(
+        _pool([provider], {}, quota, post),
+        {"jsonrpc": "2.0", "id": 123, "method": "tools/call", "params": {
+            "name": "free_llm_recipe",
+            "arguments": {"name": recipe, "input": "review this", **extras},
+        }},
+    )["result"]
+    assert not result["isError"]
+    assert [call["body"]["max_tokens"] for call in post.calls] == [budget]
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5, "20", None])
+def test_recipe_mcp_rejects_invalid_explicit_token_budgets(limit, providers, env, quota):
+    post = make_post({})
+    result = handle_message(
+        _pool(providers, env, quota, post),
+        {"jsonrpc": "2.0", "id": 222, "method": "tools/call", "params": {
+            "name": "free_llm_recipe",
+            "arguments": {"name": "pr-review", "input": "review", "max_tokens": limit},
+        }},
+    )["result"]
+    assert result["isError"] and "max_tokens" in result["content"][0]["text"]
+    assert not post.calls
+
+
+def test_role_details_include_the_same_task_hint_as_the_list(providers, env, quota):
+    pool = _pool(providers, env, quota)
+    for arguments in ({}, {"name": "grounded-reader"}):
+        result = handle_message(
+            pool,
+            {"jsonrpc": "2.0", "id": 223, "method": "tools/call", "params": {
+                "name": "free_llm_roles", "arguments": arguments,
+            }},
+        )["result"]
+        assert "task=grounded-reading" in result["content"][0]["text"]
+
+
+def test_mcp_partial_recipe_retains_text_with_an_incomplete_result(providers, env, quota):
+    body = openai_body("partial draft")
+    body["choices"][0]["finish_reason"] = "length"
+    post = make_post({"alpha.test": (200, body)})
+    pool = _pool(providers[:1], env, quota, post)
+    result = handle_message(
+        pool,
+        {"jsonrpc": "2.0", "id": 501, "method": "tools/call", "params": {
+            "name": "free_llm_recipe", "arguments": {"name": "pr-review", "input": "review"},
+        }},
+    )["result"]
+    assert result["isError"]
+    text = result["content"][0]["text"]
+    assert "partial draft" in text and "incomplete (length)" in text

@@ -132,3 +132,152 @@ def test_execute_leaves_auto_routing_unpinned(plugin, monkeypatch) -> None:
         )
     ) == ["auto answer"]
     assert calls == [([{"role": "user", "content": "Hello"}], None, None)]
+
+
+def test_execute_flushes_before_returning_to_a_long_lived_client(plugin, monkeypatch):
+    events = []
+
+    class ShortLivedPool:
+        def chat(self, messages, **kwargs):
+            events.append("chat")
+            return SimpleNamespace(text="ok", provider_id="alpha", model="m")
+
+        def flush(self):
+            events.append("flush")
+
+    monkeypatch.setattr(plugin.Pool, "from_default_config", staticmethod(ShortLivedPool))
+    prompt = SimpleNamespace(prompt="Hello", system=None, options=SimpleNamespace(target="auto"))
+    response = SimpleNamespace()
+    replies = plugin.Freellmpool().execute(prompt, False, response, None)
+    assert next(replies) == "ok"
+    assert events == ["chat", "flush"]
+
+
+@pytest.mark.parametrize("outcome", ["exception", "length", "content_filter"])
+def test_execute_flushes_failures_and_never_yields_a_blank_answer(plugin, monkeypatch, outcome):
+    events = []
+    monkeypatch.setattr(plugin.llm, "ModelError", ValueError, raising=False)
+
+    class ShortLivedPool:
+        def chat(self, messages, **kwargs):
+            if outcome == "exception":
+                raise ValueError("exception")
+            return SimpleNamespace(text="", provider_id="alpha", model="m", finish_reason=outcome)
+
+        def flush(self):
+            events.append("flush")
+
+    monkeypatch.setattr(plugin.Pool, "from_default_config", staticmethod(ShortLivedPool))
+    prompt = SimpleNamespace(prompt="Hello", system=None, options=SimpleNamespace(target="auto"))
+    with pytest.raises(ValueError, match=outcome):
+        list(plugin.Freellmpool().execute(prompt, False, SimpleNamespace(), None))
+    assert events == ["flush"]
+
+
+@pytest.mark.parametrize(
+    ("tokens", "reason", "cached", "expected"),
+    [
+        ((12, 0), None, False, [{"input": 12, "output": 0}]),
+        ((None, 2), "length", False, [{"input": None, "output": 2}]),
+        ((1, None), "content_filter", False, [{"input": 1, "output": None}]),
+        ((False, -1), None, False, []),
+        ((12, 3), None, True, []),
+    ],
+)
+def test_execute_preserves_usage_and_early_finish(
+    plugin, monkeypatch, tokens, reason, cached, expected
+):
+    reply = SimpleNamespace(
+        text="visible answer",
+        provider_id="alpha",
+        model="m",
+        prompt_tokens=tokens[0],
+        completion_tokens=tokens[1],
+        finish_reason=reason,
+        cached=cached,
+    )
+    pool = SimpleNamespace(chat=lambda messages, **kwargs: reply)
+    monkeypatch.setattr(plugin.Pool, "from_default_config", staticmethod(lambda: pool))
+    prompt = SimpleNamespace(prompt="Hello", system=None, options=SimpleNamespace(target="auto"))
+    usage = []
+    response = SimpleNamespace(set_usage=lambda **values: usage.append(values))
+    assert list(plugin.Freellmpool().execute(prompt, False, response, None)) == ["visible answer"]
+    assert usage == expected
+    metadata = {"provider": "alpha", "model": "m"}
+    if reason:
+        metadata["finish_reason"] = reason
+    assert response.response_json == metadata
+
+
+@pytest.fixture()
+def llm_parts(plugin, monkeypatch):
+    # Current llm uses typed message parts; older releases have prompt strings only.
+    parts = types.ModuleType("llm.parts")
+
+    class TextPart:
+        def __init__(self, text):
+            self.text = text
+
+    class ReasoningPart:
+        def __init__(self, text):
+            self.text = text
+
+    parts.TextPart = TextPart
+    parts.ReasoningPart = ReasoningPart
+    monkeypatch.setitem(sys.modules, "llm.parts", parts)
+    monkeypatch.setattr(plugin.llm, "ModelError", ValueError, raising=False)
+    return parts
+
+
+@pytest.mark.parametrize("new_text", ["", "Next"])
+def test_execute_passes_the_authoritative_message_chain_once(
+    plugin, monkeypatch, llm_parts, new_text
+):
+    calls = []
+    text = llm_parts.TextPart
+
+    def chat(messages, **kwargs):
+        calls.append(messages)
+        return SimpleNamespace(text="ok", provider_id="alpha", model="m")
+
+    monkeypatch.setattr(
+        plugin.Pool, "from_default_config", staticmethod(lambda: SimpleNamespace(chat=chat))
+    )
+    prompt = SimpleNamespace(
+        prompt=new_text,
+        system=None,
+        options=SimpleNamespace(target="auto"),
+        messages=[
+            SimpleNamespace(role="system", parts=[text("Concise")]),
+            SimpleNamespace(role="user", parts=[text("Fir"), text("st")]),
+            SimpleNamespace(
+                role="assistant", parts=[llm_parts.ReasoningPart("not visible"), text("Answer")]
+            ),
+            SimpleNamespace(role="user", parts=[text("Next")]),
+        ],
+    )
+    prev = SimpleNamespace(prompt=SimpleNamespace(prompt="Old"), text=lambda: "Earlier")
+    conversation = SimpleNamespace(responses=[prev]) if new_text else None
+    reply = plugin.Freellmpool().execute(prompt, False, SimpleNamespace(), conversation)
+    assert list(reply) == ["ok"]
+    assert calls == [
+        [
+            {"role": "system", "content": "Concise"},
+            {"role": "user", "content": "First"},
+            {"role": "assistant", "content": "Answer"},
+            {"role": "user", "content": "Next"},
+        ]
+    ]
+
+
+@pytest.mark.parametrize("role", ["tool", "user"])
+def test_execute_does_not_silently_drop_unsupported_message_parts(
+    plugin, monkeypatch, llm_parts, role
+):
+    def unexpected_request():
+        pytest.fail("unsupported history should be rejected before creating a pool")
+
+    monkeypatch.setattr(plugin.Pool, "from_default_config", staticmethod(unexpected_request))
+    prompt = SimpleNamespace(messages=[SimpleNamespace(role=role, parts=[object()])])
+    with pytest.raises(ValueError, match="text"):
+        list(plugin.Freellmpool().execute(prompt, False, SimpleNamespace(), None))

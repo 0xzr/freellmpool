@@ -11,15 +11,15 @@ from or persisted.
 
 from __future__ import annotations
 
-import json
 import math
-import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
+
+from ._file_cache import PartialScores, file_revision, read_score_file, score_overlay, score_path
 
 TASK_AUTO = "auto"
 TASK_GENERAL = "general"
@@ -105,11 +105,8 @@ def resolve_task(messages: object, task: str | None = None) -> str:
     return task_resolution(messages, task).task
 
 
-def user_task_evidence_path() -> Path:
-    override = os.environ.get("FREELLMPOOL_TASK_EVIDENCE_FILE")
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".config" / "freellmpool" / "task_evidence.json"
+def user_task_evidence_path(env: Mapping[str, str] | None = None) -> Path:
+    return score_path("FREELLMPOOL_TASK_EVIDENCE_FILE", "task_evidence.json", env)
 
 
 def _fixture_for(task: str) -> str | None:
@@ -119,11 +116,9 @@ def _fixture_for(task: str) -> str | None:
 
 
 def _read_evidence(path: Path, task: str) -> dict[str, float]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    if not isinstance(data, dict) or data.get("version") != 1:
+    data = read_score_file(path)
+    version = data.get("version")
+    if isinstance(version, bool) or version != 1:
         return {}
     scores = data.get("scores")
     raw = scores.get(task, {}) if isinstance(scores, dict) else {}
@@ -156,7 +151,7 @@ def _read_evidence(path: Path, task: str) -> dict[str, float]:
             continue
         try:
             score = float(raw_score)
-        except ValueError:
+        except (ValueError, OverflowError):
             continue
         if not math.isfinite(score) or not 0.0 <= score <= 1.0:
             continue
@@ -168,25 +163,28 @@ def _read_evidence(path: Path, task: str) -> dict[str, float]:
 
 @lru_cache(maxsize=24)
 def _evidence_cached(
-    user_str: str, _user_mtime: int, task: str
+    user_str: str, revision: tuple[int, ...] | None, task: str
 ) -> Mapping[str, float]:
-    table = _read_evidence(_BUNDLED_EVIDENCE, task)
-    table.update(_read_evidence(Path(user_str), task))
-    return MappingProxyType(table)
+    return score_overlay(
+        _BUNDLED_EVIDENCE,
+        Path(user_str) if revision else None,
+        lambda path: _read_evidence(path, task),
+    )
 
 
-def task_evidence_table(task: str) -> Mapping[str, float]:
+def task_evidence_table(
+    task: str, env: Mapping[str, str] | None = None,
+) -> Mapping[str, float]:
     """Return exact model identities with current, repeated task evidence."""
     if task == TASK_GENERAL:
         return MappingProxyType({})
     if task not in TASK_HINTS or task == TASK_AUTO:
         raise ValueError(f"unknown resolved task {task!r}")
-    user = user_task_evidence_path()
+    user = user_task_evidence_path(env)
     try:
-        mtime = user.stat().st_mtime_ns
-    except OSError:
-        mtime = 0
-    return _evidence_cached(str(user), mtime, task)
+        return _evidence_cached(str(user), file_revision(user), task)
+    except PartialScores as exc:
+        return exc.scores
 
 
 def model_task_score(

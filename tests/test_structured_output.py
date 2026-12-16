@@ -47,6 +47,8 @@ def test_responses_text_format_translates_to_response_format(req, expected):
         {"text": {"format": {"type": "grammar"}}},
         {"text": {"format": {"type": "json_schema", "name": "a"}}},
         {"response_format": "json"},
+        {"response_format": {"type": "json_schema"}},
+        {"response_format": {"type": "json_schema", "json_schema": []}},
     ],
 )
 def test_responses_text_format_rejects_unsupported_shapes(req):
@@ -166,3 +168,90 @@ def test_async_non_json_answer_fails_over(providers, env, quota):
         pool.achat([{"role": "user", "content": "json"}], response_format={"type": "json_object"})
     )
     assert reply.provider_id == "beta"
+
+
+@pytest.mark.parametrize("shape", ["chat", "legacy", "responses"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_bad_schema_envelopes_never_reach_a_provider(providers, env, quota, shape, stream):
+    post = make_post({"alpha.test": (200, openai_body('{"ok": true}'))})
+    pool = Pool(providers[:1], quota=quota, env=env, post=post)
+    httpd, base = _serve(pool)
+    try:
+        response = shape != "chat"
+        path = "/v1/responses" if response else "/v1/chat/completions"
+        request = {"model": "auto", "stream": stream}
+        if response:
+            request.update(input="Answer")
+        else:
+            request.update(messages=[{"role": "user", "content": "Answer"}])
+        statuses = []
+        for override in [
+            {"name": ""}, {"schema": []}, {"strict": "false"}, {"description": 42},
+        ]:
+            spec = {"name": "result", "schema": SCHEMA, **override}
+            if shape == "responses":
+                request.update(text={"format": {"type": "json_schema", **spec}})
+            else:
+                request.update(response_format={"type": "json_schema", "json_schema": spec})
+            req = urllib.request.Request(
+                base + path, data=json.dumps(request).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(req) as result:  # noqa: S310 - loopback
+                    result.read()
+                    statuses.append(result.status)
+            except urllib.error.HTTPError as exc:
+                statuses.append(exc.code)
+                assert "format" in json.loads(exc.read())["error"]["message"]
+        assert statuses == [400] * 4
+        assert not post.calls
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_legacy_chat_schema_preserves_optional_fields():
+    fmt = {"type": "json_schema", "json_schema": {"name": "answer", "strict": None}}
+    assert _responses_response_format({"response_format": fmt}) == fmt
+
+
+@pytest.mark.parametrize(
+    "fenced",
+    [
+        '```json\r\n{"ok": true}\r\n```',
+        '```JSON\n{"ok": true}\n```',
+        '```json {"ok": true}```',
+        '```{"ok":\n true}```',
+    ],
+)
+def test_json_fences_do_not_reroute_usable_answers(fenced, providers, env, quota):
+    post = make_post(
+        {
+            "alpha.test": (200, openai_body(fenced)),
+            "beta.test": (200, openai_body('{"ok": false}')),
+        }
+    )
+    pool = Pool(providers[:2], quota=quota, env=env, post=post)
+    reply = pool.chat(
+        [{"role": "user", "content": "json"}], response_format={"type": "json_object"}
+    )
+    assert json.loads(reply.text) == {"ok": True}
+    assert len(post.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '```json {"ok": true}``` extra',
+        '```json {"n": NaN}```',
+        '```json {"ok": true}',
+        '```json []```',
+        '```text\n{"ok": true}\n```',
+    ],
+)
+def test_json_fences_still_require_a_complete_json_object(providers, env, quota, text):
+    post = make_post({"alpha.test": (200, openai_body(text))})
+    pool = Pool(providers[:1], quota=quota, env=env, post=post)
+    with pytest.raises(AllProvidersExhausted, match="not the requested JSON"):
+        pool.chat([{"role": "user", "content": "json"}], response_format={"type": "json_object"})

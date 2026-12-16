@@ -21,16 +21,16 @@ from __future__ import annotations
 import bisect
 import json
 import math
-import os
 import re
+import tempfile
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any
 
+from ._file_cache import PartialScores, file_revision, read_score_file, score_overlay, score_path
 from .context import estimate_input_tokens
 
 _BUNDLED_SCORES = Path(__file__).with_name("capability_scores.json")
@@ -164,35 +164,34 @@ def _heuristic_score(name: str) -> float:
 # ---- bundled / user score table ----------------------------------------------
 
 
-def user_capability_path() -> Path:
+def user_capability_path(env: Mapping[str, str] | None = None) -> Path:
     """Where ``capability sync`` writes the refreshed table (overrides the bundle).
 
     Honors ``FREELLMPOOL_CAPABILITY_FILE`` for overrides and test injection.
     """
-    override = os.environ.get("FREELLMPOOL_CAPABILITY_FILE")
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".config" / "freellmpool" / "capability_scores.json"
+    return score_path("FREELLMPOOL_CAPABILITY_FILE", "capability_scores.json", env)
+
+
+def _finite_score(raw: Any) -> float | None:
+    """Ignore flags and missing or unrepresentable scores before ranking."""
+    if isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
 
 
 def _read_scores(path: Path) -> dict[str, float]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    raw = data.get("scores", {}) if isinstance(data, dict) else {}
+    raw = read_score_file(path).get("scores", {})
     if not isinstance(raw, dict):
         return {}
     out: dict[str, float] = {}
     for key, val in raw.items():
         score = val.get("score") if isinstance(val, dict) else val
-        if score is None:
-            continue
-        try:
-            value = float(score)
-        except (TypeError, ValueError):
-            continue
-        if not math.isfinite(value):  # reject NaN/inf rather than clamp them to 1.0
+        value = _finite_score(score)
+        if value is None:
             continue
         # Clamp to [0,1] so a corrupt or malicious cache can't inject an
         # out-of-range capability that would distort routing.
@@ -201,26 +200,20 @@ def _read_scores(path: Path) -> dict[str, float]:
 
 
 @lru_cache(maxsize=8)
-def _table_cached(user_str: str, _user_mtime: int) -> Mapping[str, float]:
-    # Bundle first, user cache overlays it. ``_user_mtime`` is part of the cache
-    # key only (not used in the body) so a `capability sync` is picked up without a
-    # restart. Returned read-only (MappingProxyType) since it is shared across callers.
-    table = _read_scores(_BUNDLED_SCORES)
-    table.update(_read_scores(Path(user_str)))
-    return MappingProxyType(table)
+def _table_cached(user_str: str, revision: tuple[int, ...] | None) -> Mapping[str, float]:
+    return score_overlay(_BUNDLED_SCORES, Path(user_str) if revision else None, _read_scores)
 
 
-def capability_table() -> Mapping[str, float]:
+def capability_table(env: Mapping[str, str] | None = None) -> Mapping[str, float]:
     """Resolved ``{normalized_name: score}`` (bundled overlaid by the user cache).
 
-    Cached and mtime-aware, so it is cheap to call once per routing decision.
+    Cached and revision-aware, so it is cheap to call once per routing decision.
     """
-    user = user_capability_path()
+    user = user_capability_path(env)
     try:
-        mtime = user.stat().st_mtime_ns
-    except OSError:
-        mtime = 0
-    return _table_cached(str(user), mtime)
+        return _table_cached(str(user), file_revision(user))
+    except PartialScores as exc:
+        return exc.scores
 
 
 def model_capability(name: str, table: Mapping[str, float] | None = None) -> float:
@@ -231,6 +224,12 @@ def model_capability(name: str, table: Mapping[str, float] | None = None) -> flo
     """
     if table is None:
         table = capability_table()
+    score = benchmark_score(name, table)
+    return _heuristic_score(name) if score is None else score
+
+
+def benchmark_score(name: str, table: Mapping[str, float]) -> float | None:
+    """Return the table score used by routing, or None for heuristic-only models."""
     # Prefer an exact synchronized score for the current model identity. Alias
     # fallback is intentionally second: users with an older score cache must not
     # silently lose a measured Qwen3.6/Kimi score merely because a conservative
@@ -244,7 +243,7 @@ def model_capability(name: str, table: Mapping[str, float] | None = None) -> flo
     core = _core(name)
     if core and core in table:
         return table[core]
-    return _heuristic_score(name)
+    return None
 
 
 # ---- prompt difficulty -------------------------------------------------------
@@ -278,7 +277,13 @@ def _messages_text(messages: Any) -> tuple[str, int]:
     return "\n".join(parts), turns
 
 
-def prompt_difficulty(messages: Any, max_tokens: int | None = None, tools: Any = None) -> float:
+def prompt_difficulty(
+    messages: Any,
+    max_tokens: int | None = None,
+    tools: Any = None,
+    *,
+    input_tokens: int | None = None,
+) -> float:
     """Estimate how much capability a request needs, on 0–1.
 
     Cheap, dependency-free heuristics: input size (reusing the chars/4 token
@@ -287,7 +292,7 @@ def prompt_difficulty(messages: Any, max_tokens: int | None = None, tools: Any =
     models); long code/reasoning prompts score high (→ strong models).
     """
     text, turns = _messages_text(messages)
-    tokens = estimate_input_tokens(messages, tools)
+    tokens = input_tokens if input_tokens is not None else estimate_input_tokens(messages, tools)
     score = 0.35  # baseline for a short, plain prompt
     if tokens > 8000:
         score += 0.30
@@ -350,9 +355,10 @@ def normalize_scores(raw: dict[str, float]) -> dict[str, float]:
     by_key: dict[str, float] = {}
     for name, value in raw.items():
         key = normalize_model_name(name)
-        if not key:
+        score = _finite_score(value)
+        if not key or score is None:
             continue
-        by_key[key] = max(by_key.get(key, float("-inf")), float(value))
+        by_key[key] = max(by_key.get(key, float("-inf")), score)
     values = sorted(by_key.values())
     n = len(values)
     out: dict[str, float] = {}
@@ -384,10 +390,14 @@ def build_capability_table(
     roughly comparable. Precedence follows measured correlation with AA (Arena ≈ 0.73
     > Aider ≈ 0.60).
     """
-    from .config import load_catalog
-
     if catalog_names is None:
-        catalog_names = [m.name for p in load_catalog() for m in p.models]
+        from .config import load_catalog
+        from .plugins import with_registered_providers
+
+        # Refresh the same provider set as routing and capability status,
+        # including replacements of built-ins by provider id.
+        catalog = with_registered_providers(load_catalog())
+        catalog_names = [m.name for p in catalog for m in p.models]
 
     aa = normalize_scores(aa_scores or {})
     arena = normalize_scores(arena_scores or {})
@@ -568,15 +578,33 @@ def fetch_aider_scores(*, timeout: float = 20.0) -> dict[str, float]:
         except (OSError, ValueError, urllib.error.HTTPError):
             continue
         model: str | None = None
+        rate: float | None = None
         for line in text.splitlines():
-            name_match = re.match(r"\s*model:\s*(.+?)\s*$", line)
-            if name_match:
-                model = name_match.group(1)
-            rate_match = re.match(r"\s*pass_rate_2:\s*([\d.]+)", line)
-            if rate_match and model:
-                scores[model] = max(scores.get(model, 0.0), float(rate_match.group(1)))
-                model = None
+            line = line.lstrip()
+            if line == "-" or line.startswith("- "):
+                # A field may start a YAML list item. Neither half of an
+                # incomplete record can supply data to the following row.
+                model, rate = None, None
+                line = line[1:].lstrip()
+            field, _, raw = line.partition(":")
+            if field == "model":
+                model = raw.partition(" #")[0].strip().strip("'\"")
+            elif field == "pass_rate_2":
+                rate = _finite_score(raw.partition("#")[0].strip().strip("'\""))
+            if model and rate is not None:
+                if 0 <= rate <= 100:
+                    scores[model] = max(scores.get(model, 0.0), rate)
+                model, rate = None, None
     return scores
+
+
+def _keep_best_score(scores: dict[str, float], name: object, raw: object) -> None:
+    """Match normalize_scores even when a feed repeats the exact same raw ID."""
+    if not isinstance(name, str) or not name.strip():
+        return
+    value = _finite_score(raw)
+    if value is not None:
+        scores[name] = max(value, scores.get(name, value))
 
 
 def fetch_arena_scores(*, timeout: float = 20.0) -> dict[str, float]:
@@ -588,6 +616,7 @@ def fetch_arena_scores(*, timeout: float = 20.0) -> dict[str, float]:
     scores: dict[str, float] = {}
     offset = 0
     page = 100
+    expected: int | None = None
     while True:
         url = (
             f"{_HF_ROWS_URL}?dataset={ARENA_DATASET.replace('/', '%2F')}"
@@ -595,17 +624,20 @@ def fetch_arena_scores(*, timeout: float = 20.0) -> dict[str, float]:
         )
         data = _get_json(url, timeout=timeout)
         rows = data.get("rows", []) if isinstance(data, dict) else []
-        if not rows:
+        total = data.get("num_rows_total") if isinstance(data, dict) else None
+        if expected is None and isinstance(total, int):
+            expected = total
+        if not isinstance(rows, list) or not rows:
+            if expected is not None and offset < expected:
+                raise ValueError(f"incomplete Arena results: received {offset} of {expected} rows")
             break
         for entry in rows:
-            row = entry.get("row", {}) if isinstance(entry, dict) else {}
-            name = row.get("Model")
-            elo = row.get("Arena Score")
-            if isinstance(name, str) and isinstance(elo, (int, float)):
-                scores[name] = float(elo)
-        total = data.get("num_rows_total") if isinstance(data, dict) else None
-        offset += page
-        if not isinstance(total, int) or offset >= total:
+            row = entry.get("row") if isinstance(entry, dict) else None
+            if not isinstance(row, dict):
+                continue
+            _keep_best_score(scores, row.get("Model"), row.get("Arena Score"))
+        offset += len(rows)  # the server can cap the requested page size
+        if expected is None or offset >= expected:
             break
     return scores
 
@@ -641,8 +673,7 @@ def fetch_aa_scores(
         value = (
             evals.get("artificial_analysis_intelligence_index") if isinstance(evals, dict) else None
         )
-        if isinstance(name, str) and isinstance(value, (int, float)):
-            scores[name] = float(value)
+        _keep_best_score(scores, name, value)
     return scores
 
 
@@ -673,6 +704,8 @@ def sync_capability_table(
                 "AA scores may only be cached outside the installed package."
             )
     table = build_capability_table(aa_scores=aa, arena_scores=arena, aider_scores=aider)
+    if not table:
+        raise ValueError("no matching benchmark scores; existing score cache left unchanged")
     by_source: dict[str, int] = {}
     for entry in table.values():
         by_source[entry["source"]] = by_source.get(entry["source"], 0) + 1
@@ -686,7 +719,19 @@ def sync_capability_table(
         "scores": table,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    # Publish only a finished snapshot. Readers retain the previous table
+    # if serialization or replacement fails; close before replacing on Windows.
+    temporary = tempfile.NamedTemporaryFile(
+        "w", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", encoding="utf-8",
+        delete=False,
+    )
+    staged = Path(temporary.name)
+    try:
+        with temporary:
+            json.dump(payload, temporary, indent=2, sort_keys=True, allow_nan=False)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
     _table_cached.cache_clear()
     return path, {
         "arena": len(arena),

@@ -15,29 +15,33 @@ and reused for the pool's lifetime; close it with ``await pool.aclose()`` or an
 from __future__ import annotations
 
 import asyncio
+import threading
+import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
+from contextvars import copy_context
 from typing import Any
 
 from . import client as _client
-from .capability import prompt_difficulty
 from .client import (
     _CONNECT_TIMEOUT,
     _USER_AGENT,
-    _gemini_generation_config,
     _retryable,
-    _to_gemini_contents,
+    default_post,
 )
+from .config import provider_selection
 from .conformance import required_features
-from .context import context_limit_from_error, estimate_input_tokens
+from .context import context_limit_from_error
 from .errors import (
     NoProvidersConfigured,
     ProviderHTTPError,
 )
 from .models import Provider, Reply
 from .observe import emit
+from .route_health import HealthLease
 from .router import (
     Pool,
+    Target,
     _cache_entry,
     _cached_reply,
     _ChatAttempt,
@@ -48,7 +52,6 @@ from .router import (
     _reply_problem,
 )
 from .routing_modes import normalize_routing_mode
-from .task_quality import TASK_GENERAL, resolve_task, validate_task
 
 #: An async transport: ``await apost(url, headers, json_body, timeout) -> HTTPResult``.
 AsyncPostFn = Callable[[str, dict[str, Any], dict[str, Any], float], Awaitable["_client.HTTPResult"]]
@@ -66,9 +69,9 @@ async def _aread_capped_response(chunks: Any, deadline: float, timeout: float) -
                 f"upstream response exceeded {_client._MAX_RESPONSE_BYTES} bytes",
                 retryable=True,
             )
-        if loop.time() > deadline:
-            raise ProviderHTTPError(504, f"upstream exceeded {timeout:.0f}s deadline", retryable=True)
+        _client._check_response_deadline(loop.time(), deadline, timeout)
         out.append(chunk)
+    _client._check_response_deadline(loop.time(), deadline, timeout)
     raw = b"".join(out)
     return raw, raw.decode("utf-8", "replace")
 
@@ -82,14 +85,29 @@ class AsyncPool:
 
     def __init__(self, pool: Pool, *, apost: AsyncPostFn | None = None):
         self._pool = pool
+        if apost is None and pool._post is not default_post:
+            # Never silently replace an injected transport with a network
+            # client when moving from Pool to AsyncPool. Run a synchronous
+            # callback off-loop, under the same deadline as an async one.
+            async def threaded_post(
+                url: str, headers: dict[str, Any], body: dict[str, Any], timeout: float
+            ) -> _client.HTTPResult:
+                return await asyncio.to_thread(pool._post, url, headers, body, timeout)
+
+            apost = threaded_post
         self._apost_fn = apost
+        self._accounting: set[asyncio.Future[None]] = set()
         self._aclient: Any = None  # lazy httpx.AsyncClient
         self._aclient_loop: asyncio.AbstractEventLoop | None = None  # the loop the client is bound to
-        self._aclient_lock = asyncio.Lock()  # serialize lazy create/close
+        self._client_guard: tuple[
+            weakref.ReferenceType[asyncio.AbstractEventLoop], asyncio.Lock
+        ] | None = None
 
     @classmethod
-    def from_default_config(cls, **kwargs: Any) -> AsyncPool:
-        return cls(Pool.from_default_config(**kwargs))
+    def from_default_config(
+        cls, *, apost: AsyncPostFn | None = None, **kwargs: Any
+    ) -> AsyncPool:
+        return cls(Pool.from_default_config(**kwargs), apost=apost)
 
     # ---- expose the underlying pool's config -------------------------
     @property
@@ -113,19 +131,28 @@ class AsyncPool:
         return self._pool.quota
 
     # ---- client lifecycle --------------------------------------------
+    def _client_lock(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
+        # A contended asyncio.Lock binds to its loop. On a later asyncio.run
+        # replace the lock as well as the HTTP client. Keep this separate from
+        # _aclient_loop: closing detaches the client before it finishes awaiting.
+        guard = self._client_guard
+        if guard is None or guard[0]() is not loop:
+            guard = (weakref.ref(loop), asyncio.Lock())
+            self._client_guard = guard
+        return guard[1]
+
     async def _client_obj(self) -> Any:
         import httpx
 
         running = asyncio.get_running_loop()
-        async with self._aclient_lock:
+        async with self._client_lock(running):
             # An AsyncClient is bound to the loop that created it; if we're now on
             # a different loop (e.g. a second asyncio.run), drop the stale one.
             if self._aclient is not None and self._aclient_loop is not running:
                 try:
-                    await self._aclient.aclose()
+                    await self._close_client_locked()
                 except Exception:  # noqa: BLE001 — old loop may be closed
                     pass
-                self._aclient = None
             if self._aclient is None:
                 self._aclient = _client._http_client(
                     httpx.AsyncClient,
@@ -142,15 +169,42 @@ class AsyncPool:
                 self._aclient_loop = running
             return self._aclient
 
+    async def _close_client_locked(self) -> None:
+        # HTTPX can mark the client closed before its transport raises or is
+        # cancelled. Detach first so the next call cannot reuse that client.
+        client = self._aclient
+        self._aclient = None
+        self._aclient_loop = None
+        if client is not None:
+            await client.aclose()
+
     async def aclose(self) -> None:
         try:
-            async with self._aclient_lock:
-                if self._aclient is not None:
-                    await self._aclient.aclose()
-                    self._aclient = None
-                    self._aclient_loop = None
+            async with self._client_lock(asyncio.get_running_loop()):
+                await self._close_client_locked()
         finally:
-            await asyncio.to_thread(self._pool.flush)
+            # Closing is a durability boundary. Let the caller cancel, but
+            # not between draining successful requests and flushing the stores.
+            cleanup = asyncio.create_task(self._flush_accounting())
+            cancelled = None
+            # A timeout and a surrounding task group can both cancel close.
+            # Re-shield every wait; a bare second await would cancel gather
+            # and any still-queued accounting work it is draining.
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            cleanup.result()  # propagate cleanup failures, including cancellation
+            if cancelled is not None:
+                raise cancelled
+
+    async def _flush_accounting(self) -> None:
+        loop = asyncio.get_running_loop()
+        pending = [job for job in self._accounting.copy() if job.get_loop() is loop]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.to_thread(self._pool.flush)
 
     async def __aenter__(self) -> AsyncPool:
         return self
@@ -167,12 +221,40 @@ class AsyncPool:
         *,
         max_attempts: int | None = None,
     ) -> Any:
-        if self._apost_fn is not None:
-            return await self._apost_fn(url, headers, body, timeout)
+        # HTTPX times individual phases. An idle response, slow client
+        # acquisition or a custom transport may otherwise outlive their sum.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        timer = asyncio.timeout_at(deadline)
+        client = None
+        try:
+            async with timer:
+                if self._apost_fn is not None:
+                    result = await self._apost_fn(url, headers, body, timeout)
+                    _client._check_response_deadline(loop.time(), deadline, timeout)
+                    return result
+                client = await self._client_obj()
+                return await self._http_post(client, url, headers, body, deadline, max_attempts)
+        except TimeoutError as exc:
+            if not timer.expired():
+                raise  # The transport raised its own error.
+            if client is None and self._apost_fn is None:
+                import httpx
+
+                raise httpx.PoolTimeout("request deadline expired acquiring the HTTP client") from exc
+            raise ProviderHTTPError(504, "upstream exceeded request deadline", retryable=True) from exc
+
+    async def _http_post(
+        self,
+        client: Any,
+        url: str,
+        headers: dict[str, Any],
+        body: dict[str, Any],
+        deadline: float,
+        max_attempts: int | None,
+    ) -> _client.HTTPResult:
         import httpx
 
-        client = await self._client_obj()
-        deadline = asyncio.get_running_loop().time() + timeout
         attempt_limit = (
             _client._MAX_TRANSPORT_ATTEMPTS
             if max_attempts is None
@@ -183,6 +265,8 @@ class AsyncPool:
         for attempt in range(attempt_limit):
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
+                if attempt == 0:
+                    raise httpx.PoolTimeout("request deadline expired acquiring the HTTP client")
                 break
             try:
                 async with client.stream(
@@ -268,16 +352,7 @@ class AsyncPool:
                 ),
             )
         if provider.adapter == "gemini":
-            if tools:
-                raise ProviderHTTPError(
-                    400, "gemini adapter does not support tools", retryable=True
-                )
-            if response_format is not None:
-                raise ProviderHTTPError(
-                    400,
-                    "gemini adapter does not support OpenAI response_format",
-                    retryable=True,
-                )
+            _client._check_gemini_options(tools, response_format)
             return await self._acall_gemini(
                 provider,
                 model,
@@ -338,7 +413,9 @@ class AsyncPool:
         )
         if result.status != 200:
             raise _client._provider_http_error(result)
-        return _client._openai_reply(provider, model, result.body)
+        return _client._openai_reply(
+            provider, model, result.body, result.headers, history=messages,
+        )
 
     async def _acall_gemini(
         self,
@@ -352,15 +429,9 @@ class AsyncPool:
         timeout: Any,
         max_transport_attempts: Any = None,
     ) -> Reply:
-        system_instruction, contents = _to_gemini_contents(messages)
-        url = f"{provider.base_url}/models/{model}:generateContent"
-        headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
-        body: dict[str, Any] = {
-            "contents": contents,
-            "generationConfig": _gemini_generation_config(model, max_tokens, temperature),
-        }
-        if system_instruction:
-            body["systemInstruction"] = system_instruction
+        url, headers, body = _client._gemini_request(
+            provider, model, messages, api_key=api_key, max_tokens=max_tokens, temperature=temperature,
+        )
         result = await self._apost(
             url,
             headers,
@@ -370,7 +441,68 @@ class AsyncPool:
         )
         if result.status != 200:
             raise _client._provider_http_error(result)
-        return _client._gemini_reply(provider, model, result.body)
+        return _client._gemini_reply(provider, model, result.body, result.headers)
+
+    async def _acquire_route(self, target: Target) -> HealthLease | None:
+        """Return a probe to the store if its caller cancels during disk I/O."""
+        pool = self._pool
+        if pool.route_health is None:
+            return pool._acquire_route(target)
+
+        # Cancelling to_thread does not stop an already running worker.
+        # Hand off release responsibility under a short lock, never held
+        # during disk I/O, so cancellation need not wait for a slow acquire.
+        handoff = threading.Lock()
+        cancelled = False
+        acquired: HealthLease | None = None
+
+        def acquire() -> HealthLease | None:
+            nonlocal acquired
+            lease = pool._acquire_route(target)
+            with handoff:
+                if not cancelled:
+                    acquired = lease
+                    return lease
+            if lease is not None:
+                pool._release_incomplete_probe(target, lease)
+            return None
+
+        try:
+            return await asyncio.to_thread(acquire)
+        except asyncio.CancelledError:
+            with handoff:
+                cancelled = True
+                lease = acquired
+            if lease is not None:
+                await asyncio.to_thread(pool._release_incomplete_probe, target, lease)
+            raise
+
+    async def _account_success(
+        self, target: Target, latency_ms: float, lease: HealthLease, reply: Reply
+    ) -> None:
+        """Once a provider succeeds, cancellation must not split its accounting."""
+        pool = self._pool
+
+        def write() -> None:
+            pool._record_route_success(target, latency_ms, lease)
+            pool.quota.record(target.provider.id, target.model)
+            pool._bump_stats(
+                requests=1,
+                prompt_tokens=reply.prompt_tokens or 0,
+                completion_tokens=reply.completion_tokens or 0,
+            )
+
+        def finished(job: asyncio.Future[None]) -> None:
+            self._accounting.discard(job)
+            if not job.cancelled():
+                job.exception()  # observe errors even if the waiter was cancelled
+
+        # Submit before yielding. An extra task wrapping to_thread can itself
+        # be cancelled at loop shutdown while this write is still queued.
+        job = asyncio.get_running_loop().run_in_executor(None, copy_context().run, write)
+        self._accounting.add(job)
+        job.add_done_callback(finished)
+        await asyncio.shield(job)
 
     # ---- entrypoints --------------------------------------------------
     async def aask(self, prompt: str, *, system: str | None = None, **kwargs: Any) -> Reply:
@@ -403,13 +535,9 @@ class AsyncPool:
         p = self._pool
         if not p.providers:
             raise NoProvidersConfigured("no provider has an API key set")
-        provider_list = list(providers) if providers else None
+        deadline = p._clock() + max(0.0, timeout)
+        provider_list = provider_selection(providers)
         eff = normalize_routing_mode(routing, p.routing)
-        if eff == "quality":
-            resolved_task = resolve_task(messages, task)
-        else:
-            validate_task(task)
-            resolved_task = TASK_GENERAL
         features = required_features(
             messages,
             tools=tools,
@@ -419,13 +547,16 @@ class AsyncPool:
         exact_pin = (
             model is not None and provider_list is not None and len(provider_list) == 1
         )
-        candidates = await asyncio.to_thread(
-            p._feature_targets,
+        candidates, verified = await asyncio.to_thread(
+            p._feature_plan,
             p._all_targets(include=provider_list, model=model),
             features,
             exact_pin=exact_pin,
         )
 
+        resolved_task = p._ranking_task(
+            candidates, messages, eff, task, for_cache=p._cache is not None,
+        )
         cache_key = None
         if p._cache is not None:
             cache_key = p._cache.make_key(
@@ -445,6 +576,7 @@ class AsyncPool:
                 await asyncio.to_thread(p._cache.get, cache_key),  # blocking sqlite off-loop
                 candidates,
                 p.env,
+                response_format,
             )
             if cached is not None:
                 emit(p._on_event, "cache_hit", key=cache_key)
@@ -452,27 +584,19 @@ class AsyncPool:
                 return cached
             emit(p._on_event, "cache_miss", key=cache_key)
 
-        difficulty = prompt_difficulty(messages, max_tokens, tools) if eff == "quality" else None
-        targets = await asyncio.to_thread(
-            p._order,
-            candidates,
-            difficulty,
-            eff,
-            resolved_task,
+        targets, est_tokens = await asyncio.to_thread(
+            p._plan_chat, candidates, messages, max_tokens, eff, resolved_task, tools,
         )
         if not targets:
             raise NoProvidersConfigured("no candidate (provider, model) matched the given filters")
-        verified = await asyncio.to_thread(
-            p._verified_set, targets, features, exact_pin=exact_pin
-        )
-        deadline = p._clock() + max(0.0, timeout)
         pending, fallback = p._attempt_queues(targets, verified, exact_pin=exact_pin)
         deferred: deque[_ChatAttempt] = deque()
+        # Keep local skips in the diagnostic trail, not the provider attempt count.
         attempts: list[tuple[str, str]] = []
+        dispatched = 0
         unavailable_providers: set[str] = set()
         exhausted_accounts: set[str] = set()
         client_error: ProviderHTTPError | None = None
-        est_tokens = estimate_input_tokens(messages, tools)
         ctx_overflow = False
         non_ctx_failure = False
         while pending or deferred or fallback:
@@ -518,20 +642,30 @@ class AsyncPool:
                 emit(p._on_event, "context_skip", target=target.name, context=cap, needed=needed)
                 ctx_overflow = True
                 continue
-            started = p._clock()
-            remaining = deadline - started
-            if remaining <= 0:
+            if p._clock() >= deadline:
+                non_ctx_failure = True
                 attempts.append((target.name, "skipped (overall request timeout exhausted)"))
                 break
             lease = attempt.lease
             if lease is None:
-                lease = await asyncio.to_thread(p._acquire_route, target)
+                lease = await self._acquire_route(target)
             if lease is None:
                 non_ctx_failure = True
-                attempts.append((target.name, "skipped (persistent circuit open)"))
+                attempts.append((target.name, p._route_skip_note()))
                 emit(p._on_event, "circuit_skip", target=target.name)
                 continue
-            emit(p._on_event, "attempt", target=target.name, n=len(attempts) + 1)
+            try:
+                started = p._attempt_start(target, deadline, n=dispatched + 1)
+            except BaseException:
+                await asyncio.to_thread(p._release_incomplete_probe, target, lease)
+                raise
+            remaining = deadline - started
+            if remaining <= 0:
+                await asyncio.to_thread(p._release_incomplete_probe, target, lease)
+                non_ctx_failure = True
+                attempts.append((target.name, "skipped (overall request timeout exhausted)"))
+                break
+            dispatched += 1
             try:
                 reply = await self._acall(
                     target.provider,
@@ -547,8 +681,13 @@ class AsyncPool:
                         1 if attempt.allow_defer or is_deferred else None
                     ),
                 )
+            except asyncio.CancelledError:
+                await asyncio.to_thread(p._release_incomplete_probe, target, lease)
+                raise
             except ProviderHTTPError as exc:
-                is_ctx, limit = context_limit_from_error(exc.status, str(exc))
+                is_ctx, limit = context_limit_from_error(
+                    exc.status, str(exc), error_type=exc.error_type, error_code=exc.error_code
+                )
                 if is_ctx:
                     await asyncio.to_thread(
                         p._record_route_failure, target, exc, lease
@@ -568,11 +707,11 @@ class AsyncPool:
                     and not account_exhausted
                 )
                 if exc.status == 429:
-                    p._mark_cooldown(target.provider.id, p._clock())
+                    p._mark_cooldown(target.provider.id, p._clock(), exc.retry_after)
                     unavailable_providers.add(target.provider.id)
                     emit(p._on_event, "cooldown", target=target.name, status=429)
                 if account_exhausted:
-                    p._mark_account_backoff(target.provider.id, p._clock())
+                    p._mark_account_backoff(target.provider.id, p._clock(), exc.retry_after)
                     unavailable_providers.add(target.provider.id)
                     exhausted_accounts.add(target.provider.id)
                 # Any non-context failure (incl. a rate-limit, which might have fit)
@@ -600,7 +739,7 @@ class AsyncPool:
                 local_saturation = _client._is_local_pool_timeout(exc)
                 if local_saturation:
                     await asyncio.to_thread(
-                        p._release_local_saturation, target, lease
+                        p._release_incomplete_probe, target, lease
                     )
                     retry_lease = None
                 else:
@@ -621,7 +760,7 @@ class AsyncPool:
                 attempts.append((target.name, f"{type(exc).__name__}: {exc}"))
                 continue
 
-            problem = _reply_problem(reply, tool_choice, response_format, tools)
+            problem = _reply_problem(reply, tool_choice, response_format, tools, history=messages)
             if problem is not None:
                 non_ctx_failure = True
                 p.metrics.record_failure(target.name, problem)
@@ -632,35 +771,25 @@ class AsyncPool:
 
             latency_ms = max(0.0, (p._clock() - started) * 1000.0)
             p.metrics.record_success(target.name, latency_ms)
-            await asyncio.to_thread(
-                p._record_route_success, target, latency_ms, lease
-            )
+            reply.attempts = dispatched
+            await self._account_success(target, latency_ms, lease, reply)
             emit(
                 p._on_event,
                 "success",
                 target=target.name,
                 latency_ms=round(latency_ms, 1),
-                attempts=len(attempts) + 1,
-            )
-            # Blocking flock/sqlite — run off the event loop so contention can't
-            # stall other in-flight async requests.
-            await asyncio.to_thread(p.quota.record, target.provider.id, target.model)
-            reply.attempts = len(attempts) + 1
-            await asyncio.to_thread(
-                p._bump_stats,
-                requests=1,
-                prompt_tokens=reply.prompt_tokens or 0,
-                completion_tokens=reply.completion_tokens or 0,
+                attempts=dispatched,
             )
             # A cut-off answer is never cached: a hit would replay it as complete.
             if p._cache is not None and cache_key is not None and not reply.finish_reason:
                 entry = _cache_entry(reply, target, p.env)
                 if entry is not None:
-                    await asyncio.to_thread(p._cache.put, cache_key, entry)
-                    emit(p._on_event, "cache_store", key=cache_key, target=target.name)
+                    stored = await asyncio.to_thread(p._cache.put, cache_key, entry)
+                    event = "cache_store" if stored else "cache_store_failed"
+                    emit(p._on_event, event, key=cache_key, target=target.name)
             return reply
 
-        emit(p._on_event, "exhausted", attempts=len(attempts))
+        emit(p._on_event, "exhausted", attempts=dispatched)
         raise _exhausted(
             attempts,
             client_error,

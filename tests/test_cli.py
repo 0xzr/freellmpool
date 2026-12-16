@@ -37,10 +37,10 @@ def test_cli_models_json_is_machine_readable(monkeypatch, capsys, tmp_path):
             models=(Model("other"),),
         ),
     ]
-    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: catalog)
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda env=None: catalog)
     monkeypatch.setattr(
         "freellmpool.cli.configured_providers",
-        lambda providers: [provider for provider in providers if provider.id == "ready"],
+        lambda providers, env=None: [provider for provider in providers if provider.id == "ready"],
     )
     store = ConformanceStore(tmp_path / "conformance.json")
     store.record(
@@ -119,7 +119,7 @@ def test_cli_models_and_conformance_include_plugin_providers(
         captured.append((provider.id, provider.adapter, model))
         return {"chat": {"status": "pass", "classification": "verified"}}
 
-    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [builtin])
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda env=None: [builtin])
     monkeypatch.setattr(plugins, "registered_providers", lambda: [plugin])
     monkeypatch.setattr(
         "freellmpool.cli.configured_providers",
@@ -178,7 +178,7 @@ def test_plugin_provider_overrides_builtin_id_in_cli_catalog(monkeypatch, capsys
         auth="none",
         models=(Model("new"),),
     )
-    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [builtin])
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda env=None: [builtin])
     monkeypatch.setattr(plugins, "registered_providers", lambda: [plugin])
     monkeypatch.setattr(
         "freellmpool.cli.configured_providers",
@@ -212,7 +212,7 @@ def test_cli_conformance_run_is_bounded_machine_readable(monkeypatch, capsys, tm
             "tools": {"status": "unsupported", "classification": "unsupported"},
         }
 
-    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [provider])
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda env=None: [provider])
     monkeypatch.setattr("freellmpool.cli.configured_providers", lambda catalog, env=None: catalog)
     monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda **_kwargs: store)
     monkeypatch.setattr("freellmpool.cli.run_target_canaries", fake_run)
@@ -274,7 +274,7 @@ def test_cli_conformance_disabled_canary_requires_one_exact_target(
         captured.append((provider.id, model, kwargs["features"]))
         return {"chat": {"status": "pass", "classification": "verified"}}
 
-    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [provider])
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda env=None: [provider])
     monkeypatch.setattr("freellmpool.cli.configured_providers", lambda catalog, env=None: catalog)
     monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda **_kwargs: store)
     monkeypatch.setattr("freellmpool.cli.run_target_canaries", fake_run)
@@ -335,7 +335,7 @@ def test_cli_conformance_normal_mode_never_selects_disabled_model(monkeypatch, c
         auth="none",
         models=(Model("disabled", enabled=False),),
     )
-    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [provider])
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda env=None: [provider])
     monkeypatch.setattr("freellmpool.cli.configured_providers", lambda catalog, env=None: catalog)
     monkeypatch.setattr(
         "freellmpool.cli.run_target_canaries",
@@ -387,7 +387,7 @@ def test_cli_conformance_run_uses_only_catalog_allowlisted_secret_keys(
         "FREELLMPOOL_CONFORMANCE_KEYS_JSON",
         json.dumps({"READY_KEY": secret, "NOT_IN_CATALOG": "must-not-be-imported"}),
     )
-    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [provider])
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda env=None: [provider])
     monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda **_kwargs: store)
     monkeypatch.setattr("freellmpool.cli.run_target_canaries", fake_run)
 
@@ -420,7 +420,7 @@ def test_cli_conformance_status_json_reads_sanitized_store(monkeypatch, capsys, 
         status=STATUS_PASS,
         classification="verified",
     )
-    monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda: store)
+    monkeypatch.setenv("FREELLMPOOL_CONFORMANCE_FILE", str(store.path))
 
     assert main(["conformance", "status", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
@@ -724,6 +724,33 @@ def test_cli_ask_unknown_role_lists_valid_roles(monkeypatch, capsys):
     assert "coder" in err
 
 
+def test_cli_ask_verbose_identifies_replay_without_claiming_new_savings(
+    monkeypatch, capsys, providers, quota, env, tmp_path,
+):
+    from helpers import make_post
+
+    from freellmpool.cache import Cache
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    post = make_post({})
+    pool = Pool(
+        providers[:1], quota=quota, env=env, post=post,
+        cache=Cache(ttl=60, path=tmp_path / "reply.db"),
+    )
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+    args = ["ask", "hello", "--model", "alpha/alpha-small", "--verbose"]
+    assert main(args) == 0
+    fresh = capsys.readouterr()
+    assert main(args) == 0
+    replay = capsys.readouterr()
+    assert len(post.calls) == 1 and fresh.out == replay.out == "ok\n"
+    assert "served by alpha/alpha-small" in fresh.err and "estimated" in fresh.err
+    assert "cache" in replay.err.lower() and "alpha/alpha-small" in replay.err
+    assert "estimated" not in replay.err
+
+
 def test_cli_ask_role_with_explicit_model_keeps_verbose_provenance(monkeypatch, capsys):
     from freellmpool.cli import main
     from freellmpool.router import Pool
@@ -845,10 +872,10 @@ def test_cli_tokenmax_passes_timeout(monkeypatch):
     monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
     monkeypatch.setattr(
         "freellmpool.tokenmax.select_targets",
-        lambda pool, messages, max_models: ([SimpleNamespace()], 1),
+        lambda pool, messages, max_models, *, routing=None, max_tokens=None: ([SimpleNamespace()], 1),
     )
 
-    def fake_fan_out(pool, messages, picks, *, max_tokens, timeout, progress=None):
+    def fake_fan_out(pool, messages, picks, *, max_tokens, timeout, progress=None, finish_reasons=None):
         captured["timeout"] = timeout
         captured["max_tokens"] = max_tokens
         return [("fake/model", "ok")], []
@@ -877,11 +904,11 @@ def test_cli_tokenmax_passes_timeout_to_synthesis(monkeypatch, capsys):
     monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
     monkeypatch.setattr(
         "freellmpool.tokenmax.select_targets",
-        lambda pool, messages, max_models: ([SimpleNamespace()], 1),
+        lambda pool, messages, max_models, *, routing=None, max_tokens=None: ([SimpleNamespace()], 1),
     )
     monkeypatch.setattr(
         "freellmpool.tokenmax.fan_out",
-        lambda pool, messages, picks, *, max_tokens, timeout, progress=None: (
+        lambda pool, messages, picks, *, max_tokens, timeout, progress=None, finish_reasons=None: (
             [("fake/model", "answer")],
             [],
         ),
@@ -1004,10 +1031,10 @@ def _install_capacity_status_edge_fixture(tmp_path, monkeypatch):
         "FREELLMPOOL_EXTERNAL_CATALOG_PATH",
         str(tmp_path / "provider_catalog.json"),
     )
-    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: catalog)
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda env=None: catalog)
     monkeypatch.setattr("freellmpool.catalog.load_external_catalog", lambda: [])
     monkeypatch.setattr("freellmpool.key_inventory.load_inventory", lambda path=None: [])
-    monkeypatch.setattr("freellmpool.capacity.QuotaStore", lambda: FakeQuota())
+    monkeypatch.setattr("freellmpool.capacity.QuotaStore", lambda path=None: FakeQuota())
     monkeypatch.setattr(
         "freellmpool.capacity.effective_env",
         lambda env=None: {"LOW_KEY": "set"},
@@ -1078,7 +1105,7 @@ def test_cli_doctor_uses_effective_config_without_disclosing_secrets(
     monkeypatch.setenv("FREELLMPOOL_QUOTA_PATH", str(tmp_path / "quota.json"))
     monkeypatch.setenv("FREELLMPOOL_CACHE_PATH", str(tmp_path / "cache.db"))
     monkeypatch.setenv("FREELLMPOOL_EXTERNAL_CATALOG_PATH", str(tmp_path / "external.json"))
-    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: catalog)
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda env=None: catalog)
 
     assert main(["doctor"]) == 0
     captured = capsys.readouterr()
@@ -1306,7 +1333,7 @@ class _FakePool:
         # configured" guard in cmd_proxy doesn't fire. Tests that need
         # an empty pool pass `providers=[]` explicitly.
         if providers is None:
-            providers = [SimpleNamespace(id="fake", label="Fake", models=[SimpleNamespace()])]
+            providers = [SimpleNamespace(id="fake", label="Fake", models=[SimpleNamespace(enabled=True)])]
         self.providers = list(providers)
         self.quota = SimpleNamespace(flush=lambda: None)
         self.flush_calls = 0
@@ -1826,8 +1853,10 @@ def test_cli_conformance_run_reports_an_unsaveable_store_without_a_traceback(
     def unreadable(*args, **kwargs):
         raise PermissionError(13, "Permission denied")
 
-    monkeypatch.setattr(store, "record", unreadable)
-    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [provider])
+    store.record(provider, "first", "chat", status="pass", classification="verified")
+    prior = store.path.read_bytes()
+    monkeypatch.setattr(store, "_save", unreadable)
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda env=None: [provider])
     monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda **_kwargs: store)
     monkeypatch.setattr(
         "freellmpool.cli.run_target_canaries",
@@ -1838,6 +1867,7 @@ def test_cli_conformance_run_reports_an_unsaveable_store_without_a_traceback(
     err = capsys.readouterr().err
     assert "could not save conformance evidence" in err
     assert "Permission denied" in err
+    assert store.path.read_bytes() == prior
 
 
 def test_cli_keys_add_refuses_a_provider_catalog_it_cannot_append_to(
@@ -1954,7 +1984,7 @@ def test_cli_conformance_implicit_run_skips_pin_only_models(monkeypatch, capsys,
         probed.append(model)
         return {"chat": {"status": "pass", "classification": "verified"}}
 
-    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [provider])
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda env=None: [provider])
     monkeypatch.setattr("freellmpool.cli.configured_providers", lambda catalog, env=None: catalog)
     monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda *_a, **_k: store)
     monkeypatch.setattr("freellmpool.cli.run_target_canaries", fake_run)
@@ -1966,8 +1996,9 @@ def test_cli_conformance_implicit_run_skips_pin_only_models(monkeypatch, capsys,
     assert probed[-1] == "credits"
 
 
+@pytest.mark.parametrize("batch_size", ("1", "32"))
 def test_cli_conformance_records_quota_and_skips_exhausted_targets(
-    monkeypatch, capsys, tmp_path
+    monkeypatch, capsys, tmp_path, batch_size
 ):
     """A default run skips a target whose declared daily allowance is used up and
     hands the quota store to the canaries; a named --model reaches the runner,
@@ -1995,7 +2026,9 @@ def test_cli_conformance_records_quota_and_skips_exhausted_targets(
     )
     quota_path = tmp_path / "quota.json"
     monkeypatch.setenv("FREELLMPOOL_QUOTA_PATH", str(quota_path))
-    QuotaStore(quota_path).record("spent", "a", 2)
+    QuotaStore(quota_path, flush_every=1).record("spent", "a", 2)
+    monkeypatch.setenv("FREELLMPOOL_QUOTA_FLUSH_EVERY", batch_size)
+    monkeypatch.setenv("FREELLMPOOL_QUOTA_FLUSH_INTERVAL", "60")
     store = ConformanceStore(tmp_path / "conformance.json")
     probed = []
 
@@ -2004,7 +2037,7 @@ def test_cli_conformance_records_quota_and_skips_exhausted_targets(
         kwargs["quota"].record(provider.id, model)
         return {"chat": {"status": "pass", "classification": "verified"}}
 
-    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [spent, fresh])
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda env=None: [spent, fresh])
     monkeypatch.setattr("freellmpool.cli.configured_providers", lambda catalog, env=None: catalog)
     monkeypatch.setattr("freellmpool.cli.ConformanceStore", lambda *_a, **_k: store)
     monkeypatch.setattr("freellmpool.cli.run_target_canaries", fake_run)
@@ -2053,7 +2086,7 @@ def test_cli_conformance_evidence_follows_the_cloudflare_account(monkeypatch, ca
     monkeypatch.setenv("FREELLMPOOL_CONFORMANCE_FILE", str(path))
     monkeypatch.setenv("FREELLMPOOL_QUOTA_PATH", str(tmp_path / "quota.json"))
     monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct-1")
-    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda: [provider])
+    monkeypatch.setattr("freellmpool.cli.load_catalog", lambda env=None: [provider])
     monkeypatch.setattr("freellmpool.cli.configured_providers", lambda catalog, env=None: catalog)
     monkeypatch.setattr(
         "freellmpool.cli.run_target_canaries",
@@ -2104,3 +2137,729 @@ def test_cli_doctor_fails_when_the_user_catalog_cannot_be_inspected(tmp_path, mo
     monkeypatch.setattr(Path, "stat", real_stat)
     catalog.unlink()
     assert user_catalog_error() is None  # a missing optional catalog is still fine
+
+
+def test_model_example_uses_a_visible_enabled_model(monkeypatch, capsys):
+    from freellmpool import cli
+
+    empty = Provider("empty", "Empty", "openai", "https://empty.test", (), auth="none")
+    off = Provider(
+        "off", "Off", "openai", "https://off.test", (Model("paused", enabled=False),), auth="none",
+    )
+    ready = Provider("ready", "Ready", "openai", "https://ready.test", (Model("on"),), auth="none")
+    monkeypatch.setattr(cli, "_runtime_catalog", lambda env=None: [empty, off, ready])
+    for args in ([], ["--providers", "ready"], ["--all"]):
+        assert cli.main(["models", *args]) == 0
+        assert "ask -m ready/on " in capsys.readouterr().out
+
+
+def test_provider_lists_strip_spaces_and_reject_an_empty_selection(monkeypatch, capsys, providers):
+    import pytest
+
+    from freellmpool import cli
+
+    monkeypatch.setattr(cli, "_runtime_catalog", lambda env=None: providers)
+    assert cli.main(["models", "-p", " alpha, beta,alpha ", "--json"]) == 0
+    assert {m["provider"] for m in json.loads(capsys.readouterr().out)} == {"alpha", "beta"}
+    parser = cli.build_parser()
+    for command in (["ask"], ["models"], ["providers", "health"], ["benchmark"], ["conformance", "run"]):
+        for value in ("", " , "):
+            with pytest.raises(SystemExit) as error:
+                parser.parse_args([*command, "--providers", value])
+            assert error.value.code == 2
+
+
+def test_benchmark_prints_filtered_provider_count(monkeypatch, capsys, providers):
+    from freellmpool import benchmark, cli
+    from freellmpool.router import Pool
+
+    pool = SimpleNamespace(providers=providers)
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    seen = []
+
+    def stub(pool, *, providers, **kwargs):
+        seen.append(providers)
+        return []
+
+    monkeypatch.setattr(benchmark, "benchmark", stub)
+    assert cli.main(["benchmark", "-p", "beta, beta"]) == 0
+    assert "Benchmarking 1 provider " in capsys.readouterr().err
+    assert seen == [["beta"]]
+
+
+def test_diagnostics_and_capabilities_include_registered_providers(
+    monkeypatch, tmp_path, capsys, providers, env, quota,
+):
+    from freellmpool import cli, config, plugins
+    from freellmpool.router import Pool
+
+    builtin, plugin = providers[:2]
+    monkeypatch.setattr(cli, "load_catalog", lambda env=None: [builtin])
+    monkeypatch.setattr(plugins, "registered_providers", lambda: [plugin])
+    pool = Pool([builtin, plugin], env=env, quota=quota)
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr(cli, "configured_providers", lambda catalog, env=None: catalog)
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("FREELLMPOOL_EXTERNAL_CATALOG_PATH", str(tmp_path / "external.json"))
+    assert cli.main(["doctor"]) == 0
+    assert "providers: 2/2 configured" in capsys.readouterr().out
+    monkeypatch.setattr(config, "load_catalog", lambda: [builtin])
+    assert cli.main(["capability", "status"]) == 0
+    assert "beta-1" in capsys.readouterr().out
+
+
+def test_plain_model_inventory_avoids_unused_conformance_lookup(monkeypatch, capsys, providers):
+    from freellmpool import cli
+
+    def unexpected(**kwargs):
+        raise AssertionError("a plain model listing does not use conformance evidence")
+
+    monkeypatch.setattr(cli, "_runtime_catalog", lambda env=None: providers)
+    monkeypatch.setattr(cli, "ConformanceStore", unexpected)
+    assert cli.main(["models", "-p", "beta"]) == 0
+    assert "beta/beta-1" in capsys.readouterr().out
+
+
+def test_models_does_not_offer_a_disabled_only_example(monkeypatch, capsys):
+    from freellmpool import cli
+
+    provider = Provider(
+        "off", "Off", "openai", "https://off.test", (Model("retired", enabled=False),), auth="none",
+    )
+    monkeypatch.setattr(cli, "_runtime_catalog", lambda env=None: [provider])
+    assert cli.main(["models", "--all"]) == 0
+    listing = capsys.readouterr().out
+    assert "off/retired" in listing
+    assert "ask -m" not in listing
+
+
+@pytest.mark.parametrize("command", [
+    ["ask", "Hello"],
+    ["tokenmax", "Hello"],
+    ["battle", "Hello"],
+    ["recipe", "run", "pr-review", "Hello"],
+    ["jobs", "add", "Hello"],
+])
+@pytest.mark.parametrize("option,value", [
+    ("--timeout", "nan"), ("--timeout", "inf"), ("--timeout", "0"),
+    ("--max-tokens", "0"), ("--max-tokens", "-1"),
+])
+def test_generation_options_reject_invalid_budgets_before_dispatch(command, option, value, capsys):
+    from freellmpool.cli import build_parser
+
+    parser = build_parser()
+    with pytest.raises(SystemExit) as error:
+        parser.parse_args([*command, option, value])
+    assert error.value.code == 2 and option in capsys.readouterr().err
+    valid = parser.parse_args([*command, "--max-tokens", "1", "--timeout", "0.125"])
+    assert (valid.max_tokens, valid.timeout) == (1, 0.125)
+
+
+@pytest.mark.parametrize("value", ["nan", "inf"])
+def test_ask_rejects_nonfinite_temperature_before_dispatch(value, capsys):
+    from freellmpool.cli import build_parser
+
+    parser = build_parser()
+    with pytest.raises(SystemExit) as error:
+        parser.parse_args(["ask", "Hello", "--temperature", value])
+    assert error.value.code == 2 and "--temperature" in capsys.readouterr().err
+    assert parser.parse_args(["ask", "Hello", "--temperature", "0"]).temperature == 0.0
+
+
+@pytest.mark.parametrize("codec", ["cp1252", "ascii"])
+def test_help_handles_legacy_redirected_output(codec, monkeypatch):
+    import io
+    import sys
+
+    from freellmpool.cli import main
+
+    stream = io.TextIOWrapper(io.BytesIO(), encoding=codec)
+    monkeypatch.setattr(sys, "stdout", stream)
+    with pytest.raises(SystemExit) as done:
+        main(["--help"])
+    assert done.value.code == 0
+    assert sys.stdout is stream and stream.encoding == codec
+    stream.flush()
+    assert "tokenmax" in stream.buffer.getvalue().decode(codec)
+
+
+@pytest.mark.parametrize("codec", ["cp1252", "ascii", "utf-8"])
+def test_ask_json_remains_parsable_on_legacy_pipes(codec, providers, env, quota, monkeypatch):
+    import io
+    import sys
+
+    from helpers import make_post, openai_body
+
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    answer = {"greeting": "Café 東京 🌈"}
+    text = json.dumps(answer, ensure_ascii=False)
+    post = make_post({"": (200, openai_body(text))})
+    pool = Pool(providers, env=env, quota=quota, post=post)
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    stream = io.TextIOWrapper(io.BytesIO(), encoding=codec)
+    monkeypatch.setattr(sys, "stdout", stream)
+    assert main(["ask", "hi", "--json"]) == 0
+    assert sys.stdout is stream and stream.encoding == codec
+    assert len(post.calls) == 1
+    stream.flush()
+    result = stream.buffer.getvalue().decode(codec)
+    assert json.loads(result) == answer
+    if codec == "utf-8":
+        assert result.strip() == text
+
+
+@pytest.mark.parametrize("codec", ["cp1252", "cp437", "ascii", "utf-8"])
+@pytest.mark.parametrize("label", ["Café", "東京🍵"])
+def test_legacy_pipes_preserve_redirected_svg_and_html(codec, label, tmp_path, monkeypatch):
+    import html
+    import io
+    import sys
+    from xml.etree import ElementTree
+
+    from freellmpool.artifacts import RunRecordStore
+    from freellmpool.cli import main
+    from freellmpool.quota import QuotaStore
+
+    monkeypatch.setenv("FREELLMPOOL_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("FREELLMPOOL_STATS_PATH", str(tmp_path / "stats.json"))
+    monkeypatch.setenv("FREELLMPOOL_QUOTA_PATH", str(tmp_path / "quota.json"))
+    QuotaStore().record(label, "m")
+    RunRecordStore().append_new(kind="ask", title=label, output=label)
+
+    def export(*args):
+        stream = io.TextIOWrapper(io.BytesIO(), encoding=codec)
+        monkeypatch.setattr(sys, "stdout", stream)
+        assert main(list(args)) == 0
+        assert sys.stdout is stream
+        stream.flush()
+        return stream.buffer.getvalue()
+
+    svg = ElementTree.fromstring(export("badge", "--summary"))
+    assert label in "".join(svg.itertext())
+    report = export("report", "last", "--html")
+    assert label in html.unescape(report.decode("utf-8"))
+
+
+@pytest.mark.parametrize("argv", [["ask"], ["tokenmax"], ["battle"], ["recipe", "run", "pr-review"]])
+@pytest.mark.parametrize("problem", ["closed", "disconnected", "decode"])
+def test_unreadable_stdin_fails_before_dispatch(argv, problem, monkeypatch, capsys):
+    import io
+    import sys
+
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    class Disconnected(io.StringIO):
+        def read(self, *args):
+            raise OSError("input disconnected")
+
+    if problem == "closed":
+        stream = io.StringIO()
+        stream.close()
+    elif problem == "disconnected":
+        stream = Disconnected()
+    else:
+        stream = io.TextIOWrapper(io.BytesIO("Café".encode()), encoding="ascii")
+
+    monkeypatch.setattr(sys, "stdin", stream)
+    monkeypatch.setattr(Pool, "from_default_config", lambda: pytest.fail("unexpected dispatch"))
+    assert main(argv) == 3
+    output = capsys.readouterr()
+    assert "stdin" in output.err and not output.out
+
+
+def test_badge_export_diagnoses_a_directory_destination(tmp_path, capsys):
+    from freellmpool.cli import main
+
+    assert main(["badge", "-o", str(tmp_path)]) == 3
+    output = capsys.readouterr()
+    assert "badge" in output.err and "wrote" not in output.err
+    assert not output.out
+
+
+def test_cli_names_only_missing_provider_settings(monkeypatch, capsys):
+    from freellmpool import capacity, cli, key_inventory
+    from freellmpool.models import Model, Provider
+
+    providers = [
+        Provider("one", "A", "openai", "https://example.test", (Model("m"),),
+                 key_env="DEMO_PROFILE", extra_env=("DEMO_REGION",)),
+        Provider("two", "B", "openai", "https://example.test", (Model("m"),),
+                 auth="none", extra_env=("DEMO_ZONE",)),
+    ]
+    env = {"DEMO_PROFILE": "fictional-profile-value"}
+    monkeypatch.setattr(cli, "_runtime_catalog", lambda env=None: providers)
+    monkeypatch.setattr(cli, "effective_env", lambda: env)
+    monkeypatch.setattr(capacity, "effective_env", lambda _: env)
+    monkeypatch.setattr(capacity, "load_catalog", lambda **_: providers)
+    monkeypatch.setattr(capacity.QuotaStore, "snapshot", lambda _: {})
+    monkeypatch.setattr(key_inventory, "load_inventory", lambda *args: [])
+    for cmd in (["providers"], ["keys", "checklist", "--target", "3"]):
+        assert cli.main(cmd) == 0
+        out = capsys.readouterr().out
+        assert "set DEMO_REGION" in out and "set DEMO_ZONE" in out
+        assert "DEMO_PROFILE" not in out and "create a key" not in out
+        assert "fictional-profile-value" not in out
+    env.update(DEMO_REGION="demo", DEMO_ZONE="demo")
+    assert cli.main(["keys", "checklist", "--target", "3"]) == 0
+    out = capsys.readouterr().out
+    assert "Only 2/3 healthy providers" in out and "Enough" not in out
+    assert cli.main(["keys", "checklist", "--target", "2"]) == 0
+    assert "Enough healthy providers: 2/2" in capsys.readouterr().out
+
+
+def test_proxy_reports_bound_port_and_enabled_models(monkeypatch, capsys):
+    from freellmpool import cli, proxy
+    from freellmpool.models import Model
+
+    _patch_pool(monkeypatch, [SimpleNamespace(models=[Model("on"), Model("off", enabled=False)])])
+    closed = []
+    server = SimpleNamespace(
+        server_port=42117, serve_forever=lambda: None, server_close=lambda: closed.append(1)
+    )
+    monkeypatch.setattr(proxy, "serve", lambda pool, **kwargs: server)
+    assert cli.main(["proxy", "--port", "0"]) == 0
+    err = capsys.readouterr().err
+    assert "127.0.0.1:42117/v1" in err and "127.0.0.1:42117/dashboard" in err
+    assert "127.0.0.1:0" not in err and "1 models" in err
+    assert closed == [1]
+
+
+def test_proxy_startup_failure_names_port(monkeypatch, capsys):
+    from freellmpool import cli, proxy
+
+    _patch_pool(monkeypatch)
+
+    def unavailable(*args, **kwargs):
+        raise OSError("Address already in use")
+
+    monkeypatch.setattr(proxy, "serve", unavailable)
+    assert cli.main(["proxy", "--port", "9130"]) == 3
+    err = capsys.readouterr().err
+    assert "127.0.0.1:9130" in err and "Address already in use" in err
+
+
+def test_proxy_closes_listener_if_startup_display_disconnects(monkeypatch):
+    from freellmpool import cli, proxy
+
+    _patch_pool(monkeypatch)
+    activity = []
+
+    def fail(*args, **kwargs):
+        raise BrokenPipeError("display closed")
+
+    server = SimpleNamespace(
+        serve_forever=lambda: activity.append("start"), server_close=lambda: activity.append("close")
+    )
+    monkeypatch.setattr(proxy, "serve", lambda pool, **kwargs: server)
+    monkeypatch.setattr(cli, "print", fail, raising=False)
+    assert cli.main(["proxy"]) == 3
+    assert activity == ["close"]
+
+
+@pytest.mark.parametrize("command,port", [("proxy", "-1"), ("proxy", "65536"), ("playground", "0")])
+def test_invalid_proxy_ports_are_usage_errors(command, port):
+    from freellmpool.cli import build_parser
+
+    with pytest.raises(SystemExit) as exc:
+        build_parser().parse_args([command, "--port", port])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "jobs list", "jobs watch", "jobs run --dry-run", "jobs run", "jobs cancel fixture",
+        "jobs add --role summarizer demo", "report list", "report last", "report open",
+        "report open fixture", "cost show fixture",
+    ],
+)
+def test_cli_reports_unreadable_journals_instead_of_empty_results(
+    command, tmp_path, monkeypatch, capsys
+):
+    import io
+
+    from freellmpool import cli
+
+    path = tmp_path / "log.jsonl"
+    path.mkdir()
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(path))
+    monkeypatch.setenv("FREELLMPOOL_RUN_RECORDS_PATH", str(path))
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    monkeypatch.setattr(cli.Pool, "from_default_config", lambda: pytest.fail("unexpected dispatch"))
+    assert cli.main(command.split()) == 3
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "I/O error:" in captured.err and path.name in captured.err
+
+
+def test_capability_status_counts_the_same_scores_used_for_routing(monkeypatch, capsys):
+    from freellmpool import capability, cli
+
+    names = ["Local/Fresh-Cloud", "Qwen/Qwen3.6-27B", "Other/Unknown"]
+    catalog = [SimpleNamespace(models=tuple(Model(name) for name in names))]
+    # A zero score found by the relaxed core match and a direct score for a
+    # model that also has a comparison alias are both measured, not guesses.
+    scores = {"freshcloud": 0.0, "qwen3.6-27b": 0.893}
+    monkeypatch.setattr(cli, "_runtime_catalog", lambda: catalog)
+    monkeypatch.setattr(capability, "capability_table", lambda: scores)
+    assert cli.main(["capability", "status"]) == 0
+    out = capsys.readouterr().out
+    assert "benchmark score: 2/3" in out
+    assert "0.000  Local/Fresh-Cloud" in out
+    assert "0.893  Qwen/Qwen3.6-27B" in out
+
+
+@pytest.mark.parametrize(("command", "option"), [
+    (["providers", "health"], "--timeout"),
+    (["benchmark"], "--timeout"),
+    (["catalog", "sync"], "--timeout"),
+    (["capability", "sync"], "--timeout"),
+    (["capacity", "status", "--refresh"], "--catalog-timeout"),
+])
+def test_diagnostic_and_sync_timeouts_checked_before_dispatch(command, option, capsys):
+    from freellmpool.cli import build_parser
+
+    parser = build_parser()
+    for invalid in ("nan", "inf", "0", "-1"):
+        with pytest.raises(SystemExit) as error:
+            parser.parse_args([*command, option, invalid])
+        assert error.value.code == 2 and option in capsys.readouterr().err
+    valid = parser.parse_args([*command, option, "0.25"])
+    assert getattr(valid, option.removeprefix("--").replace("-", "_")) == 0.25
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['```json {"ok": true}```', '```JSON {"ok":\n true}```', '```{"ok":\n true}```'],
+)
+def test_ask_json_retains_data_on_opening_fence_line(
+    text, providers, env, quota, monkeypatch, capsys
+):
+    import io
+    import sys
+
+    from helpers import make_post, openai_body
+
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    post = make_post({"": (200, openai_body(text))})
+    pool = Pool(providers, env=env, quota=quota, post=post)
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    assert main(["ask", "hi", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '```json {"count":\n42\n```',
+        '```json true\nfalse\n```',
+        '```{"missing":\n{"wrong": 1}\n```',
+    ],
+)
+def test_strip_fences_does_not_silently_turn_incomplete_data_into_valid_json(text):
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(_strip_fences(text))
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        ('```js\n{"ok": 1}\n```', {"ok": 1}),
+        ("```true\n```", True),
+        ("```42\n```", 42),
+        ("```json\nfalse\n```", False),
+        ("```null\n```", None),
+    ],
+)
+def test_strip_fences_keeps_scalars_and_generic_labels(text, value):
+    assert json.loads(_strip_fences(text)) == value
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["quota"], "sample::small"),
+        (["stats"], "requests:    1"),
+        (["badge", "--metric", "requests"], "1 served"),
+        (["badge", "--summary"], "sample"),
+        (["cost", "show"], "sample/small: used 1/1 today"),
+        (["conformance", "status", "--json"], "sample/small"),
+        (["conformance", "run", "--providers", "sample", "--features", "chat"], None),
+    ],
+)
+def test_cli_state_matches_the_pool_environment(tmp_path, monkeypatch, capsys, args, expected):
+    from helpers import make_post
+
+    from freellmpool.artifacts import RunRecordStore
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    # The pool reads environment defaults underneath exported values.
+    catalog = tmp_path / "providers.toml"
+    catalog.write_text(
+        '[[provider]]\nid = "sample"\nauth = "none"\nbase_url = "https://sample.test/v1"\n'
+        'models = [{name = "small", rpd = 1}]\n',
+        encoding="utf-8",
+    )
+    config = tmp_path / "config.toml"
+    config.write_text(
+        "[keys]\n" + "".join(
+            f"FREELLMPOOL_{k} = {json.dumps(str(tmp_path / (k + '.json')))}\n"
+            for k in ("QUOTA_PATH", "STATS_PATH", "CONFORMANCE_FILE")
+        ),
+        encoding="utf-8",
+    )
+    for name in ("HOME", "USERPROFILE", "FREELLMPOOL_DATA_DIR"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setenv("FREELLMPOOL_CONFIG", str(catalog))
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(config))
+    pool = Pool.from_default_config(post=make_post({}))
+    reply = pool.ask("hello", providers=["sample"])
+    pool.flush()
+    assert pool.quota.used("sample", "small") == 1
+    provider = next(p for p in pool.providers if p.id == "sample")
+    pool.conformance.record(provider, "small", "chat", status="pass", classification="verified")
+    record = RunRecordStore().append_new(
+        kind="ask", title="test", provider_id=reply.provider_id, model=reply.model
+    )
+    if args[0] == "cost":
+        args = [*args, record.run_id]
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a spent target should not be probed")
+
+    monkeypatch.setattr("freellmpool.cli.run_target_canaries", unexpected)
+    if expected is None:
+        assert main(args) == 3
+        assert "daily quota is used up" in capsys.readouterr().err
+    else:
+        assert main(args) == 0
+        assert expected in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", [["providers"], ["models", "-c"], ["models", "-c", "--json"]])
+def test_inventory_uses_one_settings_revision(command, monkeypatch, tmp_path, capsys):
+    from pathlib import Path
+
+    from freellmpool import cli
+
+    config = tmp_path / "config.toml"
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(config))
+    monkeypatch.delenv("FREELLMPOOL_CONFIG", raising=False)
+
+    def contents(name):
+        path = tmp_path / (name + ".toml")
+        key = "TEST_OFFICE_" + name.upper()
+        monkeypatch.delenv(key, raising=False)
+        path.write_text(
+            f'[[provider]]\nid = "{name}"\nkey_env = "{key}"\n'
+            f'base_url = "https://{name}.test/v1"\nmodels = [{{name = "small"}}]\n',
+            encoding="utf-8",
+        )
+        return f'[keys]\nFREELLMPOOL_CONFIG = {json.dumps(str(path))}\n{key} = "sample"\n'
+
+    first, second = contents("east"), contents("west")
+    config.write_text(first, encoding="utf-8")
+    read = Path.read_bytes
+    reads = []
+
+    def refresh(path):
+        raw = read(path)
+        if path == config:
+            reads.append(path)
+            if len(reads) == 1:
+                config.write_text(second, encoding="utf-8")
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", refresh)
+    for name in ["east", "west"]:
+        assert cli.main(command) == 0
+        text = capsys.readouterr().out
+        if command[0] == "providers":
+            assert any(name in line and "[configured]" in line for line in text.splitlines())
+        elif "--json" in command:
+            assert any(row["provider"] == name and row["configured"] for row in json.loads(text))
+        else:
+            assert f"{name}/small" in text
+    assert reads == [config, config]
+
+
+@pytest.mark.parametrize("changing", ["config.toml", "providers.toml"])
+def test_doctor_reports_one_revision_per_file(changing, tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    from freellmpool import cli
+
+    cfg = tmp_path / "config.toml"
+    overlay = tmp_path / "providers.toml"
+    cfg.write_text('[settings]\nrouting = "legacy"\n', encoding="utf-8")
+    overlay.write_text("provider = []\n", encoding="utf-8")
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(cfg))
+    monkeypatch.setenv("FREELLMPOOL_CONFIG", str(overlay))
+    monkeypatch.setenv("FREELLMPOOL_DATA_DIR", str(tmp_path))
+    path = tmp_path / changing
+    read = Path.read_bytes
+    reads = []
+
+    def replace_after_first(p):
+        data = read(p)
+        if p == path:
+            reads.append(p)
+            if len(reads) == 1:
+                p.write_text("[invalid\n", encoding="utf-8")
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_first)
+    assert cli.main(["doctor"]) == 0
+    text = capsys.readouterr().out
+    assert "config validation: ok" in text and "catalog: ok" in text
+    assert cli.main(["doctor"]) == 1
+    assert "invalid TOML syntax" in capsys.readouterr().out
+    assert reads == [path, path]
+
+
+@pytest.mark.parametrize("source", ["table", "file-default", "export"])
+def test_ask_uses_the_pool_alias_configuration(
+    source, tmp_path, providers, env, quota, monkeypatch
+):
+    from helpers import make_post
+
+    from freellmpool import Pool, cli, router
+
+    path = tmp_path / "config.toml"
+    alias = "FREELLMPOOL_ALIAS_PALETTE"
+    east = 'palette = "alpha/alpha-small"\n'
+    west = 'palette = "beta/beta-1"\n'
+    settings = "[aliases]\n" + (east if source == "table" else west)
+    if source == "file-default":
+        settings += f'[keys]\n{alias} = "alpha/alpha-small"\n'
+    path.write_text(settings, encoding="utf-8")
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(path))
+    monkeypatch.delenv(alias, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    if source == "export":
+        monkeypatch.setenv(alias, "alpha/alpha-small")
+    monkeypatch.setattr(router, "load_pool_catalogs", lambda _: (providers[:2], [], []))
+    monkeypatch.setattr(cli, "_read_stdin", lambda: "")
+    factory = Pool.from_default_config
+    post = make_post({})
+
+    def build(cls):
+        pool = factory(post=post, quota=quota)
+        path.write_text("[aliases]\n" + west, encoding="utf-8")
+        return pool
+
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(build))
+    for _ in range(2):
+        assert cli.main(["ask", "Which shade?", "--model", "palette"]) == 0
+    expected = "alpha-small" if source == "export" else "beta-1"
+    assert [call["body"]["model"] for call in post.calls] == ["alpha-small", expected]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["catalog", "status", "--limit"],
+        ["capability", "status", "--limit"],
+        ["capacity", "status", "--external-limit"],
+        ["capacity", "status", "--target"],
+        ["keys", "status", "--target"],
+        ["keys", "checklist", "--target"],
+    ],
+)
+def test_inventory_counts_accept_zero_but_reject_negative_slices(args, capsys):
+    from freellmpool.cli import build_parser
+
+    parser = build_parser()
+    for count in (0, 1, 15):
+        ns = parser.parse_args([*args, str(count)])
+        assert getattr(ns, args[-1][2:].replace("-", "_")) == count
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args([*args, "-1"])
+    assert exc.value.code == 2
+    assert args[-1] in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "argv,unbuffered",
+    [
+        (["--version"], False),  # argparse exits while the output is buffered
+        (["code"], False),  # small writes can fail at interpreter shutdown
+        (["jobs", "list"], True),  # must not report a journal error
+        (["models", "--json"], True),
+    ],
+)
+def test_console_handles_disconnected_output(argv, unbuffered, tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ, FREELLMPOOL_DATA_DIR=str(tmp_path), PYTHONUNBUFFERED="1" if unbuffered else "")
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        p = subprocess.run(
+            [sys.executable, "-m", "freellmpool", *argv],
+            env=env,
+            stdout=writer,
+            stderr=subprocess.PIPE,
+            timeout=20,
+        )
+    finally:
+        os.close(writer)
+    assert p.returncode == 1
+    assert p.stderr == b""
+
+
+@pytest.mark.parametrize("args", [
+    ["ask", "Which shade?"],
+    ["ask", "Which shade?", "--second-opinion"],
+    ["tokenmax", "Which shade?", "--no-synthesize"],
+    ["battle", "Which shade?", "--models", "2"],
+    ["recipe", "run", "second-opinion", "Which shade?"],
+    ["benchmark"],
+    ["providers", "health"],
+])
+def test_embedded_command_publishes_usage_before_return(
+    args, tmp_path, providers, env, monkeypatch, capsys,
+):
+    from helpers import make_post
+
+    from freellmpool import cli, router
+    from freellmpool.router import Pool
+
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("FREELLMPOOL_QUOTA_PATH", str(tmp_path / "quota.json"))
+    monkeypatch.setenv("FREELLMPOOL_STATS_PATH", str(tmp_path / "stats.json"))
+    monkeypatch.setenv("FREELLMPOOL_RUN_RECORDS_PATH", str(tmp_path / "runs.jsonl"))
+    for name in ("QUOTA", "STATS"):
+        monkeypatch.setenv(f"FREELLMPOOL_{name}_FLUSH_INTERVAL", "60")
+        monkeypatch.setenv(f"FREELLMPOOL_{name}_FLUSH_EVERY", "32")
+    monkeypatch.setattr(cli, "_read_stdin", lambda: "")
+    monkeypatch.setattr(router, "load_pool_catalogs", lambda _: (providers[:2], [], []))
+    post = make_post({})
+    pool = Pool.from_default_config(post=post)
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    try:
+        assert cli.main(args) == 0
+        capsys.readouterr()
+        assert post.calls
+        assert cli.main(["stats"]) == 0
+        stats = capsys.readouterr().out
+        assert cli.main(["quota"]) == 0
+        rows = capsys.readouterr().out.splitlines()[1:]
+        # Diagnostic probes use provider quota but are not served replies.
+        served = 0 if args[0] in {"benchmark", "providers"} else len(post.calls)
+        assert f"requests:    {served}" in stats
+        assert sum(int(row.split()[0]) for row in rows) == len(post.calls)
+    finally:
+        pool.flush()

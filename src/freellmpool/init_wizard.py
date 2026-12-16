@@ -10,7 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import configured_providers, effective_env, load_catalog, settings
+from .config import (
+    configured_providers,
+    load_catalog,
+    missing_provider_env,
+    pool_configuration,
+)
+from .plugins import with_registered_providers
 from .profiles import get_profile, profile_names
 from .tailnet import (
     STATE_USABLE,
@@ -92,8 +98,8 @@ class InitReport:
 
 def detect_environment(env: dict[str, str] | None = None) -> InitReport:
     env = dict(os.environ) if env is None else dict(env)
-    provider_env = effective_env(env)
-    catalog = load_catalog()
+    provider_env, cfg = pool_configuration(env)
+    catalog = with_registered_providers(load_catalog(env=provider_env))
     configured_ids = {provider.id for provider in configured_providers(catalog, provider_env)}
     provider_statuses = tuple(
         ProviderInitStatus(
@@ -102,7 +108,7 @@ def detect_environment(env: dict[str, str] | None = None) -> InitReport:
             configured=provider.id in configured_ids,
             keyless=bool(provider.keyless),
             key_env=provider.key_env,
-            missing_env=_missing_env(provider, provider_env),
+            missing_env=missing_provider_env(provider, provider_env),
         )
         for provider in catalog
     )
@@ -111,9 +117,8 @@ def detect_environment(env: dict[str, str] | None = None) -> InitReport:
         _agent_status(name) for name in sorted(set(profile_names()) | set(_AGENT_BINARIES))
     )
     tailnet = detect_tailnet()
-    cfg = settings(env)
     config_path = _config_path(env)
-    provider_catalog = _provider_catalog_path(env)
+    provider_catalog = _provider_catalog_path(provider_env)
     proxy = ProxyConfigStatus(
         config_file=str(config_path),
         config_exists=config_path.exists(),
@@ -121,7 +126,7 @@ def detect_environment(env: dict[str, str] | None = None) -> InitReport:
         provider_catalog_exists=provider_catalog.exists(),
         proxy_key_configured=bool(env.get("FREELLMPOOL_PROXY_KEY") or cfg.get("proxy_key")),
         host=str(cfg.get("host") or "127.0.0.1"),
-        port=_int_setting(cfg.get("port"), DEFAULT_INIT_PORT),
+        port=_configured_port(cfg.get("port")),
     )
     return InitReport(
         providers=provider_statuses,
@@ -134,12 +139,13 @@ def detect_environment(env: dict[str, str] | None = None) -> InitReport:
     )
 
 
-def render_detect_only(report: InitReport, *, port: int = DEFAULT_INIT_PORT) -> str:
+def render_detect_only(report: InitReport, *, port: int | None = None) -> str:
     configured = ", ".join(provider.id for provider in report.configured_providers) or "none"
     keyless = ", ".join(provider.id for provider in report.keyless_providers[:8]) or "none"
     missing_keys = ", ".join(report.missing_key_envs[:8]) or "none"
     installed_agents = ", ".join(agent.name for agent in report.agent_clis if agent.installed) or "none"
     proxy = report.proxy_config
+    port = proxy.port if port is None else port
     lines = [
         "freellmpool init: environment status",
         "",
@@ -178,9 +184,10 @@ def render_setup_plan(
     *,
     agent: str | None = None,
     tailnet: bool = False,
-    port: int = DEFAULT_INIT_PORT,
+    port: int | None = None,
     force: bool = False,
 ) -> str:
+    port = report.proxy_config.port if port is None else port
     profile = get_profile(agent) if agent and agent != "mcp" else None
     if agent and agent != "mcp" and profile is None:
         valid = ", ".join(profile_names())
@@ -295,10 +302,10 @@ def render_setup_plan(
     return "\n".join(lines)
 
 
-def render_interactive_intro(report: InitReport) -> str:
+def render_interactive_intro(report: InitReport, *, port: int | None = None) -> str:
     return "\n".join(
         [
-            render_detect_only(report),
+            render_detect_only(report, port=port),
             "",
             "Interactive setup choices: local, proxy, mcp, tailnet, or any agent profile name.",
         ]
@@ -388,13 +395,6 @@ def _shell_safe_setup_lines(text: str) -> list[str]:
     return lines
 
 
-def _missing_env(provider: Any, env: dict[str, str]) -> tuple[str, ...]:
-    missing = [name for name in provider.extra_env if not env.get(name)]
-    if not provider.keyless and provider.key_env and not env.get(provider.key_env):
-        missing.append(provider.key_env)
-    return tuple(missing)
-
-
 def _config_path(env: dict[str, str]) -> Path:
     override = env.get("FREELLMPOOL_CONFIG_FILE")
     if override:
@@ -409,11 +409,14 @@ def _provider_catalog_path(env: dict[str, str]) -> Path:
     return Path.home() / ".config" / "freellmpool" / "providers.toml"
 
 
-def _int_setting(value: Any, default: int) -> int:
+def _configured_port(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return DEFAULT_INIT_PORT
     try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
+        port = int(value)
+    except ValueError:
+        return DEFAULT_INIT_PORT
+    return port if 1 <= port <= 65535 else DEFAULT_INIT_PORT
 
 
 def _exists_label(exists: bool) -> str:

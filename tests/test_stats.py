@@ -306,3 +306,61 @@ def test_immediate_stats_at_fork_registry_does_not_retain_store(tmp_path):
     gc.collect()
 
     assert reference() is None
+
+
+@pytest.mark.parametrize("flush_first", ["early", "late"])
+def test_first_seen_is_first_activity_not_first_batch_to_flush(tmp_path, flush_first):
+    path = tmp_path / "stats.json"
+
+    def at(hour):
+        return StatsStore(
+            path, flush_every=20, flush_interval=60,
+            clock=lambda: datetime(2026, 1, 2, hour, tzinfo=UTC),
+        )
+
+    early, late = at(8), at(9)
+    early.add(requests=1)
+    late.add(requests=2)
+    first, second = (early, late) if flush_first == "early" else (late, early)
+    first.flush()
+    try:
+        pending = second.snapshot()
+    finally:
+        second.flush()
+    final = StatsStore(path).snapshot()
+    for snap in (pending, final):
+        assert snap["requests"] == 3
+        assert snap["first_seen"] == "2026-01-02T08:00:00Z"
+
+
+def test_unavailable_stats_lock_keeps_delta_pending_until_recovery(tmp_path, monkeypatch):
+    from freellmpool import stats as stats_module
+
+    path = tmp_path / "stats.json"
+    store = StatsStore(path, flush_every=1, flush_interval=60)
+    store.add(requests=2)
+
+    def busy(*args, **kwargs):
+        raise OSError("lock file unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stats_module, "open", busy, raising=False)
+        store.add(requests=3)
+        before = StatsStore(path).snapshot()["requests"]
+        pending = store.snapshot()["requests"]
+    store.flush()
+    assert (before, pending, StatsStore(path).snapshot()["requests"]) == (2, 5, 5)
+
+
+def test_utf8_signature_preserves_lifetime_counts_and_metadata(tmp_path):
+    import json
+
+    path = tmp_path / "stats.json"
+    path.write_text('{"requests": 17, "later_field": "Lumière"}', encoding="utf-8-sig")
+    store = StatsStore(path, flush_every=1)
+    before = store.snapshot()
+    store.add(requests=1)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert (before["requests"], saved["requests"]) == (17, 18)
+    assert saved["later_field"] == "Lumière"
+    assert not path.with_suffix(".json.corrupt").exists()

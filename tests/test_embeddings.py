@@ -179,6 +179,9 @@ def test_pool_embed_exact_pin_may_use_a_disabled_row():
         [{"embedding": [None, "abc"]}, {"embedding": [1.0, 2.0]}],  # not numbers
         [{"embedding": [1.0, True]}, {"embedding": [1.0, 2.0]}],  # booleans are not numbers
         [{"embedding": [1.0, float("nan")]}, {"embedding": [1.0, 2.0]}],  # not finite
+        [{"embedding": [1.0, float("-inf")]}, {"embedding": [1.0, 2.0]}],
+        [{"embedding": [1.0, 10**350]}, {"embedding": [1.0, 2.0]}],  # exceeds float64
+        [{"embedding": [1.0, -1e39]}, {"embedding": [1.0, 2.0]}],
         [{"embedding": [1.0, 1e39]}, {"embedding": [1.0, 2.0]}],  # does not fit float32
         [{"embedding": [1.0, 2.0]}, {"embedding": [1.0]}],  # different lengths
         [{"embedding": [1.0, 2.0]}, {"embedding": []}],  # empty
@@ -195,6 +198,18 @@ def test_client_embed_rejects_malformed_vectors(data):
     with pytest.raises(ProviderHTTPError) as exc_info:
         C.embed(_embedder("x", "X_KEY"), "emb-1", ["a", "b"], api_key="k", env={}, post=post)
     assert exc_info.value.retryable
+
+
+def test_client_embed_retains_precision_and_converts_integer_coordinates():
+    numbers = [0, -1, -0.0, 0.1234567890123456, -C._FLOAT32_MAX, C._FLOAT32_MAX]
+
+    def post(*_):
+        return C.HTTPResult(200, {"data": [{"embedding": numbers}]}, "")
+
+    reply = C.embed(_embedder("x", "X_KEY"), "emb-1", ["x"], api_key="k", env={}, post=post)
+    assert reply.vectors == [numbers]
+    assert all(type(number) is float for number in reply.vectors[0])
+    assert reply.vectors[0][2].hex() == (-0.0).hex()
 
 
 def test_pool_embed_fails_over_past_malformed_vectors():

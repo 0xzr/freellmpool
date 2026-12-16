@@ -214,11 +214,17 @@ _PROFILES: tuple[Profile, ...] = (
             "shell": (
                 f"export OPENAI_BASE_URL={_DEFAULT_PROXY}/v1\n"
                 f"export OPENAI_API_KEY={_SHELL_PROXY_KEY}\n"
-                "codex --config model_provider=openai"
+                "codex --model auto --config model_provider=openai"
             ),
             "~/.codex/config.toml": (
-                '[model]\nprovider = "openai"\n\n'
-                f'[api]\nbase_url = "{_DEFAULT_PROXY}/v1"\n'
+                "# Select for one invocation without changing the default provider:\n"
+                "# codex --model auto --config model_provider=freellmpool\n"
+                "[model_providers.freellmpool]\n"
+                'name = "freellmpool"\n'
+                f'base_url = "{_DEFAULT_PROXY}/v1"\n'
+                'wire_api = "responses"\n'
+                "# If the proxy requires authentication, uncomment the next line:\n"
+                '# env_key = "FREELLMPOOL_PROXY_KEY"\n'
             ),
         },
         doctor_checks=[
@@ -471,10 +477,12 @@ def resolve_profile_for_role(
     * Paid profiles are never chosen silently; if the only matches are paid,
       return ``None`` so the caller can ask the user to pick explicitly.
     """
-    if explicit_profile:
-        return get_profile(explicit_profile)
-    if explicit_model:
-        return get_profile(explicit_model.split("/")[0])
+    requested = explicit_profile or (explicit_model.partition("/")[0] if explicit_model else None)
+    if requested is not None:
+        if profiles is None:
+            return get_profile(requested)
+        name = requested.lower()
+        return next((profile for profile in profiles if profile.name.lower() == name), None)
 
     candidates = compatible_profiles(role, profiles=profiles)
     if not candidates:
@@ -521,26 +529,38 @@ def render_profile(profile: Profile) -> str:
 def render_profile_quickstart(profile: Profile) -> str:
     """Render the concise copy-paste block used by ``freellmpool code <agent>``."""
     lines = [f"Wire {profile.label} to free models via freellmpool:\n"]
-    port = urlsplit(profile.base_url).port or 8080
-    lines.extend(
-        (
-            "  Terminal 1 — keep the proxy running:",
-            f"    freellmpool proxy --port {port}",
-            "",
-            "  Terminal 2 — configure and launch the client:",
+    parts = urlsplit(profile.base_url)
+    if parts.scheme == "http" and parts.hostname in {"localhost", "127.0.0.1"} and parts.port:
+        lines.extend(
+            (
+                "  Terminal 1 — keep the proxy running:",
+                f"    freellmpool proxy --port {parts.port}",
+                "",
+                "  Terminal 2 — configure and launch the client:",
+            )
         )
-    )
+    else:
+        # Starting a local HTTP server cannot supply a remote or HTTPS URL.
+        lines.extend((
+            f"  Use the existing proxy at {profile.base_url}.",
+            "",
+            "  Configure and launch the client:",
+        ))
     if "shell" in profile.config_snippets:
         lines.append("    Shell setup:")
         for ln in profile.config_snippets["shell"].splitlines():
             lines.append(f"      {ln}")
-    else:
+    elif profile.config_snippets:
         # Fall back to the first snippet if no shell block exists.
         first_key = next(iter(profile.config_snippets))
         lines.append(f"    {first_key}:")
         for ln in profile.config_snippets[first_key].splitlines():
             lines.append(f"      {ln}")
         lines.append("")
+    else:
+        # A custom profile may supply connection details without ready-made code.
+        lines.append(f"    Base URL: {profile.base_url}")
+        lines.append(f"    Model family: {profile.model_family}")
     if profile.notes:
         lines.append(f"\n  ℹ {profile.notes}")
     lines.append("\n  More tools + details: docs/INTEGRATIONS.md")
@@ -587,8 +607,9 @@ def _root_base_url(base_url: str) -> str:
 
 def profile_with_base_url(profile: Profile, base_url: str) -> Profile:
     """Return ``profile`` with its proxy base URL, config snippets and URL checks
-    pointed at ``base_url`` instead of the default local proxy."""
+    pointed at ``base_url`` instead of its previous proxy."""
     root = _root_base_url(base_url)
+    previous = _root_base_url(profile.base_url)
     if profile.client_kind in {"openai", "mcp"}:
         profile_base = f"{root}/v1"
     else:
@@ -597,7 +618,7 @@ def profile_with_base_url(profile: Profile, base_url: str) -> Profile:
         label: (
             _tailnet_agent_snippet(root)
             if label == _TAILNET_AGENT
-            else snippet.replace(_DEFAULT_PROXY, root)
+            else snippet.replace(previous, root)
         )
         for label, snippet in profile.config_snippets.items()
     }

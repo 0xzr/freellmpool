@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from typing import Any
 
 from .models import Provider
@@ -32,6 +33,7 @@ _ADAPTERS: dict[str, Callable[..., Any]] = {}
 _ENTRYPOINTS_LOADED = False
 _ENTRYPOINT_PROVIDERS: list[Provider] = []
 _ENTRYPOINT_LOCK = threading.Lock()
+_DISCOVERY = threading.local()
 
 
 def register_provider(provider: Provider) -> None:
@@ -59,7 +61,9 @@ def registered_adapters() -> dict[str, Callable[..., Any]]:
 
 def registered_providers() -> list[Provider]:
     """All plugin providers: explicitly registered ones plus entry points."""
-    return list(_PROVIDERS) + _load_entrypoint_providers()
+    # A module may register providers as a side effect of its first import.
+    entries = _load_entrypoint_providers()
+    return [*_PROVIDERS, *entries]
 
 
 def with_registered_providers(catalog: Iterable[Provider]) -> list[Provider]:
@@ -78,10 +82,16 @@ def _load_entrypoint_providers() -> list[Provider]:
     global _ENTRYPOINTS_LOADED
     if _ENTRYPOINTS_LOADED:  # fast path once loaded
         return list(_ENTRYPOINT_PROVIDERS)
+    if getattr(_DISCOVERY, "active", False):
+        # This factory is consulting the registry while it is being built.
+        # It can see explicit registrations, but not partially loaded entries.
+        # Other threads still wait for the complete snapshot below.
+        return []
     with _ENTRYPOINT_LOCK:
         if _ENTRYPOINTS_LOADED:  # another thread finished while we waited
             return list(_ENTRYPOINT_PROVIDERS)
         loaded: list[Provider] = []
+        _DISCOVERY.active = True
         try:
             from importlib.metadata import entry_points
 
@@ -96,13 +106,17 @@ def _load_entrypoint_providers() -> list[Provider]:
                     items = result if isinstance(result, (list, tuple)) else [result]
                     loaded.extend(i for i in items if isinstance(i, Provider))
                 except Exception:  # noqa: BLE001 — a broken plugin must not break startup
-                    logger.debug(
-                        "failed to load provider entry point %r",
-                        getattr(ep, "name", ep),
-                        exc_info=True,
-                    )
+                    # A host logging handler must not hide unrelated providers.
+                    with suppress(Exception):
+                        logger.debug(
+                            "failed to load provider entry point %r",
+                            getattr(ep, "name", ep),
+                            exc_info=True,
+                        )
         except Exception:  # pragma: no cover - importlib.metadata unavailable
             loaded = []
+        finally:
+            _DISCOVERY.active = False
         # Publish the fully-populated list, *then* flip the flag, so no concurrent
         # reader can observe a partial result.
         _ENTRYPOINT_PROVIDERS.extend(loaded)

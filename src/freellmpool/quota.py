@@ -18,15 +18,15 @@ import os
 import sys
 import threading
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
-try:
-    import fcntl  # POSIX advisory file locks
-except ImportError:  # pragma: no cover - non-POSIX (Windows)
-    fcntl = None  # type: ignore[assignment]
+from ._counter_file import load_for_update
+from ._locking import fcntl as fcntl
+from ._locking import storage_lock
+from .config import storage_flush_interval
 
 _LIVE_STORES: weakref.WeakSet[QuotaStore] = weakref.WeakSet()
 
@@ -77,8 +77,8 @@ def _utc_day(now: datetime | None = None) -> str:
     return now.astimezone(UTC).strftime("%Y-%m-%d")
 
 
-def default_quota_path() -> Path:
-    override = os.environ.get("FREELLMPOOL_QUOTA_PATH")
+def default_quota_path(env: dict[str, str] | None = None) -> Path:
+    override = (env or {}).get("FREELLMPOOL_QUOTA_PATH") or os.environ.get("FREELLMPOOL_QUOTA_PATH")
     if override:
         return Path(override).expanduser()
     return Path.home() / ".config" / "freellmpool" / "quota.json"
@@ -103,19 +103,14 @@ class QuotaStore:
             except ValueError:
                 flush_every = 1
         self.flush_every = max(1, flush_every)
-        if flush_interval is None:
-            try:
-                flush_interval = float(
-                    os.environ.get("FREELLMPOOL_QUOTA_FLUSH_INTERVAL", "1.0")
-                )
-            except ValueError:
-                flush_interval = 1.0
-        self.flush_interval = max(0.001, float(flush_interval))
+        self.flush_interval = storage_flush_interval(
+            os.environ.get("FREELLMPOOL_QUOTA_FLUSH_INTERVAL") if flush_interval is None else flush_interval
+        )
         self._pending_counts: dict[str, dict[str, int]] = {}
         self._pending_ops = 0
         self._flush_timer: threading.Timer | None = None
         self._reload_after_fork = False
-        self._data: dict[str, Any] = self._load()
+        self._data: dict[str, Any] = self._load(initial=True)
         _LIVE_STORES.add(self)
 
     def _after_fork_child(self) -> None:
@@ -128,57 +123,24 @@ class QuotaStore:
 
     def _prepare_after_fork_locked(self) -> None:
         if self._reload_after_fork:
-            self._data = self._load()
+            self._data = self._load(initial=True)
             self._reload_after_fork = False
 
-    def _load(self) -> dict[str, Any]:
+    def _load(self, *, initial: bool = False) -> dict[str, Any]:
         try:
-            with self.path.open("r", encoding="utf-8") as fh:
+            with self.path.open("r", encoding="utf-8-sig") as fh:
                 data = json.load(fh)
             return data if isinstance(data, dict) else {}
-        except (FileNotFoundError, json.JSONDecodeError, OSError, ValueError):
+        except (FileNotFoundError, ValueError):
             return {}
+        except OSError:
+            # Only a cold store has no last-known counts to fall back to.
+            if initial:
+                return {}
+            raise
 
-    def _load_for_write(self) -> dict[str, Any]:
-        """Load a writable object, quarantining a present corrupt file first.
-
-        Only confirmed-malformed content (undecodable JSON or a non-object) is
-        quarantined. A failed read raises ``OSError`` instead, so a transient I/O
-        error on a valid file can never reset the persisted counters."""
-        try:
-            with self.path.open("r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict):
-                return data
-        except FileNotFoundError:
-            return {}
-        except ValueError:  # JSONDecodeError, UnicodeDecodeError, int-digit limit
-            pass
-        with contextlib.suppress(OSError):
-            if self.path.exists():
-                self.path.replace(self.path.with_suffix(self.path.suffix + ".corrupt"))
-        return {}
-
-    @contextlib.contextmanager
-    def _file_lock(self) -> Iterator[None]:
-        """Cross-process exclusive lock around a read-modify-write of the quota
-        file, so a second process (proxy + CLI + MCP all share one file) can't
-        clobber another's increments. No-op where flock is unavailable.
-
-        Raises ``OSError`` when the lock cannot be set up, so the caller keeps
-        its increments pending instead of merging without the lock."""
-        if fcntl is None:
-            yield
-            return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = self.path.with_suffix(self.path.suffix + ".lock")
-        with open(lock_path, "w") as fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                with contextlib.suppress(OSError):
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    def _file_lock(self) -> contextlib.AbstractContextManager[None]:
+        return storage_lock(self.path, open)
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -188,11 +150,14 @@ class QuotaStore:
             with tmp.open("w", encoding="utf-8") as fh:
                 json.dump(self._data, fh, indent=2, sort_keys=True)
             os.replace(tmp, self.path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        except BaseException:
+            # A successful replace consumes tmp. A later cleanup error
+            # must never cause the committed increments to be retried.
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            raise
 
-    def _today(self) -> dict[str, Any]:
-        day = _utc_day(self._clock())
+    def _today(self, day: str) -> dict[str, Any]:
         bucket = self._data.get(day)
         if not isinstance(bucket, dict):
             # New UTC day → drop stale buckets to keep the file small.
@@ -205,35 +170,31 @@ class QuotaStore:
         return f"{provider_id}::{model}"
 
     def used(self, provider_id: str, model: str) -> int:
-        with self._lock:
-            self._prepare_after_fork_locked()
-            return _count(self._today().get(self._key(provider_id, model)))
+        # The CLI, proxy and other clients may share this quota file.
+        return self.snapshot().get(self._key(provider_id, model), 0)
 
     def record(self, provider_id: str, model: str, n: int = 1) -> int:
+        """Count requests and return the local total, including any merge this triggers."""
         with self._lock:
             self._prepare_after_fork_locked()
             # Every increment is queued, an unbatched one as a batch of one: a
             # failed read or write keeps it pending for the retry instead of
             # losing it on the next reload.
             day = _utc_day(self._clock())
-            bucket = self._today()
+            bucket = self._today(day)
             key = self._key(provider_id, model)
-            bucket[key] = count = _count(bucket.get(key)) + n
+            bucket[key] = _count(bucket.get(key)) + n
             pending = self._pending_counts.setdefault(day, {})
             pending[key] = pending.get(key, 0) + n
             self._pending_ops += 1
-            if self.flush_every <= 1:
-                # The flush reloads under the lock so concurrent processes'
-                # increments survive (we'd otherwise write a stale whole-file
-                # snapshot over theirs); report the merged count.
-                self._flush_locked(drop_stale_days=True)
-                count = _count(self._today().get(key))
-            elif self._pending_ops >= self.flush_every:
+            if self._pending_ops >= self.flush_every:
                 self._flush_locked()
             # Quota is advisory — never let a persistence hiccup abort an
             # otherwise-successful completion; retry the merge later.
             self._schedule_flush_locked()
-            return count
+            # Either a normal flush or a timer fallback can replace the local
+            # bucket with a merged one containing other processes' increments.
+            return _count(self._today(day).get(key))
 
     def flush(self) -> None:
         """Persist any locally batched quota increments."""
@@ -250,7 +211,13 @@ class QuotaStore:
         timer = threading.Timer(self.flush_interval, self.flush)
         timer.daemon = True
         self._flush_timer = timer
-        timer.start()
+        try:
+            timer.start()
+        except RuntimeError:
+            # The interpreter may be shutting down, or no thread may be available.
+            # Try once inline; a later explicit flush can still retry pending work.
+            self._flush_timer = None
+            self._flush_locked()
 
     def _cancel_flush_timer_locked(self) -> None:
         timer = self._flush_timer
@@ -258,7 +225,7 @@ class QuotaStore:
         if timer is not None:
             timer.cancel()
 
-    def _flush_locked(self, *, drop_stale_days: bool = False) -> None:
+    def _flush_locked(self) -> None:
         if not self._pending_counts:
             return
         old_data = self._data
@@ -266,9 +233,11 @@ class QuotaStore:
             # A lock, read or write that fails right now keeps the pending
             # increments for a later retry instead of failing the request.
             with self._file_lock():
-                merged = self._load_for_write()
-                if drop_stale_days and not isinstance(merged.get(_utc_day(self._clock())), dict):
-                    merged = {}  # new UTC day → drop stale buckets, as _today() does
+                merged = load_for_update(self.path)
+                # Bound historical buckets without removing a newer UTC day
+                # already written by a faster process or an earlier flush.
+                oldest = min(self._pending_counts)
+                merged = {day: counts for day, counts in merged.items() if day >= oldest}
                 for day, changes in self._pending_counts.items():
                     bucket = merged.get(day)
                     if not isinstance(bucket, dict):
@@ -277,12 +246,14 @@ class QuotaStore:
                         bucket[key] = _count(bucket.get(key)) + amount
                 self._data = merged
                 self._save()
+                # Commit before leaving the lock: closing its handle may
+                # fail even though the data file was already replaced.
+                self._pending_counts.clear()
+                self._pending_ops = 0
+                self._cancel_flush_timer_locked()
         except OSError:
-            self._data = old_data
-            return
-        self._pending_counts.clear()
-        self._pending_ops = 0
-        self._cancel_flush_timer_locked()
+            if self._pending_counts:
+                self._data = old_data
 
     def over_budget(self, provider_id: str, model: str, rpd: int) -> bool:
         """True if a positive rpd hint exists and today's use meets/exceeds it."""
@@ -298,7 +269,12 @@ class QuotaStore:
         with self._lock:
             self._prepare_after_fork_locked()
             current_day = _utc_day(self._clock())
-            loaded = self._load()
+            try:
+                loaded = self._load()
+            except OSError:
+                # Our in-memory view already includes pending increments.
+                known = self._data.get(current_day)
+                return {k: _count(v) for k, v in known.items()} if isinstance(known, dict) else {}
             raw_bucket = loaded.get(current_day)
             bucket = (
                 {k: _count(v) for k, v in raw_bucket.items()}

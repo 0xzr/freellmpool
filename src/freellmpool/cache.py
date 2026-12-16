@@ -12,25 +12,28 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import sqlite3
+import sys
 import time
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 
-def default_cache_path() -> Path:
-    override = os.environ.get("FREELLMPOOL_CACHE_PATH")
+def default_cache_path(env: dict[str, str] | None = None) -> Path:
+    override = (env or {}).get("FREELLMPOOL_CACHE_PATH") or os.environ.get("FREELLMPOOL_CACHE_PATH")
     if override:
         return Path(override).expanduser()
     return Path.home() / ".config" / "freellmpool" / "cache.db"
 
 
-def default_max_entries() -> int:
+def default_max_entries(env: dict[str, str] | None = None) -> int:
+    name = "FREELLMPOOL_CACHE_MAX_ENTRIES"
     try:
-        return max(0, int(os.environ.get("FREELLMPOOL_CACHE_MAX_ENTRIES", "10000")))
+        return max(0, int((env or {}).get(name, os.environ.get(name, "10000"))))
     except ValueError:
         return 10000
 
@@ -55,11 +58,30 @@ class Cache:
         # so every call must also close() it (via contextlib.closing) or it leaks a
         # file handle until GC. `, con` keeps the transaction-commit behavior.
         with closing(self._conn()) as con, con:
-            con.execute("PRAGMA journal_mode=WAL")  # _conn() sets busy_timeout
+            self._enable_wal(con)
             con.execute(
                 "CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT, created REAL)"
             )
             con.execute("CREATE INDEX IF NOT EXISTS idx_cache_created ON cache(created)")
+
+    @staticmethod
+    def _enable_wal(con: sqlite3.Connection) -> None:
+        # Simultaneous first opens can fail the journal-mode lock upgrade
+        # immediately, even with busy_timeout. Only retry that fast failure;
+        # don't multiply SQLite's normal five-second wait or retry writes.
+        deadline = time.monotonic() + 0.05
+        for attempt in range(3):
+            try:
+                con.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                if (
+                    getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY
+                    or attempt == 2
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.005 * (attempt + 1))
 
     def _conn(self) -> sqlite3.Connection:
         con = sqlite3.connect(self.path, timeout=5)
@@ -88,7 +110,7 @@ class Cache:
                     "version": _ENTRY_VERSION,
                     "messages": messages,
                     "model": model,
-                    "providers": sorted(providers) if providers else None,
+                    "providers": sorted(providers) if providers is not None else None,
                     "max_tokens": max_tokens,
                     "temperature": temperature,
                     "tools": tools,
@@ -102,7 +124,11 @@ class Cache:
                     # same routing mode and therefore needs its own cache bucket.
                     "task": task,
                 },
-                sort_keys=True,
+                # Schema-guided models may emit object fields in declared
+                # order, including inside tool arguments. Sorting nested
+                # properties would replay a differently ordered answer.
+                # Keep existing cache keys for plain text requests.
+                sort_keys=tools is None and response_format is None,
             )
         except TypeError:
             # Non-JSON-native content (an enum, object, ...): don't cache rather
@@ -121,16 +147,21 @@ class Cache:
                 ).fetchone()
         except sqlite3.Error:
             return None
-        if not row or row[1] < cutoff:
+        if not row:
+            return None
+        raw, created = row
+        if not isinstance(created, (int, float)) or not math.isfinite(created) or created < cutoff:
             return None
         try:
-            return cast(dict[str, Any], json.loads(row[0]))
-        except (json.JSONDecodeError, ValueError):
+            value = json.loads(raw)
+        except (TypeError, ValueError):
             return None
+        return value if isinstance(value, dict) else None
 
-    def put(self, key: str | None, value: dict[str, Any]) -> None:
+    def put(self, key: str | None, value: dict[str, Any]) -> bool:
+        """Whether the best-effort write committed, for accurate cache telemetry."""
         if not key:
-            return
+            return False
         try:
             now = self._clock()
             with closing(self._conn()) as con, con:
@@ -139,16 +170,28 @@ class Cache:
                     (key, json.dumps(value), now),
                 )
                 # Reclaim expired rows on write so the table can't grow without bound.
-                con.execute("DELETE FROM cache WHERE created < ?", (now - self.ttl,))
+                # A restored row may have no timestamp or a nonnumeric one.
+                # SQLite sorts text/blob timestamps above all REAL values,
+                # so these three indexed ranges also remove invalid dates.
+                con.execute(
+                    "DELETE FROM cache WHERE created IS NULL OR created < ? OR created > ?",
+                    (now - self.ttl, sys.float_info.max),
+                )
                 if self.max_entries:
-                    con.execute(
-                        """
-                        DELETE FROM cache
-                        WHERE key NOT IN (
-                            SELECT key FROM cache ORDER BY created DESC LIMIT ?
+                    # Keep the count and eviction in the same write transaction.
+                    # Seek only the oldest excess rows through idx_cache_created,
+                    # not every retained key. A replacement wins timestamp ties.
+                    count = con.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
+                    excess = count - self.max_entries
+                    if excess > 0:
+                        con.execute(
+                            """
+                            DELETE FROM cache WHERE rowid IN (
+                                SELECT rowid FROM cache ORDER BY created, rowid LIMIT ?
+                            )
+                            """,
+                            (excess,),
                         )
-                        """,
-                        (self.max_entries,),
-                    )
-        except (sqlite3.Error, TypeError):
-            pass  # cache is best-effort — never break a request over it
+        except (sqlite3.Error, TypeError, ValueError):
+            return False  # cache is best-effort — never break a request over it
+        return True

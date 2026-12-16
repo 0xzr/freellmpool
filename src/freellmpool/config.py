@@ -18,11 +18,15 @@ import copy
 import io
 import ipaddress
 import logging
+import math
 import os
 import re
 import socket
+import threading
 import tomllib
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -173,7 +177,7 @@ def _norm(s: str) -> str:
 
 
 def resolve_alias(
-    name: str, env: dict[str, str] | None = None, catalog: Iterable[Provider] = ()
+    name: str, env: Mapping[str, str] | None = None, catalog: Iterable[Provider] = ()
 ) -> str:
     """Map a well-known model name to its free target. User env overrides win;
     unknown names pass through unchanged. A real model name in ``catalog`` (the
@@ -191,8 +195,13 @@ def resolve_alias(
         cfg_aliases = {}
     if name in cfg_aliases:
         return str(cfg_aliases[name])
-    if any(model.name == name for provider in catalog for model in provider.models):
-        return name
+    # Match concrete providers before the broad gpt-/claude- fallback too.
+    # A pin such as gpt-studio/vendor/model must not turn into unrestricted
+    # routing, even if the requested model is currently unavailable.
+    prefix = name.partition("/")[0]
+    for provider in catalog:
+        if provider.id == prefix or any(model.name == name for model in provider.models):
+            return name
     if name in _DEFAULT_ALIASES:
         return _DEFAULT_ALIASES[name]
     # Prefix fallback: any unknown OpenAI/Anthropic frontier name routes to a free
@@ -225,6 +234,15 @@ def split_provider_model(
     return None, requested
 
 
+def provider_selection(providers: Iterable[str] | None) -> list[str] | None:
+    """Only None is unrestricted. A single string denotes one provider ID."""
+    if providers is None:
+        return None
+    if isinstance(providers, str):
+        return [providers.strip()]
+    return [name.strip() for name in providers]
+
+
 def resolve_model_selection(
     model: str | None,
     providers: list[str] | None,
@@ -245,7 +263,7 @@ def resolve_model_selection(
     """
     if not model or model == "auto":
         return providers, None
-    if providers:
+    if providers is not None:
         return providers, model
     catalog = list(catalog)
     prov, mdl = split_provider_model(model, provider_ids, catalog)
@@ -296,22 +314,51 @@ def _known_aliases_cached(cache_key: tuple[Any, ...]) -> tuple[str, ...]:
     return tuple(sorted(aliases))
 
 
-def _user_catalog_path() -> Path | None:
-    override = os.environ.get("FREELLMPOOL_CONFIG")
+def _user_catalog_path(env: dict[str, str] | None = None) -> Path | None:
+    # Standalone inventory and diagnostic readers must select the same
+    # overlay as Pool.from_default_config, including config.toml defaults.
+    if env is None:
+        env = effective_env()
+    override = env.get("FREELLMPOOL_CONFIG") or os.environ.get("FREELLMPOOL_CONFIG")
     if override:
         return Path(override).expanduser()
     return Path.home() / ".config" / "freellmpool" / "providers.toml"
 
 
-def _config_file_path(env: dict[str, str]) -> Path | None:
+_file_revisions: ContextVar[dict[Path | None, tuple[Any, ...]] | None] = ContextVar(
+    "file_revisions", default=None,
+)
+
+
+@contextmanager
+def config_read_snapshot() -> Iterator[None]:
+    """Let independent readers in one operation agree on the first version of each file."""
+    token = _file_revisions.set({})
+    try:
+        yield
+    finally:
+        _file_revisions.reset(token)
+
+
+def _config_file_path(env: Mapping[str, str]) -> Path | None:
     override = env.get("FREELLMPOOL_CONFIG_FILE")
     if override:
         return Path(override).expanduser()
     default = Path.home() / ".config" / "freellmpool" / "config.toml"
-    return default if default.exists() else None
+    # Inside a diagnostic, even an absent default is a file version.
+    return default if _file_revisions.get() is not None or default.exists() else None
 
 
 def _path_signature(path: Path | None) -> tuple[Any, ...]:
+    revisions = _file_revisions.get()
+    if revisions is None:
+        return _read_signature(path)
+    if path not in revisions:
+        revisions[path] = _read_signature(path)
+    return revisions[path]
+
+
+def _read_signature(path: Path | None) -> tuple[Any, ...]:
     """Cache identity for a config file: its path, existence, mode and content.
 
     The content is the file's bytes from one read (these files are a few KB), and
@@ -372,7 +419,7 @@ def _read_toml_cached(signature: tuple[Any, ...]) -> tuple[dict[str, Any], tuple
         return {}, ("toml_syntax", line, column)
 
 
-def load_config_file(env: dict[str, str] | None = None) -> dict[str, Any]:
+def load_config_file(env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Load the optional config.toml. Returns {} if none exists.
 
     Recognized tables:
@@ -446,19 +493,29 @@ def config_diagnostics(env: dict[str, str] | None = None) -> list[dict[str, obje
 def effective_env(env: dict[str, str] | None = None) -> dict[str, str]:
     """Real environment with config-file ``[keys]`` filled in underneath, so
     actual env vars always win but config.toml provides defaults."""
+    return pool_configuration(env)[0]
+
+
+def pool_configuration(env: dict[str, str] | None = None) -> tuple[dict[str, str], dict[str, Any]]:
+    """Resolve environment defaults and routing settings from one file revision."""
     env = env if env is not None else dict(os.environ)
-    keys = load_config_file(env).get("keys", {})
+    config = load_config_file(env)
+    keys = config.get("keys", {})
     if not isinstance(keys, dict):
         keys = {}
     merged = {str(k): str(v) for k, v in keys.items() if v}
     merged.update(env)
-    return merged
+    return merged, _settings_table(config)
+
+
+def _settings_table(config: dict[str, Any]) -> dict[str, Any]:
+    value = config.get("settings", {})
+    return value if isinstance(value, dict) else {}
 
 
 def settings(env: dict[str, str] | None = None) -> dict[str, Any]:
-    """The ``[settings]`` table from config.toml (or {})."""
-    value = load_config_file(env).get("settings", {})
-    return value if isinstance(value, dict) else {}
+    """The settings table from config.toml (or {})."""
+    return _settings_table(load_config_file(env))
 
 
 def _maybe_int(value: Any, *, positive: bool = False) -> int | None:
@@ -466,11 +523,18 @@ def _maybe_int(value: Any, *, positive: bool = False) -> int | None:
     ``positive``, on a non-positive value — so ``context = 0`` reads as unknown)."""
     try:
         n = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if positive and n <= 0:
         return None
     return n
+
+
+def _catalog_flag(value: Any) -> bool:
+    """Accept explicit opt-ins, never turn a quoted 'false' or typo into True."""
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1"}
+    return value is True or (isinstance(value, int) and value == 1)
 
 
 def _parse_rows(rows: list[Any], *, allow_local: bool | None = None) -> list[Provider]:
@@ -498,8 +562,11 @@ def _parse_rows(rows: list[Any], *, allow_local: bool | None = None) -> list[Pro
         if not safe_url:
             _log.warning("skipping provider %s: unsafe base_url %r", provider_id, base_url)
             continue
+        raw_models = row.get("models", [])
+        if not isinstance(raw_models, (list, tuple)):
+            continue
         models = []
-        for m in row.get("models", []):
+        for m in raw_models:
             if not isinstance(m, dict) or not m.get("name"):
                 continue
             model_name = str(m["name"])
@@ -510,8 +577,8 @@ def _parse_rows(rows: list[Any], *, allow_local: bool | None = None) -> list[Pro
                 Model(
                     name=model_name,
                     rpd=_maybe_int(m.get("rpd", 0)) or 0,
-                    enabled=bool(m.get("enabled", True)),
-                    auto=bool(m.get("auto", True)),
+                    enabled=_catalog_flag(m.get("enabled", True)),
+                    auto=_catalog_flag(m.get("auto", True)),
                     context=_maybe_int(m.get("context"), positive=True),
                 )
             )
@@ -534,7 +601,7 @@ def _parse_rows(rows: list[Any], *, allow_local: bool | None = None) -> list[Pro
                 base_url=base_url,
                 key_env=key_env,
                 auth=str(row.get("auth", "bearer")),
-                key_optional=bool(row.get("key_optional", False)),
+                key_optional=_catalog_flag(row.get("key_optional", False)),
                 models=tuple(models),
                 extra_env=tuple(extra_env),
                 rpd=_maybe_int(row.get("rpd", 0)) or 0,
@@ -567,9 +634,7 @@ def load_embedders(path: Path | None = None) -> list[Provider]:
 def configured_embedders(
     catalog: list[Provider] | None = None, env: dict[str, str] | None = None
 ) -> list[Provider]:
-    catalog = catalog if catalog is not None else load_embedders()
-    env = env if env is not None else dict(os.environ)
-    return [p for p in catalog if p.is_configured(env)]
+    return configured_providers(load_embedders() if catalog is None else catalog, env)
 
 
 def load_transcribers(path: Path | None = None) -> list[Provider]:
@@ -586,33 +651,51 @@ def load_transcribers(path: Path | None = None) -> list[Provider]:
 def configured_transcribers(
     catalog: list[Provider] | None = None, env: dict[str, str] | None = None
 ) -> list[Provider]:
-    catalog = catalog if catalog is not None else load_transcribers()
-    env = env if env is not None else dict(os.environ)
-    return [p for p in catalog if p.is_configured(env)]
+    return configured_providers(load_transcribers() if catalog is None else catalog, env)
 
 
-def load_catalog(path: Path | None = None) -> list[Provider]:
+def load_catalog(
+    path: Path | None = None, *, env: dict[str, str] | None = None
+) -> list[Provider]:
     """Load the full provider catalog (built-ins + user overrides)."""
-    base_path = path or _PACKAGED_CATALOG
-    allow_local = _allow_local_providers()
-    providers = list(
-        _parsed_section_cached(_path_signature(base_path), "provider", allow_local)
+    return _chat_catalog(
+        _path_signature(path or _PACKAGED_CATALOG),
+        _allow_local_providers(),
+        _user_catalog_path(env) if path is None else None,
     )
 
-    if path is None:
-        user_path = _user_catalog_path()
-        if user_path is not None:
-            user_providers = list(
-                _parsed_section_cached(
-                    _path_signature(user_path), "provider", allow_local
-                )
-            )
-            by_id = {p.id: p for p in providers}
-            for up in user_providers:
-                by_id[up.id] = up
-            providers = list(by_id.values())
 
-    return providers
+def _chat_catalog(
+    signature: tuple[Any, ...], allow_local: bool, user_path: Path | None
+) -> list[Provider]:
+    providers = _parsed_section_cached(signature, "provider", allow_local)
+    if user_path is None:
+        return list(providers)
+    extra = _parsed_section_cached(_path_signature(user_path), "provider", allow_local)
+    by_id = {p.id: p for p in providers}
+    by_id.update((p.id, p) for p in extra)
+    return list(by_id.values())
+
+
+def load_pool_catalogs(
+    env: dict[str, str],
+) -> tuple[list[Provider], list[Provider], list[Provider]]:
+    """Read the shared catalog once, even if replaced during pool construction."""
+    signature = _path_signature(_PACKAGED_CATALOG)
+    allow_local = _allow_local_providers()
+    return (
+        _chat_catalog(signature, allow_local, _user_catalog_path(env)),
+        list(_parsed_section_cached(signature, "embedder", allow_local)),
+        list(_parsed_section_cached(signature, "transcriber", allow_local)),
+    )
+
+
+def missing_provider_env(provider: Provider, env: dict[str, str]) -> tuple[str, ...]:
+    """Name only required, unset settings, in the order shown during setup."""
+    missing = [name for name in provider.extra_env if not env.get(name)]
+    if not provider.keyless and provider.key_env and not env.get(provider.key_env):
+        missing.append(provider.key_env)
+    return tuple(dict.fromkeys(missing))
 
 
 def configured_providers(
@@ -620,6 +703,43 @@ def configured_providers(
     env: dict[str, str] | None = None,
 ) -> list[Provider]:
     """Return only providers that have a usable API key in the environment."""
-    catalog = catalog if catalog is not None else load_catalog()
     env = env if env is not None else effective_env()
+    catalog = catalog if catalog is not None else load_catalog(env=env)
     return [p for p in catalog if p.is_configured(env)]
+
+
+def storage_flush_interval(value: float | str | None) -> float:
+    """Normalize timer delays before a worker starts, including direct stores."""
+    try:
+        seconds = float(value) if value is not None else 1.0
+    except (TypeError, ValueError, OverflowError):
+        return 1.0
+    if not math.isfinite(seconds) or seconds > threading.TIMEOUT_MAX:
+        return 1.0
+    return max(0.001, seconds)
+
+
+def pool_durations(
+    env: Mapping[str, str], cfg: Mapping[str, Any],
+) -> tuple[float, float, list[str]]:
+    """Effective cooldown, optional cache TTL and names of any invalid settings."""
+    invalid: list[str] = []
+
+    def seconds(name: str, raw: Any, default: float) -> float:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            value = -1.0
+        if isinstance(raw, bool) or not math.isfinite(value) or value < 0:
+            invalid.append(name)
+            return default
+        return value
+
+    cooldown = seconds("cooldown_seconds", cfg.get("cooldown_seconds", 60), 60.0)
+    override = env.get("FREELLMPOOL_CACHE_TTL")
+    ttl = (
+        seconds("FREELLMPOOL_CACHE_TTL", override, 0.0)
+        if override
+        else seconds("cache_ttl", cfg.get("cache_ttl", 0), 0.0)
+    )
+    return cooldown, ttl, invalid

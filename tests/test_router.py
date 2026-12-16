@@ -970,3 +970,191 @@ def test_stream_local_pool_timeout_is_not_a_provider_failure(providers, env, quo
     for key, stat in pool.metrics.snapshot().items():
         if key.startswith("alpha/"):
             assert stat.fail == 0
+
+
+def test_stream_closed_after_metadata_releases_upstream(providers, env, quota, monkeypatch):
+    from freellmpool import client
+
+    closed = []
+
+    def deltas():
+        try:
+            yield "first"
+            yield "second"
+        finally:
+            closed.append(True)
+
+    upstream = deltas()  # Keep a reference: cleanup must not rely on garbage collection.
+    monkeypatch.setattr(client, "stream_call", lambda *args, **kwargs: upstream)
+    pool = Pool(providers, quota=quota, env=env)
+    stream = pool.stream_chat([{"role": "user", "content": "hi"}])
+    assert next(stream)["provider"] == "alpha"
+    stream.close()
+    assert closed == [True]
+    assert pool.stats_snapshot()["completion_tokens"] == 0
+
+
+@pytest.mark.parametrize("requested", [False, True])
+def test_stream_prefers_verified_usage_and_keeps_zero_counts(providers, env, quota, requested):
+    sent = []
+
+    def stream_post(url, headers, body, timeout):
+        sent.append(body)
+        return 200, iter([
+            'data: {"choices":[{"delta":{"content":"sample"}}],"usage":{"prompt_tokens":"27"}}',
+            'data: {"choices":[],"usage":{"prompt_tokens":-2,"completion_tokens":0}}',
+            'data: [DONE]',
+        ])
+
+    pool = Pool(providers[:1], env=env, quota=quota, stream_post=stream_post)
+    kwargs = {"include_usage": True} if requested else {}
+    stream = pool.stream_chat([{"role": "user", "content": "Hi"}], **kwargs)
+    meta = next(stream)
+    assert meta["usage"] == {"prompt_tokens": 27}
+    meta["usage"]["prompt_tokens"] = 99  # caller metadata must not alter accounting
+    assert list(stream) == ["sample"]
+    assert meta["usage"] == {"prompt_tokens": 27, "completion_tokens": 0}
+    stats = pool.stats_snapshot()
+    assert (stats["prompt_tokens"], stats["completion_tokens"]) == (27, 0)
+    assert sent[0].get("stream_options") == ({"include_usage": True} if requested else None)
+
+
+def test_stream_with_partial_usage_estimates_only_missing_fields(providers, env, quota):
+    def stream_post(*args):
+        return 200, iter([
+            'data: {"choices":[{"delta":{"content":"testdata"}}]}',
+            'data: {"choices":[],"usage":{"prompt_tokens":27,"completion_tokens":"unknown"}}',
+            'data: [DONE]',
+        ])
+
+    pool = Pool(providers[:1], env=env, quota=quota, stream_post=stream_post)
+    stream = pool.stream_chat([{"role": "user", "content": "Hi"}], include_usage=True)
+    meta = next(stream)
+    assert list(stream) == ["testdata"]
+    assert meta["usage"] == {"prompt_tokens": 27, "completion_tokens": 2}
+    assert meta["usage_estimated"] is True
+    stats = pool.stats_snapshot()
+    assert (stats["prompt_tokens"], stats["completion_tokens"]) == (27, 2)
+
+
+def test_stream_chat_decodes_text_part_arrays_without_losing_accounting(providers, env, quota):
+    import json
+
+    parts = [
+        {"type": "text", "text": "first "},
+        {"type": "text", "text": "second"},
+    ]
+
+    def stream_post(*args):
+        return 200, iter([
+            'data: ' + json.dumps({"choices": [{"delta": {"content": parts}}]}),
+            'data: {"choices":[{"delta":{"content":"!"}}]}',
+            'data: [DONE]',
+        ])
+
+    pool = Pool(providers[:1], env=env, quota=quota, stream_post=stream_post)
+    stream = pool.stream_chat([{"role": "user", "content": "hello"}])
+    assert next(stream)["provider"] == "alpha"
+    assert list(stream) == ["first second", "!"]
+    assert pool.stats_snapshot()["completion_tokens"] == len("first second!") // 4
+
+
+def test_rank_targets_tracks_chat_first_wave_and_cooldown(providers, env, quota):
+    now = [20.0]
+    post = make_post({"alpha.test": (429, {}), "beta.test": (200, openai_body("beta"))})
+    pool = Pool(
+        providers[:2], env=env, quota=quota, post=post,
+        cooldown_seconds=60, clock=lambda: now[0],
+    )
+    messages = [{"role": "user", "content": "hello"}]
+
+    def preview():
+        return [target.name for target in pool.rank_targets(messages)]
+
+    assert preview() == ["alpha/alpha-small", "beta/beta-1", "alpha/alpha-big"]
+    assert not post.calls
+    assert pool.chat(messages).provider_id == "beta"
+    before = len(post.calls)
+    assert preview() == ["beta/beta-1", "alpha/alpha-small", "alpha/alpha-big"]
+    assert len(post.calls) == before
+    assert pool.chat(messages).provider_id == "beta"
+    now[0] = 80.0
+    assert preview()[0] == "alpha/alpha-small"
+
+
+def test_rank_targets_respects_account_backoff(providers, env, quota):
+    pool = Pool(providers[:2], env=env, quota=quota, clock=lambda: 10.0)
+    pool._mark_account_backoff("alpha", 10.0)
+
+    ranked = pool.rank_targets([{"role": "user", "content": "hello"}])
+
+    assert [target.provider.id for target in ranked] == ["beta", "alpha", "alpha"]
+
+
+def test_rank_targets_prefers_ready_routes_over_cooling_verified_backup(
+    providers, env, quota, tmp_path,
+):
+    from freellmpool.conformance import FEATURE_VISION, STATUS_PASS, ConformanceStore
+
+    store = ConformanceStore(tmp_path / "conformance.json")
+    store.record(
+        providers[1], "beta-1", FEATURE_VISION, status=STATUS_PASS, classification="verified",
+    )
+    post = make_post({})
+    pool = Pool(
+        providers[:2], env=env, quota=quota, post=post, conformance=store, clock=lambda: 20.0,
+    )
+    messages = [{"role": "user", "content": [{"type": "image_url", "image_url": "fixture"}]}]
+    assert pool.rank_targets(messages)[0].provider.id == "beta"
+    pool._mark_cooldown("beta", 20.0)
+    ranked = pool.rank_targets(messages)
+    assert [t.name for t in ranked] == ["alpha/alpha-small", "beta/beta-1", "alpha/alpha-big"]
+    assert not post.calls
+    assert pool.chat(messages).provider_id == "alpha"
+
+
+def test_stream_blank_prelude_does_not_demote_a_typed_terminal(providers, env, quota):
+    requests = []
+
+    def stream_post(*args):
+        requests.append(args)
+        return 200, iter([
+            'data: {"choices":[{"delta":{"content":"\\n"}}]}',
+            'data: {"choices":[{"delta":{"content":" "}}]}',
+            'data: {"choices":[{"delta":{"refusal":"That edition "}}]}',
+            'data: {"choices":[{"delta":{"refusal":"is unavailable."}}]}',
+            'data: [DONE]',
+        ])
+
+    pool = Pool(providers[:2], env=env, quota=quota, stream_post=stream_post)
+    stream = pool.stream_chat([{"role": "user", "content": "Which edition?"}])
+    assert next(stream)["refusal"] is True
+    assert "".join(stream) == "That edition is unavailable."
+    assert len(requests) == 1
+
+
+def test_stream_blank_prelude_alone_is_not_a_successful_answer(providers, env, quota):
+    post = make_stream_post({"alpha.test": [" ", "\n"], "beta.test": ["  ", "blue", " ", "sky"]})
+    pool = Pool(providers[:2], env=env, quota=quota, stream_post=post)
+    stream = pool.stream_chat([{"role": "user", "content": "Pick a color"}])
+    assert next(stream)["provider"] == "beta"
+    assert "".join(stream) == "  blue sky"
+    assert len(post.calls) >= 2
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+def test_stream_blank_prelude_before_an_early_finish_is_terminal(providers, env, quota, reason):
+    requests = []
+
+    def stream_post(*args):
+        requests.append(args)
+        return 200, iter([
+            'data: {"choices":[{"delta":{"content":" "}}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"' + reason + '"}]}',
+            'data: [DONE]',
+        ])
+
+    pool = Pool(providers[:2], env=env, quota=quota, stream_post=stream_post)
+    stream = pool.stream_chat([{"role": "user", "content": "Which edition?"}])
+    assert next(stream)["finish_reason"] == reason
+    assert list(stream) == [] and len(requests) == 1

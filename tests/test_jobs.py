@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -2292,3 +2293,596 @@ def test_ask_job_queued_with_an_unknown_role_fails_without_a_call(tmp_path):
     assert [failed.job_id for failed in outcome.failed] == [job.job_id]
     assert "unknown role" in (store.get(job.job_id).last_error or "")
     assert pool.calls == []
+
+
+def test_job_spec_kind_survives_restart_without_redundant_payload_field(tmp_path):
+    store = _store(tmp_path)
+    payload = {"prompt": "summarize this"}
+    created = store.add(JobSpec(kind=JOB_KIND_ASK, payload=payload))
+    assert payload == {"prompt": "summarize this"}
+    assert created.kind == JOB_KIND_ASK
+    restarted = JobStore(store.path)
+    assert restarted.get(created.job_id).kind == JOB_KIND_ASK
+    fake = _FakePool(["summary"])
+    outcome = run_pending_jobs(restarted, pool_factory=_pool_factory(fake))
+    assert [job.output for job in outcome.completed] == ["summary"]
+    assert [call["prompt"] for call in fake.calls] == ["summarize this"]
+
+
+def test_job_spec_rejects_contradictory_kinds_before_writing(tmp_path):
+    store = _store(tmp_path)
+    with pytest.raises(JobError, match="kind"):
+        store.add(JobSpec(kind=JOB_KIND_ASK, payload={"kind": JOB_KIND_RECIPE}))
+    assert not store.events()
+
+
+def test_duplicate_generated_job_id_cannot_replace_original_prompt(tmp_path):
+    store = JobStore(tmp_path / "jobs.jsonl", id_factory=lambda: "job-fixed")
+    store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "first"}))
+    with pytest.raises(DuplicateJobError):
+        store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "second"}))
+    assert [j.spec["prompt"] for j in store.pending()] == ["first"]
+    assert len(store.events()) == 1
+
+
+@pytest.mark.parametrize("ending", ["", "\r\n"])
+@pytest.mark.parametrize(
+    "encoding, signature",
+    [
+        ("utf-16-le", codecs.BOM_UTF16_LE),
+        ("utf-16-be", codecs.BOM_UTF16_BE),
+        ("utf-32-le", codecs.BOM_UTF32_LE),
+        ("utf-32-be", codecs.BOM_UTF32_BE),
+    ],
+)
+def test_restored_journal_does_not_rerun_a_completed_job(tmp_path, encoding, signature, ending):
+    store = _store(tmp_path)
+    first = store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "translated name"}))
+    run_pending_jobs(store, pool_factory=_pool_factory(_FakePool(["上野駅 😊"])))
+    cancelled = store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "cancel"}))
+    store.cancel(cancelled.job_id)
+    pending = store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "remaining"}))
+
+    # An editor saved the lines with a signature and literal Unicode.
+    lines = [json.dumps(e.to_dict(), ensure_ascii=False) for e in store.events()]
+    raw = signature + ("\r\n".join(lines) + ending).encode(encoding)
+    store.path.write_bytes(raw)
+    restarted = JobStore(store.path)
+    pool = _FakePool()
+    result = run_pending_jobs(restarted, pool_factory=_pool_factory(pool))
+    assert [call["prompt"] for call in pool.calls] == ["remaining"]
+    assert [job.job_id for job in result.completed] == [pending.job_id]
+    assert restarted.get(first.job_id).output == "上野駅 😊"
+    assert restarted.get(cancelled.job_id).status == JOB_STATUS_CANCELLED
+    assert [event.seq for event in restarted.events()] == list(range(1, len(lines) + 3))
+    assert store.path.read_bytes().startswith(raw)
+
+
+def test_partial_utf8_tail_does_not_block_replay_or_append(tmp_path):
+    store = _store(tmp_path)
+    first = store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "first"}))
+    fragment = '{"prompt":"café'.encode()[:-1]
+    with store.path.open("ab") as fh:
+        fh.write(fragment)
+    assert [job.job_id for job in store.pending()] == [first.job_id]
+    second = store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "second"}))
+    assert fragment + b"\n" in store.path.read_bytes()
+    restarted = JobStore(store.path)
+    assert [job.job_id for job in restarted.pending()] == [first.job_id, second.job_id]
+    assert [event.seq for event in restarted.events()] == [1, 2]
+
+
+@pytest.mark.parametrize("invalid", [
+    {"prompt": object()}, {"timeout": float("inf")}, {"temperature": float("nan")},
+    {"metadata": {"latencies": [1.0, float("-inf")]}},
+])
+def test_failed_job_serialization_does_not_leave_partial_record(tmp_path, invalid):
+    store = _store(tmp_path)
+    store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "first"}))
+    before = store.path.read_bytes()
+    with pytest.raises(JobError, match="JSON serializable"):
+        store.add(JobSpec(kind=JOB_KIND_ASK, payload=invalid))
+    assert store.path.read_bytes() == before
+    store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "second", "temperature": 0.0}))
+    assert [event.seq for event in JobStore(store.path).events()] == [1, 2]
+
+
+def test_queue_allocates_sequence_after_unknown_future_record(tmp_path):
+    store = _store(tmp_path)
+    first = store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "first"}))
+    future = first.events[0].to_dict()
+    future.update(seq=42, event="future")
+    with store.path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(future) + "\n")
+    result = run_pending_jobs(store, pool_factory=_pool_factory())
+    assert [e.seq for e in result.completed[0].events] == [1, 43, 44]
+    assert [e.seq for e in store.events()] == [1, 43, 44]
+
+
+def test_runner_replays_new_events_without_rescanning_history(tmp_path, monkeypatch):
+    store = _store(tmp_path)
+    for i in range(12):
+        store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": str(i)}))
+    decodes = 0
+    original = json.loads
+
+    def count_line(line, *args, **kwargs):
+        nonlocal decodes
+        if isinstance(line, bytes | str) and len(line) > 10:
+            decodes += 1
+        return original(line, *args, **kwargs)
+
+    monkeypatch.setattr(jobs.json, "loads", count_line)
+    result = run_pending_jobs(store, pool_factory=_pool_factory())
+    assert len(result.completed) == 12
+    # 36 durable events. Allow a second decode at write time, but no
+    # repeated full-log scans as we process each request.
+    assert decodes <= 72
+
+
+def test_runner_notices_external_cancellations_and_appends_in_order(tmp_path):
+    store = _store(tmp_path)
+    first = store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "first"}))
+    second = store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "second"}))
+    other = JobStore(store.path)
+    created = []
+
+    class UpdatingPool(_FakePool):
+        def ask(self, prompt, **kwargs):
+            other.cancel(second.job_id)
+            created.append(other.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "later"})))
+            return super().ask(prompt, **kwargs)
+
+    pool = UpdatingPool()
+    result = run_pending_jobs(store, pool_factory=_pool_factory(pool))
+    assert [j.job_id for j in result.completed] == [first.job_id]
+    assert [j.job_id for j in result.cancelled] == [second.job_id]
+    assert [j.job_id for j in result.pending] == [created[0].job_id]
+    assert [e.seq for e in other.events()] == list(range(1, 7))
+    assert len(pool.calls) == 1
+
+
+def test_private_replay_cursor_resets_on_queue_replacement(tmp_path):
+    store = _store(tmp_path)
+    original = store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "first"}))
+    cursor = jobs._JobReplay()
+    cursor.refresh(store.path)
+    assert list(cursor.jobs) == [original.job_id]
+    replacement = JobStore(tmp_path / "replacement.jsonl")
+    other = replacement.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "new"}))
+    replacement.path.replace(store.path)
+    cursor.refresh(store.path)
+    assert list(cursor.jobs) == [other.job_id]
+    store.path.write_bytes(b"")
+    cursor.refresh(store.path)
+    assert not cursor.jobs
+    assert cursor.last_seq == 0
+
+
+@pytest.mark.parametrize("selector,name", [("--role", "summarizer"), ("--recipe", "pr-review")])
+def test_cli_dedupe_checks_previously_queued_names_without_flag(
+    selector, name, tmp_path, monkeypatch, capsys,
+):
+    from freellmpool.cli import main
+
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(tmp_path / "jobs.jsonl"))
+    assert main(["jobs", "add", selector, name, "first"]) == 0
+    job_id = capsys.readouterr().out.strip()
+    assert main(["jobs", "add", selector, name, "--dedupe", "second"]) == 3
+    assert "already queued" in capsys.readouterr().err
+    assert len(JobStore().pending()) == 1
+    assert main(["jobs", "cancel", job_id]) == 0
+    assert main(["jobs", "add", selector, name, "--dedupe", "third"]) == 0
+
+
+def test_cli_dedupe_is_separate_from_an_application_key(tmp_path, monkeypatch):
+    from freellmpool.cli import main
+
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(tmp_path / "jobs.jsonl"))
+    store = JobStore()
+    store.add(JobSpec(
+        kind=JOB_KIND_RECIPE,
+        payload={"recipe": "pr-review", "prompt": "first"},
+        dedupe_key="summarizer",
+    ))
+    assert main(["jobs", "add", "--role", "summarizer", "--dedupe", "second"]) == 0
+    assert [job.kind for job in store.pending()] == [JOB_KIND_RECIPE, JOB_KIND_ASK]
+
+
+def test_cli_dedupe_requires_a_name(tmp_path, monkeypatch, capsys):
+    from freellmpool.cli import main
+
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(tmp_path / "jobs.jsonl"))
+    assert main(["jobs", "add", "--dedupe", "Hello"]) == 3
+    assert "recipe or role" in capsys.readouterr().err
+    assert not JobStore().events()
+
+
+def test_each_job_publishes_batched_counts_before_the_next_factory_call(tmp_path, providers, env):
+    from helpers import make_post
+
+    from freellmpool.quota import QuotaStore
+    from freellmpool.router import Pool
+    from freellmpool.stats import StatsStore
+
+    store = _store(tmp_path)
+    for n, kind in enumerate([JOB_KIND_ASK, JOB_KIND_RECIPE, JOB_KIND_ASK]):
+        spec = {"prompt": f"Describe change {n}."}
+        if kind == JOB_KIND_RECIPE:
+            spec["recipe"] = "pr-review"
+        store.add(JobSpec(kind=kind, payload=spec))
+    counts = []
+    opened = []
+    quota_file = tmp_path / "quota.json"
+    stats_file = tmp_path / "stats.json"
+
+    def factory():
+        quota = QuotaStore(path=quota_file, flush_every=32, flush_interval=3600)
+        stats = StatsStore(stats_file, flush_every=32, flush_interval=3600)
+        counts.append((sum(quota.snapshot().values()), stats.snapshot()["requests"]))
+        pool = Pool(providers[:2], env=env, post=make_post({}), quota=quota, stats_store=stats)
+        opened.append(pool)
+        return pool
+
+    try:
+        result = run_pending_jobs(
+            store, pool_factory=factory, record_store=RunRecordStore(tmp_path / "runs.jsonl"),
+        )
+        assert len(result.completed) == 3
+        assert counts == [(0, 0), (1, 1), (2, 2)]
+        assert StatsStore(stats_file).snapshot()["requests"] == 3
+        assert sum(QuotaStore(path=quota_file).snapshot().values()) == 3
+    finally:
+        for pool in opened:
+            pool.flush()
+
+
+def test_job_flushes_after_a_dispatch_exception_and_preserves_the_failure(tmp_path):
+    store = _store(tmp_path)
+    store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "Hello"}))
+    calls = []
+
+    class Interrupted:
+        def ask(self, *args, **kwargs):
+            raise ValueError("provider busy")
+
+        def flush(self):
+            calls.append("flush")
+            raise OSError("unavailable counter store")
+
+    result = run_pending_jobs(store, pool_factory=Interrupted)
+    assert calls == ["flush"]
+    assert len(result.failed) == 1 and "provider busy" in result.failed[0].last_error
+
+
+def test_queued_explicit_settings_take_precedence_over_role_defaults(tmp_path):
+    store = _store(tmp_path)
+    store.add(JobSpec(kind=JOB_KIND_ASK, payload={
+        "role": "critic", "prompt": "Compare", "system": "Answer in Spanish.",
+        "max_tokens": 75, "temperature": 0.0, "routing": "fast",
+    }))
+    pool = _FakePool()
+    run_pending_jobs(store, pool_factory=lambda: pool)
+    kwargs = pool.calls[0]["kwargs"]
+    assert kwargs["system"] == "Answer in Spanish."
+    assert kwargs["routing"] == "fast"
+    assert kwargs["max_tokens"] == 75
+    assert kwargs["temperature"] == 0.0
+
+
+@pytest.mark.parametrize("role", [None, "grounded-reader"])
+def test_queued_ask_preserves_explicit_task_and_routing_with_or_without_role(tmp_path, role):
+    store = _store(tmp_path)
+    store.add(JobSpec(kind=JOB_KIND_ASK, payload={
+        "role": role, "prompt": "Review", "routing": "spread", "task": "general",
+    }))
+    pool = _FakePool()
+    outcome = run_pending_jobs(store, pool_factory=lambda: pool)
+    assert len(outcome.completed) == len(pool.calls) == 1
+    kwargs = pool.calls[0]["kwargs"]
+    assert kwargs["task"] == "general"
+    assert kwargs["routing"] == "spread"
+
+
+def test_consecutive_queue_adds_do_not_replay_the_entire_log(tmp_path, monkeypatch):
+    store = _store(tmp_path)
+    decodes = 0
+    original = jobs.json.loads
+
+    def counted(*args, **kwargs):
+        nonlocal decodes
+        decodes += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(jobs.json, "loads", counted)
+    for i in range(32):
+        store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": str(i)}))
+    # One normalization per append, with room for one incremental read too.
+    assert decodes <= 64
+    assert [job.spec["prompt"] for job in JobStore(store.path).jobs()] == list(map(str, range(32)))
+
+
+def test_queue_appends_notice_other_writers_replacement_and_truncation(tmp_path):
+    ids = iter(["a", "b", "c", "a", "a"])
+    store = JobStore(tmp_path / "jobs.jsonl", id_factory=ids.__next__)
+    spec = JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "hello"})
+    store.add(spec)
+    JobStore(store.path, id_factory=lambda: "b").add(spec)
+    with pytest.raises(DuplicateJobError):
+        store.add(spec)
+    assert store.add(spec).events[0].seq == 3
+
+    replacement = JobStore(tmp_path / "replacement.jsonl", id_factory=lambda: "d")
+    replacement.add(spec)
+    replacement.path.replace(store.path)
+    assert store.add(spec).events[0].seq == 2
+    assert [job.job_id for job in store.jobs()] == ["d", "a"]
+    store.path.write_bytes(b"")
+    assert store.add(spec).events[0].seq == 1
+
+
+def test_queue_dedupe_still_observes_current_status_and_payload(tmp_path):
+    store = _store(tmp_path)
+    spec = JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "hello"}, dedupe_key="work")
+    first = store.add(spec)
+    first.spec["dedupe_key"] = "edited"
+    with pytest.raises(DuplicateJobError):
+        store.add(spec)
+    JobStore(store.path).cancel(first.job_id)
+    next_job = store.add(spec)
+    assert next_job.events[0].seq == 3
+    assert next_job.job_id != first.job_id
+
+
+@pytest.mark.parametrize(("argv", "message"), [
+    (["--recipe", "pr-reeview", "patch"], "unknown recipe"),
+    (["--recipe", "", "patch"], "unknown recipe"),
+    (["--recipe", "pr-review", "--role", "summarizer", "patch"], "--role"),
+    (["--recipe", "pr-review"], "--input"),
+    (["--recipe", "pr-review", "--path", "docs/*"], "--input"),
+    (["--recipe", "repo-summary", "notes"], "--path"),
+    (["--recipe", "metaswarm-worker-review", "summary"], "--validation-output"),
+    (
+        ["--recipe", "metaswarm-worker-review", "summary", "--validation-output", "   "],
+        "--validation-output",
+    ),
+    (["--role", "summarizer", "--input", "notes.txt", "summary"], "--recipe"),
+    (["--role", "summarizer", "--synthesize", "summary"], "--recipe"),
+    (["--opinions", "3", "summary"], "--recipe"),
+    (["--role", "", "summary"], "--role"),
+    (["--role", "summarizer", "   "], "prompt"),
+])
+def test_jobs_add_refuses_unrunnable_or_ambiguous_jobs(
+    tmp_path, monkeypatch, capsys, argv, message,
+):
+    from freellmpool.cli import main
+
+    path = tmp_path / "queue.jsonl"
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(path))
+    assert main(["jobs", "add", *argv]) == 2
+    result = capsys.readouterr()
+    assert message in result.err and not result.out
+    assert not path.exists()
+
+
+def test_jobs_add_defers_recipe_file_reads_until_execution(tmp_path, monkeypatch, capsys):
+    from freellmpool.cli import main
+
+    path = tmp_path / "queue.jsonl"
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(path))
+    monkeypatch.chdir(tmp_path)
+    for flags in [
+        ["--recipe", "pr-review", "--input", "future.diff"],
+        ["--recipe", "metaswarm-worker-review", "notes", "--validation-output-file", "next.log"],
+        ["--recipe", "repo-summary", "--path", "future/*.md"],
+        ["--recipe", "second-opinion", "--opinions", "4", "--synthesize", "notes"],
+    ]:
+        assert main(["jobs", "add", *flags]) == 0
+    assert not capsys.readouterr().err
+    jobs = JobStore(path).pending()
+    assert len(jobs) == 4
+    assert jobs[0].spec["input"] == "future.diff"
+    assert jobs[1].spec["validation_output_file"] == "next.log"
+    assert jobs[2].spec["path"] == "future/*.md"
+    assert jobs[3].spec["opinions"] == 4 and jobs[3].spec["synthesize"]
+
+
+def test_jobs_do_not_queue_accidental_synthesis(tmp_path):
+    store = _store(tmp_path)
+    payload = {"recipe": "second-opinion", "prompt": "Compare two colors", "synthesize": "false"}
+    with pytest.raises(JobError, match="synthesize"):
+        store.add(JobSpec(kind=JOB_KIND_RECIPE, payload=payload))
+    assert not store.pending()
+
+
+@pytest.mark.parametrize("terminal", ["completed", "failed", "cancelled"])
+@pytest.mark.parametrize("status_fields", [{}, {"status": None}, {"status": ""}, {"status": "running"}])
+def test_compact_terminal_events_never_dispatch_again(tmp_path, terminal, status_fields):
+    path = tmp_path / "jobs.jsonl"
+    common = {
+        "schema_version": JOB_SCHEMA_VERSION, "id": "compact", "created_at": "2026-01-01T00:00:00Z"
+    }
+    rows = [
+        {**common, "seq": 1, "event": "queued", "spec": {"kind": "ask", "prompt": "fixture"}},
+        {**common, "seq": 2, "event": "started", "attempt": 2},
+        {**common, "seq": 3, "event": terminal, **status_fields},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    original = path.read_bytes()
+    store = JobStore(path)
+    job = store.get("compact")
+    assert job is not None and job.status == terminal
+    assert job.attempt == job.attempt_metadata["number"] == 2
+    assert [event.status for event in job.events] == ["pending", "running", terminal]
+    assert store.pending() == []
+    result = run_pending_jobs(store, pool_factory=lambda: pytest.fail("already terminal"))
+    assert result.total_processed == 0 and path.read_bytes() == original
+
+
+def test_replay_normalizes_mismatched_attempt_numbers_without_dropping_resume_flag(tmp_path):
+    path = tmp_path / "jobs.jsonl"
+    row = {
+        "schema_version": JOB_SCHEMA_VERSION, "id": "compact", "seq": 1,
+        "created_at": "2026-01-01T00:00:00Z", "event": "started",
+        "attempt": 2, "attempt_metadata": {"number": 1, "resumed": True},
+    }
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    job = JobStore(path).get("compact")
+    assert job is not None and job.status == JOB_STATUS_RUNNING
+    assert job.attempt_metadata == job.events[0].attempt_metadata == {"number": 2, "resumed": True}
+
+
+@pytest.mark.parametrize("kind", ["ask", "recipe"])
+def test_incomplete_output_is_visible_but_not_retried(tmp_path, kind):
+    store = JobStore(tmp_path / "jobs.jsonl")
+    payload = {"prompt": "demo"}
+    if kind == "recipe":
+        payload["recipe"] = "pr-review"
+    job = store.add(JobSpec(kind, payload))
+    records = RunRecordStore(tmp_path / "runs.jsonl", reports_dir=tmp_path / "reports")
+
+    class FakePool:
+        def ask(self, *args, **kwargs):
+            return Reply("draft", "alpha", "model", {}, finish_reason="length")
+
+    outcome = run_pending_jobs(store, pool_factory=FakePool, record_store=records)
+    [completed] = outcome.completed
+    assert completed.output == "draft" and completed.job_id == job.job_id
+    assert completed.attempt_metadata["finish_reason"] == "length"
+    assert "incomplete (length)" in render_run_summary(outcome)
+    assert "incomplete (length)" in render_jobs(store.jobs())
+    assert not store.pending()
+
+
+@pytest.mark.parametrize("payload", [{}, {"prompt": None}, {"prompt": "  \t\n"}, {"prompt": 17}])
+def test_ask_job_requires_prompt_before_opening_a_pool(tmp_path, payload):
+    store = _store(tmp_path)
+    invalid = store.add(JobSpec(JOB_KIND_ASK, payload))
+    valid = store.add(JobSpec(JOB_KIND_ASK, {"prompt": " 明日 "}))
+    pool = _FakePool()
+    opened = []
+
+    def factory():
+        opened.append(True)
+        return pool
+
+    outcome = run_pending_jobs(JobStore(store.path), pool_factory=factory)
+
+    assert [job.job_id for job in outcome.failed] == [invalid.job_id]
+    assert "prompt" in (outcome.failed[0].last_error or "")
+    assert [job.job_id for job in outcome.completed] == [valid.job_id]
+    assert len(opened) == 1
+    assert [call["prompt"] for call in pool.calls] == [" 明日 "]
+
+
+def test_jobs_list_distinguishes_no_matching_status_from_no_jobs(tmp_path, monkeypatch, capsys):
+    from freellmpool.cli import main
+
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(tmp_path / "jobs.jsonl"))
+    assert main(["jobs", "list"]) == 0
+    assert "No jobs in queue" in capsys.readouterr().out
+    store = JobStore()
+    job = store.add(JobSpec(kind=JOB_KIND_ASK, payload={"prompt": "Hello"}))
+    before = store.path.read_bytes()
+    assert main(["jobs", "list", "--status", "failed"]) == 0
+    assert "No jobs match" in capsys.readouterr().out
+    assert main(["jobs", "list", "--status", " PENDING, completed "]) == 0
+    assert job.job_id in capsys.readouterr().out
+    assert store.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("value", ["", "  ", "cancelld", "pending,nosuch"])
+def test_jobs_list_rejects_empty_or_unknown_status_filters(value, tmp_path, monkeypatch, capsys):
+    from freellmpool.cli import main
+
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(tmp_path / "jobs.jsonl"))
+    assert main(["jobs", "list", "--status", value]) == 2
+    result = capsys.readouterr()
+    assert "--status" in result.err and not result.out
+
+
+def test_cancel_before_claim_does_not_leave_a_started_event(tmp_path, monkeypatch):
+    store = _store(tmp_path)
+    job = store.add(JobSpec(JOB_KIND_ASK, {"prompt": "summarize"}))
+    other = JobStore(store.path)
+    append = JobStore._append_event_locked
+
+    def cancel_at_claim(self, **kwargs):
+        if kwargs["event_type"] == JOB_EVENT_STARTED:
+            other.cancel(job.job_id)
+        return append(self, **kwargs)
+
+    monkeypatch.setattr(JobStore, "_append_event_locked", cancel_at_claim)
+    pool = _FakePool()
+    outcome = run_pending_jobs(store, pool_factory=_pool_factory(pool))
+    assert not pool.calls
+    assert [item.job_id for item in outcome.cancelled] == [job.job_id]
+    assert [event.event for event in other.events()] == [JOB_EVENT_QUEUED, JOB_EVENT_CANCELLED]
+
+
+def test_cancel_during_unavailable_recovery_is_not_deferred(tmp_path):
+    store = _store(tmp_path)
+    job = store.add(JobSpec(JOB_KIND_RECIPE, {"recipe": "pr-review", "prompt": "summarize"}))
+    store._append_event_locked(
+        job_id=job.job_id, event_type=JOB_EVENT_STARTED, status=JOB_STATUS_RUNNING,
+        spec=job.spec, attempt=1,
+    )
+
+    class Records:
+        def records(self, *, strict):
+            assert strict
+            JobStore(store.path).cancel(job.job_id)
+            raise OSError("history unavailable")
+
+    pool = _FakePool()
+    outcome = run_pending_jobs(store, pool_factory=_pool_factory(pool), record_store=Records())
+    assert not pool.calls
+    assert not outcome.deferred
+    assert [item.job_id for item in outcome.cancelled] == [job.job_id]
+    assert not store.pending()
+
+
+def test_cancel_deferred_job_while_later_job_runs_does_not_request_retry(tmp_path):
+    store = _store(tmp_path)
+    job = store.add(JobSpec(JOB_KIND_RECIPE, {"recipe": "pr-review", "prompt": "review"}))
+    store._append_event_locked(
+        job_id=job.job_id, event_type=JOB_EVENT_STARTED, status=JOB_STATUS_RUNNING,
+        spec=job.spec, attempt=1,
+    )
+    later = store.add(JobSpec(JOB_KIND_ASK, {"prompt": "draft"}))
+
+    class Records:
+        def records(self, *, strict):
+            raise OSError("history unavailable")
+
+    class Pool:
+        def ask(self, *args, **kwargs):
+            JobStore(store.path).cancel(job.job_id)
+            return Reply("done", "demo", "small", {})
+
+    outcome = run_pending_jobs(store, pool_factory=Pool, record_store=Records())
+    assert [item.job_id for item in outcome.completed] == [later.job_id]
+    assert not outcome.pending
+    assert not outcome.deferred
+    assert [item.job_id for item in outcome.cancelled] == [job.job_id]
+
+
+def test_cli_dedupe_recognizes_existing_mixed_case_python_roles(tmp_path, monkeypatch):
+    from freellmpool.cli import main
+
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(tmp_path / "jobs.jsonl"))
+    store = JobStore()
+    first = store.add(JobSpec(JOB_KIND_ASK, {"role": "SuMMarizer", "prompt": "first"}))
+    assert main(["jobs", "add", "--role", "summarizer", "--dedupe", "second"]) == 3
+    assert store.jobs() == [first]
+    store.cancel(first.job_id)
+    assert main(["jobs", "add", "--role", "SUMMARIZER", "--dedupe", "third"]) == 0
+
+
+def test_python_dedupe_follows_role_lookup_without_folding_application_keys(tmp_path):
+    store = _store(tmp_path)
+    store.add(JobSpec(JOB_KIND_ASK, {"role": "critic", "prompt": "first"}, dedupe_key="KEY"))
+    with pytest.raises(DuplicateJobError):
+        store.add(JobSpec(JOB_KIND_ASK, {"role": "CRITIC", "prompt": "next"}), dedupe_by_name=True)
+    store.add(JobSpec(JOB_KIND_ASK, {"role": "critic", "prompt": "second"}, dedupe_key="key"))
+    assert len(store.pending()) == 2

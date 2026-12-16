@@ -458,3 +458,122 @@ def test_explicit_message_id_and_fresh_missing_tool_ids():
     assert ids[-1] == "existing"
     first_event = next(reply_to_sse(reply, "m", msg_id="provided"))
     assert json.loads(first_event.split("data: ", 1)[1])["message"]["id"] == "provided"
+
+
+def test_messages_keep_interleaved_image_labels_in_place():
+    first = {"type": "text", "text": "Left: "}
+    second = {"type": "text", "text": "Right: "}
+    last = {"type": "text", "text": "Compare them."}
+    blocks = [first, _image_block("TGVmdA=="), second, _image_block("UmlnaHQ="), last]
+    chat = request_to_chat({"messages": [{"role": "user", "content": blocks}]})
+    assert chat["messages"][0]["content"] == [
+        first,
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,TGVmdA=="}},
+        second,
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,UmlnaHQ="}},
+        last,
+    ]
+
+
+@pytest.mark.parametrize("temperature", ["nan", "inf", "-Infinity"])
+def test_messages_nonfinite_temperature_uses_existing_default(temperature):
+    options = request_to_chat({"temperature": temperature, "max_tokens": "17"})
+    assert options["temperature"] == 0.0
+    assert options["max_tokens"] == 17
+    json.dumps(options, allow_nan=False)
+
+
+def test_messages_nonfinite_budget_falls_back_independently():
+    options = request_to_chat({"temperature": "0.5", "max_tokens": float("inf")})
+    assert options["max_tokens"] == 1024
+    assert options["temperature"] == 0.5
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({"is_error": True, "content": "no match"}, "[tool error]\nno match"),
+        ({"status": "failed", "content": [{"type": "text", "text": "no match"}]},
+         "[tool error]\nno match"),
+        ({"is_error": True}, "[tool error]"),
+        ({"is_error": False, "content": "ok"}, "ok"),
+        ({"status": "completed", "content": "ok"}, "ok"),
+    ],
+)
+def test_tool_outcome_survives_translation_on_the_right_call(fields, expected):
+    blocks = [
+        {"type": "tool_result", "tool_use_id": "first", **fields},
+        {"type": "tool_result", "tool_use_id": "second", "content": "blue"},
+        {"type": "text", "text": "Which lookup worked?"},
+    ]
+    body = {"messages": [{"role": "user", "content": blocks}]}
+    assert request_to_chat(body)["messages"] == [
+        {"role": "tool", "tool_call_id": "first", "content": expected},
+        {"role": "tool", "tool_call_id": "second", "content": "blue"},
+        {"role": "user", "content": "Which lookup worked?"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"status": "running"},
+        {"status": "failed", "is_error": True},
+        {"is_error": "false"},
+        {"status": "unknown"},
+    ],
+)
+def test_unrepresentable_tool_outcomes_are_not_treated_as_complete(fields):
+    block = {"type": "tool_result", "tool_use_id": "first", **fields}
+    body = {"messages": [{"role": "user", "content": [block]}]}
+    with pytest.raises(ValueError, match="tool_result"):
+        request_to_chat(body)
+    with pytest.raises(ValueError, match="tool_result"):
+        estimate_tokens(body)
+
+
+def test_count_includes_client_schema_but_not_unused_server_tools():
+    client = {"name": "palette", "description": "blue" * 500, "input_schema": {"type": "object"}}
+    body = {"messages": [{"role": "user", "content": "hi"}], "tools": [client]}
+    expected = (2 + len(json.dumps(request_to_chat(body)["tools"]))) // 4
+    assert estimate_tokens(body) == expected >= 500
+    body["tools"].append({"type": "web_search_20250305", "name": "web_search"})
+    assert estimate_tokens(body) == expected
+
+
+def test_count_includes_assistant_call_arguments_and_text():
+    call = {"type": "tool_use", "id": "a", "name": "palette", "input": {"note": "blue" * 500}}
+    result = {"type": "tool_result", "tool_use_id": "a", "content": "ok"}
+    body = {
+        "system": "test",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [call]},
+            {"role": "user", "content": [result]},
+        ],
+    }
+    calls = request_to_chat(body)["messages"][2]["tool_calls"]
+    assert estimate_tokens(body) == (8 + len(json.dumps(calls))) // 4 >= 500
+
+
+def test_count_uses_caption_not_encoded_image_bytes_for_text_window():
+    source = {"type": "base64", "media_type": "image/png", "data": "YWFh" * 80}
+    image = {"type": "image", "source": source}
+    caption = {"type": "text", "text": "describe"}
+    assert estimate_tokens({"messages": [{"role": "user", "content": [image, caption]}]}) == 2
+    assert estimate_tokens({"messages": [{"role": "user", "content": "hi"}]}) == 1
+
+
+def test_estimate_keeps_tool_input_as_unicode_when_translating_history():
+    def body(word):
+        return {"messages": [
+            {"role": "user", "content": "list"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "name": "catalog", "id": "c", "input": {"item": word * 640}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "c", "content": "ok"},
+            ]},
+        ]}
+
+    assert estimate_tokens(body("café")) == estimate_tokens(body("cafe"))

@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
-from .mode import provider_headroom_rows
+from .mode import provider_headroom_lookup
 
 ReadinessStatus = Literal[
     "ready",
@@ -179,6 +179,7 @@ def readiness_snapshot(
     env_copy = dict(env)
     route_cooldowns = route_cooldowns or {}
     rows: list[ProviderReadiness] = []
+    headroom_for = provider_headroom_lookup(providers, quota)
     for provider in providers:
         configured = provider.is_configured(env_copy)
         enabled = [model for model in provider.models if model.enabled]
@@ -192,7 +193,7 @@ def readiness_snapshot(
             for model in enabled
         }
         cooldown = max((provider_cooldown, *model_cooldowns.values()))
-        headroom = provider_headroom_rows([provider], quota)[0]
+        headroom = headroom_for(provider)
         shared = int(getattr(provider, "rpd", 0) or 0)  # one allowance for every model
         shared_left = max(0, shared - headroom.used) if shared > 0 else None
         models = tuple(
@@ -213,8 +214,16 @@ def readiness_snapshot(
             status = "no_enabled_models"
         elif any(model.ready for model in models):
             status = "ready"
+            cooldown = 0.0
         elif any(model.status == "cooldown" for model in models):
             status = "cooldown"
+            # The dashboard needs the first usable model, not the last
+            # circuit to reset. If every allowance is spent, keep the
+            # longest wait: only then will quota_exhausted take precedence.
+            cooldown = min(
+                (model_cooldowns[m.name] for m in models if m.remaining != 0),
+                default=cooldown,
+            )
         else:
             status = "quota_exhausted"
         ready_models = sum(model.ready for model in models)

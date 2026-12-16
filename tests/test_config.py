@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from freellmpool.config import (
     configured_providers,
     known_aliases,
@@ -1137,3 +1139,156 @@ def test_resolve_model_selection_turns_a_provider_only_alias_into_a_provider_fil
     assert resolve_model_selection("groq", None, pids, {}) == (["groq"], None)
     # A model paired with an explicitly named provider is still used literally.
     assert resolve_model_selection("quick", ["groq"], pids, env) == (["groq"], "quick")
+
+
+def test_frontier_prefix_on_a_provider_is_not_a_model_alias():
+    from freellmpool.config import resolve_model_selection
+    from freellmpool.models import Model, Provider
+    from freellmpool.proxy import _select_model
+    from freellmpool.router import Pool
+
+    provider = Provider(
+        id="gpt-studio",
+        label="Local",
+        adapter="openai",
+        base_url="https://local.test/v1",
+        auth="none",
+        models=(Model("normal"), Model("vendor/quality", auto=False), Model("auto", auto=False)),
+    )
+    pool = Pool([provider], env={})
+    choices = {
+        "gpt-studio": (["gpt-studio"], None),
+        "gpt-studio/vendor/quality": (["gpt-studio"], "vendor/quality"),
+        "gpt-studio/auto": (["gpt-studio"], "auto"),
+        "gpt-studio/missing": (["gpt-studio"], "missing"),
+        "gpt-other": (None, None),
+    }
+    for name, expected in choices.items():
+        assert _select_model(name, pool) == expected
+        assert resolve_model_selection(name, None, {provider.id}, {}, iter([provider])) == expected
+    alias = {"FREELLMPOOL_ALIAS_GPT_STUDIO": "auto"}
+    assert resolve_alias("gpt-studio", alias, [provider]) == "auto"
+
+
+@pytest.mark.parametrize("changing", ["catalog", "settings"])
+def test_pool_uses_one_snapshot_per_file_during_refresh(tmp_path, monkeypatch, changing):
+    from freellmpool import Pool, config
+
+    catalog = tmp_path / "packaged.toml"
+    settings_path = tmp_path / "settings.toml"
+    monkeypatch.setattr(config, "_PACKAGED_CATALOG", catalog)
+    env = {
+        "FREELLMPOOL_CONFIG_FILE": str(settings_path),
+        "FREELLMPOOL_CONFIG": str(tmp_path / "no-overlay.toml"),
+        "FREELLMPOOL_QUOTA_PATH": str(tmp_path / "quota.json"),
+        "FREELLMPOOL_STATS_PATH": str(tmp_path / "stats.json"),
+        "FREELLMPOOL_HEALTH_FILE": str(tmp_path / "health.json"),
+    }
+
+    def table(version):
+        return "".join(
+            f'[[{section}]]\nid="example"\nauth="none"\nbase_url="https://example.test"\n'
+            f'models=[{{name="{version}"}}]\n'
+            for section in ("provider", "embedder", "transcriber")
+        )
+
+    catalog.write_text(table("old"), encoding="utf-8")
+    settings_path.write_text('[settings]\nrouting="legacy"\n', encoding="utf-8")
+    path = catalog if changing == "catalog" else settings_path
+    update = table("new") if changing == "catalog" else '[settings]\nrouting="quality"\n'
+    original = Path.read_bytes
+    reads = []
+
+    def refresh(file):
+        data = original(file)
+        if file == path:
+            reads.append(file)
+            if len(reads) == 1:
+                file.write_text(update, encoding="utf-8")
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", refresh)
+    first = Pool.from_default_config(env=env)
+    second = Pool.from_default_config(env=env)
+    for pool, version in [(first, "old"), (second, "new")]:
+        if changing == "catalog":
+            for group in (pool.providers, pool.embedders, pool.transcribers):
+                assert group[0].models[0].name == version
+        else:
+            assert pool.routing == ("legacy" if version == "old" else "quality")
+    assert reads == [path, path]
+
+
+@pytest.mark.parametrize("reader", ["catalog", "configured", "diagnostics"])
+def test_default_inventory_honors_the_factory_catalog_path(tmp_path, monkeypatch, reader):
+    import json
+
+    from freellmpool import Pool
+    from freellmpool.config import user_catalog_error
+
+    settings = tmp_path / "preferences.toml"
+    custom = tmp_path / "office.toml"
+    alternate = tmp_path / "alternate.toml"
+    settings.write_text(
+        "[keys]\nFREELLMPOOL_CONFIG = " + json.dumps(str(custom)) + "\n", encoding="utf-8",
+    )
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(settings))
+    monkeypatch.delenv("FREELLMPOOL_CONFIG", raising=False)
+    for path, name in [(custom, "office"), (alternate, "alternate")]:
+        path.write_text(
+            f'[[provider]]\nid = "{name}"\nauth = "none"\n'
+            f'base_url = "https://{name}.test/v1"\nmodels = [{{name = "tiny"}}]\n',
+            encoding="utf-8",
+        )
+
+    assert "office" in {p.id for p in Pool.from_default_config().providers}
+    assert [p.id for p in load_catalog(alternate)] == ["alternate"]
+    if reader == "diagnostics":
+        custom.write_text("[[provider", encoding="utf-8")
+        assert str(custom) in (user_catalog_error() or "")
+        monkeypatch.setenv("FREELLMPOOL_CONFIG", str(alternate))
+        assert user_catalog_error() is None
+        return
+    load = load_catalog if reader == "catalog" else configured_providers
+    assert "office" in {p.id for p in load()}
+    monkeypatch.setenv("FREELLMPOOL_CONFIG", str(alternate))
+    ids = {p.id for p in load()}
+    assert "alternate" in ids and "office" not in ids
+
+
+@pytest.mark.parametrize("group", ["embedders", "transcribers"])
+def test_configured_media_inventory_uses_the_same_defaults_as_pool(tmp_path, monkeypatch, group):
+    from freellmpool import Pool
+    from freellmpool.config import configured_embedders, configured_transcribers
+
+    path = tmp_path / "config.toml"
+    path.write_text('[keys]\nMISTRAL_API_KEY = "placeholder"\n', encoding="utf-8")
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(path))
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    reader = configured_embedders if group == "embedders" else configured_transcribers
+    configured = getattr(Pool.from_default_config(), group)
+    assert "mistral" in {p.id for p in configured}
+    assert reader() == configured
+    assert "mistral" not in {p.id for p in reader(env={})}
+    monkeypatch.setenv("MISTRAL_API_KEY", "")
+    assert "mistral" not in {p.id for p in reader()}
+
+
+def test_config_snapshot_is_local_and_does_not_hide_later_changes(tmp_path, monkeypatch):
+    from contextvars import Context
+
+    from freellmpool.config import config_read_snapshot, settings
+
+    monkeypatch.delenv("FREELLMPOOL_CONFIG_FILE", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    path = tmp_path / ".config" / "freellmpool" / "config.toml"
+    path.parent.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="interrupted"), config_read_snapshot():
+        assert settings() == {}
+        path.write_text('[settings]\nrouting = "quality"\n', encoding="utf-8")
+        assert Context().run(settings) == {"routing": "quality"}
+        with config_read_snapshot():
+            assert settings() == {"routing": "quality"}
+        assert settings() == {}
+        raise RuntimeError("interrupted")
+    assert settings() == {"routing": "quality"}

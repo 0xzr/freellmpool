@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import threading
+from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
-from helpers import make_post, make_stream_post
+from helpers import gemini_body, make_post, make_stream_post, openai_body
 
 from freellmpool.cache import Cache
 from freellmpool.router import Pool
@@ -35,6 +38,64 @@ def test_cache_uses_wal_and_prunes_to_max_entries(tmp_path):
     with sqlite3.connect(c.path) as con:
         rows = con.execute("SELECT key FROM cache ORDER BY created").fetchall()
     assert [row[0] for row in rows] == ["k2", "k3"]
+
+
+@pytest.mark.parametrize("lock", ["transient", "persistent", "slow"])
+def test_cache_cold_start_retries_only_fast_busy_wal_transitions(tmp_path, monkeypatch, lock):
+    import freellmpool.cache as cache_module
+
+    path = tmp_path / "shared.db"
+    attempts = []
+    waits = []
+    clock = SimpleNamespace(
+        time=lambda: 100,
+        monotonic=lambda: 5 if lock == "slow" and attempts else 0,
+        sleep=waits.append,
+    )
+    monkeypatch.setattr(cache_module, "time", clock)
+    with closing(sqlite3.connect(path)) as other:
+        other.execute("BEGIN EXCLUSIVE")
+
+        class Observed(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                try:
+                    return super().execute(sql, parameters)
+                except sqlite3.OperationalError as exc:
+                    attempts.append(exc.sqlite_errorcode)
+                    if lock == "transient":
+                        other.rollback()
+                    raise
+
+        def connect(cache):
+            return sqlite3.connect(cache.path, timeout=0, factory=Observed)
+
+        monkeypatch.setattr(Cache, "_conn", connect)
+        if lock == "transient":
+            cache = Cache(ttl=60, path=path)
+            assert attempts == [sqlite3.SQLITE_BUSY]
+            assert cache.put("x", {"text": "ok"})
+            assert cache.get("x") == {"text": "ok"}
+        else:
+            with pytest.raises(sqlite3.OperationalError):
+                Cache(ttl=60, path=path)
+            expected = 1 if lock == "slow" else 3
+            assert attempts == [sqlite3.SQLITE_BUSY] * expected
+        assert len(waits) == len(attempts) - int(lock != "transient")
+        assert sum(waits) < 0.05
+
+
+def test_cache_cold_start_does_not_retry_an_unavailable_database(tmp_path, monkeypatch):
+    calls = []
+
+    def unavailable(cache):
+        calls.append(cache.path)
+        raise sqlite3.OperationalError("database unavailable")
+
+    monkeypatch.setattr(Cache, "_conn", unavailable)
+    path = tmp_path / "unavailable.db"
+    with pytest.raises(sqlite3.OperationalError, match="database unavailable"):
+        Cache(ttl=60, path=path)
+    assert calls == [path]
 
 
 def test_cache_concurrent_get_put_is_best_effort(tmp_path):
@@ -65,7 +126,7 @@ def test_cache_connection_errors_are_best_effort(tmp_path, monkeypatch):
 
     monkeypatch.setattr(c, "_conn", broken_conn)
     assert c.get("missing") is None
-    c.put("k", {"text": "ok"})  # must not raise
+    assert not c.put("k", {"text": "ok"})  # must not raise
 
 
 def test_make_key_includes_tool_choice():
@@ -118,6 +179,7 @@ def test_pool_uses_cache(providers, env, quota, tmp_path):
 
     r2 = pool.ask("hello")  # identical → served from cache, no new provider call
     assert r2.text == "ok" and r2.cached
+    assert (r1.attempts, r2.attempts) == (1, 0)
     assert r2.provider_id == r1.provider_id  # cached reply preserves the original provider
     assert len(post.calls) == n_after_first  # no extra network call
     assert pool.stats["cache_hits"] == 1
@@ -338,6 +400,51 @@ def test_malformed_cache_entries_are_misses(providers, env, quota, tmp_path, ent
     assert not pool.ask("hello").cached
 
 
+@pytest.mark.parametrize("gemini", [False, True])
+def test_legacy_layout_recovers_indentation_when_source_is_available(
+    providers, env, quota, tmp_path, gemini,
+):
+    cache = Cache(ttl=600, path=tmp_path / "c.db")
+    text = "    return 17\n"
+    if gemini:
+        post = make_post({"gee.test": (200, gemini_body(text))})
+        provider = providers[2]
+    else:
+        post = make_post({"alpha.test": (200, openai_body("<think>draft</think>" + text))})
+        provider = providers[0]
+    pool = Pool([provider], env=env, quota=quota, cache=cache, post=post)
+    pool.ask("complete")
+    [key] = _keys(cache)
+    legacy = cache.get(key)
+    legacy.pop("exact_text", None)
+    legacy["text"] = text.strip()
+    cache.put(key, legacy)
+
+    reply = pool.ask("complete")
+    assert reply.text == text
+    assert reply.cached == (not gemini)  # only OpenAI entries include the original message
+    again = pool.ask("complete")
+    assert again.cached and again.text == text
+    assert len(post.calls) == (2 if gemini else 1)
+
+
+def test_legacy_layout_does_not_reintroduce_non_json_spacing(providers, env, quota, tmp_path):
+    cache = Cache(ttl=600, path=tmp_path / "c.db")
+    text = '{"value": 17}'
+    post = make_post({"alpha.test": (200, openai_body("\u3000" + text + "\u00a0"))})
+    pool = Pool(providers[:1], env=env, quota=quota, cache=cache, post=post)
+    messages = [{"role": "user", "content": "value?"}]
+    shape = {"type": "json_object"}
+    pool.chat(messages, response_format=shape)
+    [key] = _keys(cache)
+    legacy = cache.get(key)
+    legacy.pop("exact_text", None)
+    legacy["text"] = text
+    cache.put(key, legacy)
+    reply = pool.chat(messages, response_format=shape)
+    assert reply.cached and reply.text == text
+
+
 def test_cached_string_usage_counters_are_normalized(providers, env, quota, tmp_path):
     cache = Cache(ttl=999.0, path=tmp_path / "c.db")
     pool = Pool(providers[:1], quota=quota, env=env, post=make_post({}), cache=cache)
@@ -465,3 +572,162 @@ def test_default_pool_reads_conformance_evidence_for_its_own_cloudflare_account(
     assert pool_a.conformance.evidence(cf, model)
     pool_b = Pool.from_default_config(env=env_b, quota=None)
     assert pool_b.conformance.evidence(cf, model) == {}
+
+
+@pytest.mark.parametrize(
+    ("value", "created"),
+    [
+        (None, 50.0),
+        ("{}", None),
+        ("{}", "unknown"),
+        ("{}", float("inf")),
+        ("[]", 50.0),
+    ],
+)
+def test_cache_treats_incomplete_restored_rows_as_misses(tmp_path, value, created):
+    cache = Cache(ttl=30, path=tmp_path / "cache.db", clock=lambda: 60.0)
+    cache.put("stable", {"text": "unaffected"})
+    with closing(sqlite3.connect(cache.path)) as con, con:
+        con.execute("INSERT INTO cache VALUES (?, ?, ?)", ("partial", value, created))
+    assert cache.get("partial") is None
+    assert cache.get("stable") == {"text": "unaffected"}
+    cache.put("partial", {"text": "refreshed"})
+    assert cache.get("partial") == {"text": "refreshed"}
+
+
+def test_cache_keeps_new_entries_after_restoring_an_unknown_timestamp(tmp_path):
+    cache = Cache(ttl=30, path=tmp_path / "cache.db", clock=lambda: 60.0, max_entries=2)
+    with closing(sqlite3.connect(cache.path)) as con, con:
+        con.execute("INSERT INTO cache VALUES (?, ?, ?)", ("partial", "{}", "unknown"))
+    cache.put("first", {"text": "one"})
+    cache.put("second", {"text": "two"})
+    assert cache.get("first") == {"text": "one"}
+    assert cache.get("second") == {"text": "two"}
+    cache.put("newest", {"text": "three"})
+    assert cache.get("first") is None
+    assert cache.get("second") == {"text": "two"}
+    assert cache.get("newest") == {"text": "three"}
+
+
+def test_cache_shrinking_capacity_keeps_newest_writes_even_with_tied_times(tmp_path):
+    path = tmp_path / "cache.db"
+    unlimited = Cache(ttl=100, path=path, clock=lambda: 20.0, max_entries=0)
+    for i in range(30):
+        unlimited.put(str(i), {"text": str(i)})
+    capped = Cache(ttl=100, path=path, clock=lambda: 20.0, max_entries=3)
+    capped.put("1", {"text": "updated"})
+    assert capped.get("1") == {"text": "updated"}
+    assert capped.get("27") is None
+    assert capped.get("28") == {"text": "28"}
+    assert capped.get("29") == {"text": "29"}
+    with closing(sqlite3.connect(path)) as con:
+        assert con.execute("SELECT COUNT(*) FROM cache").fetchone() == (3,)
+
+
+def test_large_cache_capacity_cannot_interrupt_a_successful_answer(providers, env, quota, tmp_path):
+    cache = Cache(ttl=30, path=tmp_path / "cache.db", max_entries=2**63)
+    post = make_post({})
+    pool = Pool(providers, env=env, quota=quota, post=post, cache=cache)
+    assert not pool.ask("Hello").cached
+    assert pool.ask("Hello").cached
+    assert len(post.calls) == 1
+
+
+def test_put_reports_only_committed_writes(tmp_path):
+    cache = Cache(ttl=60.0, path=tmp_path / "cache.db")
+    assert not cache.put(None, {"text": "skipped"})
+    assert cache.put("key", {"text": "first"})
+    assert not cache.put("key", {"text": object()})
+    assert cache.get("key") == {"text": "first"}
+
+
+def test_cache_does_not_replay_unconverted_function_preambles(providers, env, quota, tmp_path):
+    cache = Cache(ttl=999.0, path=tmp_path / "c.db")
+    post = make_post({})
+    pool = Pool(providers, quota=quota, env=env, post=post, cache=cache)
+    pool.ask("Which shade?")
+    with sqlite3.connect(cache.path) as con:
+        (key,) = con.execute("SELECT key FROM cache").fetchone()
+    # Older versions could store an introduction as a successful answer.
+    old = cache.get(key)
+    old["text"] = old["message"]["content"] = "Checking."
+    old["message"]["function_call"] = {"name": "palette", "arguments": "{}"}
+    assert cache.put(key, old)
+    reply = pool.ask("Which shade?")
+    assert not reply.cached and reply.text == "ok"
+    assert pool.ask("Which shade?").cached
+    assert len(post.calls) == 2
+
+
+@pytest.mark.parametrize("kind", ["response_format", "tools"])
+def test_cached_schema_retains_requested_property_order(kind, providers, env, quota, tmp_path):
+    import json
+
+    from helpers import openai_body
+
+    def respond(url, headers, body):
+        if kind == "tools":
+            schema = body["tools"][0]["function"]["parameters"]
+        else:
+            schema = body["response_format"]["json_schema"]["schema"]
+        return 200, openai_body(json.dumps(dict.fromkeys(schema["properties"], "test")))
+
+    post = make_post({"alpha.test": respond})
+    cache = Cache(ttl=600, path=tmp_path / "cache.db")
+    pool = Pool(providers[:1], quota=quota, env=env, post=post, cache=cache)
+    for keys in [("title", "artist"), ("artist", "title")]:
+        schema = {
+            "type": "object",
+            "properties": {key: {"type": "string"} for key in keys},
+            "required": ["title", "artist"],
+            "additionalProperties": False,
+        }
+        if kind == "tools":
+            fn = {"name": "album", "strict": True, "parameters": schema}
+            options = {"tools": [{"type": "function", "function": fn}]}
+        else:
+            fmt = {"name": "album", "strict": True, "schema": schema}
+            options = {"response_format": {"type": "json_schema", "json_schema": fmt}}
+        for replay in [False, True]:
+            reply = pool.chat([{"role": "user", "content": "album"}], **options)
+            assert tuple(json.loads(reply.text)) == keys
+            assert reply.cached == replay
+    assert len(post.calls) == 2
+
+
+def test_replay_preserves_supported_token_breakdowns_without_extra_charges(
+    tmp_path, providers, quota, env,
+):
+    from freellmpool.models import reply_usage
+    from freellmpool.proxy import _to_openai_response, _to_responses_object
+
+    cache = Cache(ttl=600, path=tmp_path / "cache.db")
+    body = openai_body("blue")
+    details = {
+        "prompt_tokens_details": {"cached_tokens": 1, "cache_write_tokens": 0},
+        "completion_tokens_details": {"reasoning_tokens": 2},
+    }
+    body["usage"] = {
+        "prompt_tokens": 7, "completion_tokens": 4, **details,
+        "provider_specific": "not a portable field",
+    }
+    post = make_post({"alpha.test": (200, body)})
+    pool = Pool(providers[:1], env=env, quota=quota, post=post, cache=cache)
+    live = pool.ask("sky")
+    hit = pool.ask("sky")
+    assert hit.cached and len(post.calls) == 1
+    assert reply_usage(hit) == {}
+    for render in (_to_openai_response, _to_responses_object):
+        assert render(hit)["usage"] == render(live)["usage"]
+    [key] = _keys(cache)
+    saved = cache.get(key)
+    assert saved["usage_details"] == details
+    assert "provider_specific" not in json.dumps(saved)
+    # Ignore invalid optional metadata without losing a valid replay.
+    cache.put(key, {**saved, "usage_details": {"prompt_tokens_details": False}})
+    replay = pool.ask("sky")
+    assert replay.cached and replay.text == "blue"
+    assert "prompt_tokens_details" not in _to_openai_response(replay)["usage"]
+    stats = pool.stats_snapshot()
+    assert (stats["requests"], stats["cache_hits"]) == (1, 2)
+    assert (stats["prompt_tokens"], stats["completion_tokens"]) == (7, 4)

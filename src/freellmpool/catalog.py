@@ -9,9 +9,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import urllib.request
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -112,10 +114,28 @@ def sync_external_catalog(
         raw_bytes = response.read(_MAX_CATALOG_BYTES + 1)
     if len(raw_bytes) > _MAX_CATALOG_BYTES:
         raise ValueError(f"external catalog exceeds {_MAX_CATALOG_BYTES} bytes; refusing to load")
-    data = json.loads(raw_bytes.decode("utf-8"))
+    data = json.loads(raw_bytes.decode("utf-8-sig"))
+    rows = data.get("providers") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("external catalog has no provider list")
     providers = parse_external_catalog(data)
+    if rows and not providers:
+        raise ValueError("external catalog has no usable provider entries")
+
+    # Preserve the validated bytes: pretty-printing or escaping Unicode may
+    # turn an accepted response into a cache too large for our own reader.
+    # Close before replacing on Windows; readers only see finished snapshots.
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+    temporary = tempfile.NamedTemporaryFile(
+        "wb", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False,
+    )
+    staged = Path(temporary.name)
+    try:
+        with temporary:
+            temporary.write(raw_bytes)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
     return path, providers
 
 
@@ -126,8 +146,8 @@ def load_external_catalog(path: Path | None = None) -> list[ExternalProvider]:
             raw_bytes = fh.read(_MAX_CATALOG_BYTES + 1)
         if len(raw_bytes) > _MAX_CATALOG_BYTES:
             return []
-        data = json.loads(raw_bytes.decode("utf-8"))
-    except (FileNotFoundError, OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        data = json.loads(raw_bytes.decode("utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
         return []
     return parse_external_catalog(data)
 
@@ -264,19 +284,23 @@ def _parse_number(value: str) -> int:
         return 0
 
 
-def match_local_provider(
-    external: ExternalProvider, local_providers: Iterable[Any]
-) -> str | None:
-    """Return the local provider id matching an external catalog row, if any."""
-    external_base = (external.base_url or "").rstrip("/").lower()
+def _local_provider_lookup(local_providers: Iterable[Any]) -> Callable[[ExternalProvider], str | None]:
+    """Index once, keeping catalog order for ties within each lookup tier."""
+    by_base: dict[str, str] = {}
+    by_name: dict[str, str] = {}
+    ids: set[str] = set()
     for provider in local_providers:
-        local_base = (provider.base_url or "").rstrip("/").lower()
-        if local_base == external_base and external_base:
-            return str(provider.id)
-    external_slug = external.slug
-    for provider in local_providers:
-        if _slug(provider.id) == external_slug or _slug(provider.label) == external_slug:
-            return str(provider.id)
+        provider_id = str(provider.id)
+        ids.add(provider_id)
+        base = (provider.base_url or "").rstrip("/").lower()
+        if base:
+            by_base.setdefault(base, provider_id)
+        for value in (provider_id, provider.label):
+            # Two non-Latin names can have the same empty ASCII slug.
+            name = _slug(value) or value.strip().casefold()
+            if name:
+                by_name.setdefault(name, provider_id)
+
     aliases = {
         "google-gemini": "gemini",
         "github-models": "github",
@@ -292,10 +316,41 @@ def match_local_provider(
         "cloudflare-workers-ai": "cloudflare",
         "ollama-cloud": "ollama",
     }
-    wanted = aliases.get(external_slug)
-    if wanted and any(provider.id == wanted for provider in local_providers):
-        return wanted
-    return None
+
+    def lookup(item: ExternalProvider) -> str | None:
+        base = (item.base_url or "").rstrip("/").lower()
+        if base in by_base:
+            return by_base[base]
+        name = item.slug or item.name.strip().casefold()
+        if name in by_name:
+            return by_name[name]
+        wanted = aliases.get(name)
+        return wanted if wanted in ids else None
+
+    return lookup
+
+
+def match_local_provider(
+    external: ExternalProvider, local_providers: Iterable[Any]
+) -> str | None:
+    """Return the local provider id matching an external catalog row, if any."""
+    return _local_provider_lookup(local_providers)(external)
+
+
+def partition_external_providers(
+    external: Iterable[ExternalProvider], local_providers: Iterable[Any],
+) -> tuple[set[str], list[ExternalProvider]]:
+    """Count linked local IDs once and keep unlinked rows in display order."""
+    lookup = _local_provider_lookup(local_providers)
+    linked: set[str] = set()
+    external_only: list[ExternalProvider] = []
+    for item in external:
+        match = lookup(item)
+        if match is None:
+            external_only.append(item)
+        else:
+            linked.add(match)
+    return linked, external_only
 
 
 def suggest_external_provider(
@@ -306,31 +361,38 @@ def suggest_external_provider(
     if not needle:
         return None
 
-    candidates: list[tuple[ExternalProvider, str]] = []
+    # A more generous provider sorted first may only have a partial
+    # name match, or offer a model whose ID is another provider's name.
     for provider in providers:
-        candidates.append((provider, provider.name))
-        candidates.append((provider, provider.slug))
-        for model in provider.search_terms:
-            candidates.append((provider, model))
+        for value in (provider.name, provider.slug):
+            if _external_lookup_slug(value) == needle:
+                return ExternalProviderMatch(provider, value, 0, True)
+
+    # A complete model ID also outranks a shorter match. Resolve those
+    # before considering the costlier edit-distance suggestions.
+    for provider in providers:
+        for value in provider.search_terms:
+            if _external_lookup_slug(value) == needle:
+                return ExternalProviderMatch(provider, value, 0, True)
 
     best: ExternalProviderMatch | None = None
-    for provider, value in candidates:
-        candidate = _external_lookup_slug(value)
-        if not candidate:
-            continue
-        distance = _levenshtein(needle, candidate)
-        exact = distance == 0 or needle in candidate or candidate in needle
-        if exact:
-            distance = 0
-        if best is None or distance < best.distance:
-            best = ExternalProviderMatch(
-                provider=provider, matched=value, distance=distance, exact=exact
-            )
-
-    if best is None:
-        return None
-    max_distance = max(2, len(needle) // 4)
-    return best if best.exact or best.distance <= max_distance else None
+    cutoff = max(2, len(needle) // 4)
+    for provider in providers:
+        for value in (provider.name, provider.slug, *provider.search_terms):
+            candidate = _external_lookup_slug(value)
+            if not candidate:
+                continue
+            if needle in candidate or candidate in needle:
+                return ExternalProviderMatch(provider, value, 0, True)
+            # Every insertion/deletion changes length by only one. Once
+            # tied, the earlier catalog entry wins without another edit grid.
+            if abs(len(needle) - len(candidate)) > cutoff:
+                continue
+            distance = _levenshtein(needle, candidate)
+            if distance <= cutoff:
+                best = ExternalProviderMatch(provider, value, distance, False)
+                cutoff = distance - 1
+    return best
 
 
 def import_external_provider_to_user_catalog(query: str) -> str:
@@ -341,7 +403,7 @@ def import_external_provider_to_user_catalog(query: str) -> str:
     """
     data_path = default_external_catalog_path()
     try:
-        raw = json.loads(data_path.read_text(encoding="utf-8"))
+        raw = json.loads(data_path.read_text(encoding="utf-8-sig"))
     except (FileNotFoundError, OSError, json.JSONDecodeError):
         raise ValueError(
             "external catalog cache is missing; run freellmpool catalog sync or "
@@ -461,14 +523,16 @@ def discover_openai_models(
         if len(raw_bytes) > _MAX_DISCOVER_BYTES:
             raise ValueError(f"model discovery response exceeds {_MAX_DISCOVER_BYTES} bytes")
         data = json.loads(raw_bytes.decode("utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, HTTPException, json.JSONDecodeError) as exc:
         raise ValueError(f"model discovery failed: {exc}") from None
     rows = data.get("data", []) if isinstance(data, dict) else []
+    if not isinstance(rows, list):
+        return []
     models = []
     for row in rows:
         model_id = row.get("id") if isinstance(row, dict) else None
-        if model_id:
-            models.append(str(model_id))
+        if isinstance(model_id, str) and model_id.strip():
+            models.append(model_id)
     return models
 
 

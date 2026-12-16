@@ -10,11 +10,13 @@ import tempfile
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
+
+from .config import storage_flush_interval
 
 try:  # pragma: no cover - exercised on POSIX CI; fallback keeps Windows usable
     import fcntl
@@ -45,7 +47,8 @@ _MAX_SAMPLES = 1_000
 _MAX_INTEGER = 2**63 - 1
 _MAX_STATE_BYTES = 2_000_000
 _UNKNOWN_SCORE = 0.5
-_PATH_LOCKS: dict[str, threading.RLock] = {}
+# Hold a strong reference only in the operation using (or waiting for) a lock.
+_PATH_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
 _PATH_LOCKS_GUARD = threading.Lock()
 _LIVE_STORES: weakref.WeakSet[RouteHealthStore] = weakref.WeakSet()
 
@@ -53,7 +56,7 @@ _LIVE_STORES: weakref.WeakSet[RouteHealthStore] = weakref.WeakSet()
 def _reset_path_locks_after_fork() -> None:
     """Replace process-local locks whose owners may not exist in the child."""
     global _PATH_LOCKS, _PATH_LOCKS_GUARD
-    _PATH_LOCKS = {}
+    _PATH_LOCKS = weakref.WeakValueDictionary()
     _PATH_LOCKS_GUARD = threading.Lock()
     for store in tuple(_LIVE_STORES):
         store._after_fork_child()
@@ -138,6 +141,17 @@ class _SuccessUpdate:
     recorded_at: float
 
 
+_Transition = Callable[[dict[str, dict[str, Any]], float], tuple[HealthLease | None, bool]]
+
+
+@dataclass(frozen=True)
+class _DeferredTransition:
+    """Replay an interrupted failure/release with its original event time."""
+
+    apply: _Transition
+    recorded_at: float
+
+
 class RouteHealthStore:
     """Atomic, corruption-tolerant rolling health shared by CLI/proxy processes.
 
@@ -172,39 +186,40 @@ class RouteHealthStore:
         self.half_open_lease = max(1.0, float(half_open_lease))
         self.alpha = max(0.0, min(1.0, float(alpha)))
         self.success_flush_every = max(1, int(success_flush_every))
-        self.success_flush_interval = max(0.001, float(success_flush_interval))
+        self.success_flush_interval = storage_flush_interval(success_flush_interval)
         self._thread_lock = threading.RLock()
         self._fallback: dict[str, dict[str, Any]] = {}
-        self._pending_successes: list[_SuccessUpdate] = []
+        self._pending_updates: list[_SuccessUpdate | _DeferredTransition] = []
         self._success_flush_timer: threading.Timer | None = None
         self._future_top_level: dict[str, Any] = {}
         self._quarantine_on_write = False
         _LIVE_STORES.add(self)
 
     def _after_fork_child(self) -> None:
-        """Drop parent-owned success samples and reset child-local locks."""
+        """Drop parent-owned updates and reset child-local locks."""
         self._thread_lock = threading.RLock()
-        self._pending_successes = []
+        self._pending_updates = []
         self._success_flush_timer = None
 
     def snapshot(self) -> dict[str, HealthRecord]:
-        """Return fresh non-stale records; unreadable/corrupt state behaves empty."""
+        """Return non-stale records, falling back to known state on I/O errors."""
         now = self._clock()
         with self._thread_lock:
             try:
                 with self._file_lock():
                     routes = self._load()
-                clean = self._bound(self._clean(routes, now))
+                clean = self._bound(self._clean(routes, now), now)
                 self._fallback = clean
-                visible = {key: dict(row) for key, row in clean.items()}
-                self._apply_pending_successes(visible)
-                clean = self._bound(self._clean(visible, now))
+                if self._pending_updates:
+                    visible = {key: dict(row) for key, row in clean.items()}
+                    self._apply_pending_updates(visible)
+                    clean = self._bound(self._clean(visible, now), now)
             except OSError:
                 visible = {
                     key: dict(row) for key, row in self._fallback.items()
                 }
-                self._apply_pending_successes(visible)
-                clean = self._bound(self._clean(visible, now))
+                self._apply_pending_updates(visible)
+                clean = self._bound(self._clean(visible, now), now)
             return {key: _record(row) for key, row in clean.items()}
 
     def state(self, key: str) -> HealthRecord | None:
@@ -225,19 +240,25 @@ class RouteHealthStore:
             return max(0.0, row.open_until - now)
         return 0.0
 
-    def provider_cooldowns(self) -> dict[str, float]:
+    def provider_cooldowns(
+        self, *, snapshot: Mapping[str, HealthRecord] | None = None
+    ) -> dict[str, float]:
         """Provider-wide persistent circuit reset times, in seconds remaining."""
+        rows = self.snapshot() if snapshot is None else snapshot
         return {
             key[:-2]: self.reset_remaining(row)
-            for key, row in self.snapshot().items()
+            for key, row in rows.items()
             if key.endswith("/*") and row.state != "closed"
         }
 
-    def route_cooldowns(self) -> dict[str, float]:
+    def route_cooldowns(
+        self, *, snapshot: Mapping[str, HealthRecord] | None = None
+    ) -> dict[str, float]:
         """Per-model persistent circuit reset times, in seconds remaining."""
+        rows = self.snapshot() if snapshot is None else snapshot
         return {
             key: self.reset_remaining(row)
-            for key, row in self.snapshot().items()
+            for key, row in rows.items()
             if not key.endswith("/*") and row.state != "closed"
         }
 
@@ -259,7 +280,7 @@ class RouteHealthStore:
         return HealthLease(self._clock(), dict(lease.generations))
 
     def release_many(self, keys: Any, *, lease: HealthLease | None) -> None:
-        """Release a half-open probe after local saturation without poisoning it."""
+        """Release a half-open probe after local saturation or caller cancellation."""
         requested = tuple(dict.fromkeys(key for key in keys if _valid_key(key)))
         if not requested:
             return
@@ -275,7 +296,7 @@ class RouteHealthStore:
                     and _state(row.get("state")) == "half_open"
                     and _owns_transition(row, key, lease)
                 ):
-                    # No upstream attempt occurred, so neither heal nor poison
+                    # No conclusive result, so neither heal nor penalize
                     # the circuit. Expire the probe lease and let the next request
                     # acquire a fresh single half-open generation immediately.
                     row.update(
@@ -289,7 +310,7 @@ class RouteHealthStore:
                     dirty = True
             return None, dirty
 
-        self._update(mutate)
+        self._update(mutate, retry_on_error=True)
 
     def acquire_many(self, keys: Any) -> HealthLease | None:
         """Acquire circuits and return ownership for conditional result updates."""
@@ -330,7 +351,7 @@ class RouteHealthStore:
             }
             return HealthLease(now, generations), True
 
-        return cast(HealthLease | None, self._update(mutate))
+        return self._update(mutate)
 
     def record_success(
         self,
@@ -364,48 +385,41 @@ class RouteHealthStore:
                 for key in requested
                 if key in self._fallback
             )
-            if immediate:
-
-                def mutate(
-                    routes: dict[str, dict[str, Any]], now: float
-                ) -> tuple[None, bool]:
-                    self._apply_success(routes, event)
-                    return None, True
-
-                self._update(mutate)
-                return
-            self._pending_successes.append(event)
-            if len(self._pending_successes) >= self.success_flush_every:
+            # Immediate writes use the same pending overlay as batches. This
+            # preserves the event for retry if the local write is interrupted.
+            self._pending_updates.append(event)
+            if immediate or len(self._pending_updates) >= self.success_flush_every:
                 self._flush_pending_locked()
-            if self._pending_successes:
+            if self._pending_updates:
                 self._schedule_success_flush_locked()
 
     def flush(self) -> None:
-        """Persist ordinary closed-circuit success samples in one transaction."""
+        """Persist batched successes and any interrupted transitions in order."""
         with self._thread_lock:
             self._cancel_success_flush_locked()
             self._flush_pending_locked()
-            if self._pending_successes:
+            if self._pending_updates:
                 self._schedule_success_flush_locked()
 
     def _flush_pending_locked(self) -> None:
-        if not self._pending_successes:
+        if not self._pending_updates:
             return
 
-        def mutate(
-            routes: dict[str, dict[str, Any]], now: float
-        ) -> tuple[None, bool]:
-            return None, False
-
-        self._update(mutate)
+        self._update()
 
     def _schedule_success_flush_locked(self) -> None:
-        if not self._pending_successes or self._success_flush_timer is not None:
+        if not self._pending_updates or self._success_flush_timer is not None:
             return
         timer = threading.Timer(self.success_flush_interval, self.flush)
         timer.daemon = True
         self._success_flush_timer = timer
-        timer.start()
+        try:
+            timer.start()
+        except RuntimeError:
+            # The interpreter may be shutting down, or no thread may be available.
+            # Try once inline; a later explicit flush can still retry pending work.
+            self._success_flush_timer = None
+            self._flush_pending_locked()
 
     def _cancel_success_flush_locked(self) -> None:
         timer = self._success_flush_timer
@@ -413,9 +427,12 @@ class RouteHealthStore:
         if timer is not None:
             timer.cancel()
 
-    def _apply_pending_successes(self, routes: dict[str, dict[str, Any]]) -> None:
-        for event in self._pending_successes:
-            self._apply_success(routes, event)
+    def _apply_pending_updates(self, routes: dict[str, dict[str, Any]]) -> None:
+        for event in self._pending_updates:
+            if isinstance(event, _DeferredTransition):
+                event.apply(routes, event.recorded_at)
+            else:
+                self._apply_success(routes, event)
 
     def _apply_success(
         self, routes: dict[str, dict[str, Any]], event: _SuccessUpdate
@@ -554,11 +571,11 @@ class RouteHealthStore:
                 if owns_transition:
                     row["last_failure"] = now
                     row["failure_class"] = classification
-                row["updated_at"] = now
+                row["updated_at"] = max(_number(row.get("updated_at")) or 0.0, now)
                 dirty = dirty or update.counts_for_health or owns_transition
             return None, dirty
 
-        self._update(mutate)
+        self._update(mutate, retry_on_error=True)
 
     def routing_penalty(self, key: str) -> float:
         return score_record(self.state(key))
@@ -573,34 +590,60 @@ class RouteHealthStore:
             )
         )
 
-    def _update(self, mutator: Any) -> Any:
+    def _update(
+        self, mutator: _Transition | None = None, *, retry_on_error: bool = False,
+    ) -> HealthLease | None:
+        """Apply an atomic transition, or just persist staged updates."""
         now = self._clock()
         with self._thread_lock:
+            committed = False
             try:
                 with self._file_lock():
                     routes = self._clean(self._load(), now)
-                    had_pending = bool(self._pending_successes)
-                    self._apply_pending_successes(routes)
-                    result, dirty = mutator(routes, now)
-                    routes = self._bound(routes)
+                    # A write can fail after reading new samples from another
+                    # process. Preserve that base separately from the mutable
+                    # overlay so a subsequent read outage loses no observations.
+                    self._fallback = {
+                        key: dict(row) for key, row in self._bound(routes, now).items()
+                    }
+                    had_pending = bool(self._pending_updates)
+                    self._apply_pending_updates(routes)
+                    result, dirty = mutator(routes, now) if mutator else (None, False)
+                    routes = self._bound(routes, now)
                     if dirty or had_pending:
                         self._write(routes)
-                        self._pending_successes.clear()
+                        self._pending_updates.clear()
                         self._cancel_success_flush_locked()
-                self._fallback = routes
+                    self._fallback = routes
+                    committed = True
                 return result
             except (OSError, OverflowError, ValueError):
+                if committed:
+                    # Releasing the file lock failed after a completed write.
+                    return result
+                if mutator is None:
+                    # Only flushing: the pending overlay already holds every
+                    # event. No local transition or result needs computing.
+                    return None
+                if retry_on_error:
+                    # Outcomes must stay ordered with earlier successes and rebase
+                    # on any other writer's lease before changing circuit state.
+                    self._pending_updates.append(_DeferredTransition(mutator, now))
+                    self._schedule_success_flush_locked()
+                    return None
+                # Only acquisition needs an immediate result when storage fails.
                 # Keep fallback as the best-known durable/base state. Pending
-                # successes remain a separate overlay after a failed write; folding
+                # updates remain a separate overlay after a failed write; folding
                 # them into fallback here would count them again on every retry.
                 base = self._clean(
                     {key: dict(row) for key, row in self._fallback.items()}, now
                 )
                 routes = {key: dict(row) for key, row in base.items()}
-                self._apply_pending_successes(routes)
+                self._apply_pending_updates(routes)
                 result, _dirty = mutator(routes, now)
-                mutator(base, now)
-                self._fallback = self._bound(base)
+                if result is not None:
+                    mutator(base, now)
+                self._fallback = self._bound(base, now)
                 return result
 
     @contextmanager
@@ -640,7 +683,7 @@ class RouteHealthStore:
             if len(raw) > _MAX_STATE_BYTES:
                 self._quarantine_on_write = True
                 return {}
-            data = json.loads(raw.decode("utf-8"))
+            data = json.loads(raw.decode("utf-8-sig"))
         except FileNotFoundError:
             self._future_top_level = {}
             self._quarantine_on_write = False
@@ -650,7 +693,11 @@ class RouteHealthStore:
         except (ValueError, UnicodeError):
             self._quarantine_on_write = self.path.exists()
             return {}
-        if not isinstance(data, dict) or data.get("version") != _VERSION:
+        if (
+            not isinstance(data, dict)
+            or isinstance(data.get("version"), bool)
+            or data.get("version") != _VERSION
+        ):
             self._quarantine_on_write = True
             return {}
         routes = data.get("routes")
@@ -682,12 +729,20 @@ class RouteHealthStore:
             or _circuit_deadline(row) > now
         }
 
-    def _bound(self, routes: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def _bound(
+        self, routes: dict[str, dict[str, Any]], now: float
+    ) -> dict[str, dict[str, Any]]:
         if len(routes) <= self.max_entries:
             return routes
+        # Active service outages and recovery probes are live state, not
+        # history. Prefer them to ordinary samples when space is tight;
+        # retain the newest rows of each group within the same hard cap.
         newest = sorted(
             routes,
-            key=lambda key: _number(routes[key].get("updated_at")) or 0.0,
+            key=lambda key: (
+                _circuit_deadline(routes[key]) > now,
+                _number(routes[key].get("updated_at")) or 0.0,
+            ),
             reverse=True,
         )[: self.max_entries]
         return {key: routes[key] for key in newest}
@@ -722,13 +777,14 @@ class RouteHealthStore:
                 os.replace(self.path, corrupt)
             os.replace(temp_name, self.path)
             self._quarantine_on_write = False
-        finally:
+        except BaseException:
+            # Do not retry a published batch over an unnecessary unlink.
             if fd >= 0:
-                os.close(fd)
-            try:
+                with suppress(OSError):
+                    os.close(fd)
+            with suppress(OSError):
                 os.unlink(temp_name)
-            except FileNotFoundError:
-                pass
+            raise
 
 
 def _valid_key(value: object) -> bool:

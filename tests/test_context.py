@@ -41,6 +41,15 @@ def _ctx_error(message):
             (True, 4096),
         ),
         (413, "context window of 128,000 tokens exceeded", (True, 128000)),
+        (400, "context window limit: 8,192 tokens", (True, 8192)),
+        (400, "context window size is 512 tokens", (True, 512)),
+        (400, "maximum context length for this model is 4096 tokens", (True, 4096)),
+        (400, "maximum context length exceeded; requested 4096 tokens", (True, None)),
+        (413, "context window exceeded by 256 tokens", (True, None)),
+        (400, "context window too small: message contains 4,096 tokens", (True, None)),
+        (400, "context length exceeded", (True, None)),
+        (400, "context_length_exceeded", (True, None)),
+        (500, "context_length_exceeded", (False, None)),
         (400, "prompt is too long", (True, None)),
         (400, "Please reduce the length of the messages.", (True, None)),
         (400, "invalid 'temperature': must be <= 2", (False, None)),
@@ -402,3 +411,155 @@ def test_streamed_request_uses_a_larger_route_that_cannot_stream(path, payload):
     assert status == 200
     assert "from the big route" in body
     assert stream_calls == []  # the small route was skipped on its declared size
+
+
+def test_prior_assistant_metadata_estimate():
+    import json
+
+    text = "x" * 40
+    messages = [
+        {"role": "assistant", "content": None, "refusal": text},
+        {"role": "assistant", "content": [{"type": "refusal", "refusal": text}]},
+    ]
+    assert estimate_input_tokens(messages) == 20
+    call = {"name": "lookup", "arguments": json.dumps({"item": "a" * 80})}
+    legacy = {"role": "assistant", "content": None, "function_call": call}
+    assert estimate_input_tokens([legacy]) == len(json.dumps(call)) // 4
+
+
+def test_requested_size_is_not_learned_as_a_model_limit():
+    p = _provider("p", "p.test", Model("m"))
+    replies = iter([
+        (400, {"error": {"message": "maximum context length exceeded; requested 4096 tokens"}}),
+        (200, openai_body("fits")),
+    ])
+    post = make_post({"p.test": lambda *_: next(replies)})
+    pool = Pool([p], post=post)
+    messages = [{"role": "user", "content": "x" * 16384}]
+    with pytest.raises(ContextWindowExceeded):
+        pool.chat(messages, max_tokens=6144)
+    # Same prompt, smaller completion: no capacity was stated, so try it.
+    assert pool.chat(messages, max_tokens=64).text == "fits"
+    assert len(post.calls) == 2
+
+
+@pytest.mark.parametrize("mode", ["chat", "stream", "async"])
+@pytest.mark.parametrize("field", ["type", "code"])
+@pytest.mark.parametrize("status", [400, 413])
+def test_structured_context_overflow_survives_generic_description(mode, field, status):
+    import json
+
+    from freellmpool import AsyncPool
+
+    p = _provider("p", "p.test", Model("m"))
+    error = {"type": "invalid_request_error", "message": "This request does not fit."}
+    error[field] = "context_length_exceeded"
+    response = {"error": error}
+    post = make_post({"p.test": (status, response)})
+
+    def stream_post(*_):
+        return status, iter([json.dumps(response)])
+
+    pool = Pool([p], post=post, stream_post=stream_post)
+    messages = [{"role": "user", "content": "hi"}]
+
+    async def run():
+        async def apost(url, headers, body, timeout):
+            return post(url, headers, body, timeout)
+
+        async with AsyncPool(pool, apost=apost) as client:
+            await client.achat(messages)
+
+    with pytest.raises(ContextWindowExceeded):
+        if mode == "stream":
+            next(pool.stream_chat(messages))
+        elif mode == "async":
+            asyncio.run(run())
+        else:
+            pool.chat(messages)
+    assert not pool._ctx_limits  # The code alone cannot tell us a window size.
+
+
+@pytest.mark.parametrize("kind", ["tools", "history"])
+def test_context_counts_tool_characters_not_ascii_escapes(kind):
+    import json
+
+    def request(word):
+        messages = [{"role": "user", "content": "list"}]
+        if kind == "tools":
+            tool = {"type": "function", "function": {"name": "catalog", "description": word * 640}}
+            return messages, [tool]
+        args = json.dumps({"item": word * 640}, ensure_ascii=False)
+        call = {"type": "function", "id": "c", "function": {"name": "catalog", "arguments": args}}
+        messages.extend([
+            {"role": "assistant", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c", "content": "ok"},
+        ])
+        return messages, None
+
+    messages, tools = request("café")
+    post = make_post({})
+    pool = Pool([_provider("p", "p.test", Model("m", context=1024))], post=post)
+    assert pool.chat(messages, tools=tools, max_tokens=32).text == "ok"
+    assert estimate_input_tokens(messages, tools) == estimate_input_tokens(*request("cafe"))
+
+
+def test_tool_arguments_returned_as_objects_still_fit_the_followup():
+    def reply(url, headers, body):
+        if len(body["messages"]) == 1:
+            call = {"type": "function", "id": "c", "function": {
+                "name": "catalog", "arguments": {"item": "café" * 640},
+            }}
+            message = {"role": "assistant", "content": None, "tool_calls": [call]}
+            return 200, {"choices": [{"message": message, "finish_reason": "tool_calls"}]}
+        return 200, openai_body("done")
+
+    post = make_post({"p.test": reply})
+    pool = Pool([_provider("p", "p.test", Model("m", context=1024))], post=post)
+    messages = [{"role": "user", "content": "list"}]
+    tool = {"type": "function", "function": {"name": "catalog", "parameters": {"type": "object"}}}
+    first = pool.chat(messages, tools=[tool], max_tokens=32)
+    messages.extend([first.message, {"role": "tool", "tool_call_id": "c", "content": "ok"}])
+    assert pool.chat(messages, tools=[tool], max_tokens=32).text == "done"
+
+
+@pytest.mark.parametrize("mode", ["chat", "async", "stream"])
+@pytest.mark.parametrize("fits", [True, False])
+def test_provider_attempt_count_excludes_context_skips(mode, fits, quota):
+    from helpers import make_stream_post
+
+    from freellmpool.aio import AsyncPool
+
+    providers = [_provider("small", "small.test", Model("s", context=64))]
+    if fits:
+        providers.append(_provider("large", "large.test", Model("b", context=8192)))
+    post = make_post({})
+    stream = make_stream_post()
+    events = []
+    pool = Pool(
+        providers, env={}, quota=quota, post=post, stream_post=stream, on_event=events.append,
+    )
+    messages = [{"role": "user", "content": "hello"}]
+
+    def send():
+        if mode == "stream":
+            gen = pool.stream_chat(messages, max_tokens=128)
+            first = next(gen)
+            assert "".join(gen) == "ok"
+            return first["attempts"]
+        if mode == "async":
+            return asyncio.run(AsyncPool(pool).achat(messages, max_tokens=128)).attempts
+        return pool.chat(messages, max_tokens=128).attempts
+
+    if fits:
+        assert send() == 1
+    else:
+        with pytest.raises(ContextWindowExceeded) as exc:
+            send()
+        assert "small/s" in str(exc.value.attempts)
+    sent = len(post.calls) + len(stream.calls)
+    assert sent == int(fits)
+    assert sum(e["event"] == "context_skip" for e in events) == 1
+    assert [e["n"] for e in events if e["event"] == "attempt"] == list(range(1, sent + 1))
+    assert events[-1]["event"] == ("success" if fits else "exhausted")
+    assert events[-1]["attempts"] == sent

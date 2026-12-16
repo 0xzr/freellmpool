@@ -149,3 +149,78 @@ def test_live_responses_stream_reports_parallel_tool_calls(server, parallel):
     ]
     assert snapshots
     assert {snapshot["parallel_tool_calls"] for snapshot in snapshots} == {parallel}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages", "/v1/responses"])
+def test_invalid_tool_settings_do_not_turn_into_plain_chat(server, path, stream):
+    base, post, stream_post = server
+    request = {"model": "auto", "stream": stream, "max_tokens": 64}
+    if path == "/v1/responses":
+        request.update(input="hi")
+    else:
+        request.update(messages=[{"role": "user", "content": "hi"}])
+    cases = [{"tools": value} for value in (False, {}, "", 0)]
+    cases.extend({"tool_choice": value} for value in ("manual", {}, [], True, {"type": "manual"}))
+    if path == "/v1/messages":
+        cases.append({"tools": [CLIENT_TOOL], "tool_choice": {
+            "type": "auto", "disable_parallel_tool_use": "false",
+        }})
+    else:
+        for field, value in [
+            ("parameters", []), ("description", ["details"]), ("strict", "false"),
+        ]:
+            function = {"name": "lookup", field: value}
+            tool = {"type": "function"}
+            if path == "/v1/responses":
+                tool.update(function)
+            else:
+                tool["function"] = function
+            cases.append({"tools": [tool]})
+    bad = []
+    for fields in cases:
+        status, body = _post(base, path, {**request, **fields})
+        if status != 400 or "tool" not in json.loads(body)["error"]["message"]:
+            bad.append((fields, status))
+    assert bad == []
+    assert post.calls == [] and stream_post.calls == []
+
+
+@pytest.mark.parametrize("value", [None, []])
+def test_chat_still_accepts_explicitly_empty_tool_lists(server, value):
+    base, post, stream_post = server
+    status, body = _post(base, "/v1/chat/completions", {
+        "model": "auto", "messages": [{"role": "user", "content": "hi"}],
+        "tools": value, "tool_choice": "none",
+    })
+    assert status == 200, body
+    assert len(post.calls) == 1 and stream_post.calls == []
+    assert "tools" not in post.calls[0]["body"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("fields", [{}, {"tools": []}, {"tools": None}])
+def test_responses_accepts_own_empty_tool_settings(server, stream, fields):
+    base, post, stream_post = server
+    for choice in ("auto", "none"):
+        status, body = _post(base, "/v1/responses", {
+            "model": "auto", "input": "hi", "stream": stream, "tool_choice": choice, **fields,
+        })
+        assert status == 200, body
+        snapshots = [
+            json.loads(line[len("data: "):])["response"]
+            for line in body.splitlines()
+            if line.startswith("data: ") and '"response"' in line
+        ] if stream else [json.loads(body)]
+        assert snapshots
+        assert all(s["tools"] == [] and s["tool_choice"] == choice for s in snapshots)
+    calls = stream_post.calls if stream else post.calls
+    assert len(calls) == 2
+    assert all("tools" not in c["body"] and "tool_choice" not in c["body"] for c in calls)
+
+    for choice in ("required", {"type": "function", "name": "inventory"}):
+        status, body = _post(base, "/v1/responses", {
+            "model": "auto", "input": "hi", "stream": stream, "tool_choice": choice, **fields,
+        })
+        assert status == 400, body
+    assert len(post.calls) + len(stream_post.calls) == 2

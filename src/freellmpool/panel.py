@@ -8,20 +8,17 @@ non-fatal bonus.
 
 from __future__ import annotations
 
-import concurrent.futures as _cf
 import re
 import time
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
+from ._parallel import ordered_calls
 from .capability import normalize_model_name
-from .mode import (
-    declared_quota_exhausted,
-    declared_targets,
-    shared_allowance,
-    targets_with_declared_headroom,
-)
+from .config import provider_selection
+from .mode import declared_targets, shared_allowance
+from .models import incomplete_output_note, reply_usage, text_output_error
 from .router import Pool
 
 DEFAULT_PANEL_COUNT = 3
@@ -45,6 +42,13 @@ class PanelAnswer:
     latency_ms: int
     error: str | None = None
     cached: bool = False
+    usage: dict[str, int] = field(default_factory=dict, hash=False)
+    finish_reason: str | None = None
+
+    @property
+    def display_label(self) -> str:
+        note = incomplete_output_note(self.finish_reason)
+        return f"{self.label} · {note}" if note else self.label
 
     @property
     def ok(self) -> bool:
@@ -57,6 +61,14 @@ class PanelSynthesis:
     model: str | None
     text: str | None
     error: str | None = None
+    usage: dict[str, int] = field(default_factory=dict, hash=False)
+    finish_reason: str | None = None
+
+    @property
+    def display_label(self) -> str:
+        label = f"{self.provider_id}/{self.model}"
+        note = incomplete_output_note(self.finish_reason)
+        return f"{label} · {note}" if note else label
 
     @property
     def ok(self) -> bool:
@@ -76,6 +88,27 @@ class PanelResult:
     @property
     def successful_answers(self) -> tuple[PanelAnswer, ...]:
         return tuple(answer for answer in self.answers if answer.ok)
+
+    @property
+    def targets(self) -> tuple[tuple[str, str], ...]:
+        """Provider/model pairs for local cost reports, including synthesis."""
+        pairs = [(a.provider_id, a.model) for a in self.answers]
+        final = self.synthesis
+        if final and final.provider_id and final.model:
+            pairs.append((final.provider_id, final.model))
+        return tuple(dict.fromkeys(pairs))
+
+    @property
+    def usage(self) -> dict[str, int]:
+        """Sum reported tokens once per call, including optional synthesis."""
+        totals: dict[str, int] = {}
+        replies: tuple[PanelAnswer | PanelSynthesis, ...] = self.answers
+        if self.synthesis is not None:
+            replies = (*replies, self.synthesis)
+        for reply in replies:
+            for key, count in reply.usage.items():
+                totals[key] = totals.get(key, 0) + count
+        return totals
 
 
 def clamp_panel_count(value: object, default: int = DEFAULT_PANEL_COUNT) -> int:
@@ -99,6 +132,7 @@ def select_panel_targets(
     messages: list[dict[str, str]],
     *,
     n: object = DEFAULT_PANEL_COUNT,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
     routing: str | None = DEFAULT_ROUTING,
     model: str | None = None,
     providers: Iterable[str] | None = None,
@@ -125,13 +159,11 @@ def select_panel_targets(
         model=model,
         providers=providers,
         task=task,
+        max_tokens=max_tokens,
+        quota_snapshot=quota_snapshot,
+        keep_unfit=True,
     )
-    take = None
-    if quota_snapshot is not None:
-        if declared_quota_exhausted(candidates, quota_snapshot):
-            return []
-        candidates = targets_with_declared_headroom(candidates, quota_snapshot) or candidates
-        take = shared_allowance(quota_snapshot)
+    take = shared_allowance(quota_snapshot) if quota_snapshot is not None else None
     if not candidates:
         return []
 
@@ -190,25 +222,34 @@ def run_panel(
     model: str | None = None,
     providers: Iterable[str] | None = None,
     max_tokens: object = DEFAULT_MAX_TOKENS,
+    temperature: float = 0.0,
     timeout: float = DEFAULT_TIMEOUT,
     synthesize: bool = False,
     task: str | None = None,
     quota_snapshot: Mapping[str, int] | None = None,
+    before_dispatch: Callable[[int], None] | None = None,
 ) -> PanelResult:
     """Ask a small diverse panel; ``quota_snapshot`` turns on wise-mode spending
     (see :func:`select_panel_targets`), which also covers the synthesis call."""
+    # A string such as "false" is truthy but must not trigger an extra request.
+    if not isinstance(synthesize, bool):
+        raise ValueError("'synthesize' must be a boolean")
     requested_count = _int_or_default(n, DEFAULT_PANEL_COUNT)
     selected_count = clamp_panel_count(n)
     token_limit = clamp_max_tokens(max_tokens)
     truncated = requested_count != selected_count or _int_or_default(max_tokens, token_limit) != token_limit
     msgs = messages if messages is not None else messages_from_prompt(prompt, system)
+    # Both panel selection and the optional synthesis must see the same
+    # restrictions, even when the caller supplied a one-shot iterable.
+    allowed = provider_selection(providers)
     picks = select_panel_targets(
         pool,
         msgs,
         n=selected_count,
+        max_tokens=token_limit,
         routing=routing,
         model=model,
-        providers=providers,
+        providers=allowed,
         task=task,
         quota_snapshot=quota_snapshot,
     )
@@ -222,6 +263,11 @@ def run_panel(
             truncated=truncated,
         )
 
+    # A CLI can confirm the actual width after filtering but before any
+    # workers start. Do not rank twice: quota or health could change in between.
+    if before_dispatch is not None:
+        before_dispatch(len(picks))
+
     def ask_one(target: Any) -> PanelAnswer:
         started = time.monotonic()
         provider_id = target.provider.id
@@ -232,19 +278,24 @@ def run_panel(
                 model=model_name,
                 providers=[provider_id],
                 max_tokens=token_limit,
+                temperature=temperature,
                 timeout=timeout,
                 task=task,
             )
             latency_ms = round((time.monotonic() - started) * 1000)
             label = f"{reply.provider_id}/{reply.model}"
+            problem = text_output_error(reply)
             return PanelAnswer(
                 provider_id=reply.provider_id,
                 model=reply.model,
                 label=label,
                 family=model_family(reply.model),
-                text=reply.text,
+                text=None if problem else reply.text,
+                error=problem,
                 latency_ms=latency_ms,
                 cached=bool(getattr(reply, "cached", False)),
+                usage=reply_usage(reply),
+                finish_reason=getattr(reply, "finish_reason", None) if not problem else None,
             )
         except Exception as exc:  # noqa: BLE001 - one opinion failing must not abort the panel
             latency_ms = round((time.monotonic() - started) * 1000)
@@ -258,11 +309,14 @@ def run_panel(
                 error=f"{type(exc).__name__}: {exc}",
             )
 
-    with _cf.ThreadPoolExecutor(max_workers=min(_WORKERS, len(picks))) as ex:
-        answers = tuple(ex.map(ask_one, picks))
+    answers = tuple(ordered_calls(ask_one, picks, _WORKERS))
 
     synthesis = (
-        _synthesize(pool, prompt, answers, token_limit, timeout, wise=quota_snapshot is not None)
+        _synthesize(
+            pool, prompt, answers, token_limit, timeout, messages=msgs,
+            providers=allowed, model=model, temperature=temperature, task=task,
+            wise=quota_snapshot is not None,
+        )
         if synthesize
         else None
     )
@@ -287,12 +341,12 @@ def render_panel_markdown(result: PanelResult, *, title: str = "freellmpool pane
             lines.append(f"### {answer.label}  (failed)\n{answer.error}\n")
         else:
             tag = "cache" if answer.cached else f"{answer.latency_ms}ms"
-            lines.append(f"### {answer.label}  ({tag})\n{answer.text or ''}\n")
+            lines.append(f"### {answer.display_label}  ({tag})\n{answer.text or ''}\n")
     if result.synthesis is not None:
         if result.synthesis.error:
             lines.append(f"### synthesis (failed)\n{result.synthesis.error}")
         else:
-            label = f"{result.synthesis.provider_id}/{result.synthesis.model}"
+            label = result.synthesis.display_label
             lines.append(f"### synthesis - via {label}\n{result.synthesis.text or ''}")
     return "\n".join(lines).rstrip()
 
@@ -316,46 +370,62 @@ def _synthesize(
     max_tokens: int,
     timeout: float,
     *,
+    messages: list[dict[str, str]],
+    providers: list[str] | None,
+    model: str | None,
+    temperature: float,
+    task: str | None,
     wise: bool = False,
 ) -> PanelSynthesis | None:
     successful = [answer for answer in answers if answer.ok]
     if not successful:
         return None
-    blob = "\n\n".join(f"[{answer.label}]\n{answer.text}" for answer in successful)
+    blob = "\n\n".join(f"[{answer.display_label}]\n{answer.text}" for answer in successful)
     syn_prompt = (
         "Below are several models' answers to the same question. Synthesize the single "
         "best, correct, concise answer, resolving any disagreements.\n\n"
         f"Question: {prompt}\n\n{blob}"
     )
-    syn_messages = messages_from_prompt(syn_prompt)
-    model = None
-    providers = None
+    # Keep the system and conversation context without repeating the
+    # final user question already embedded in the synthesis request.
+    history = list(messages)
+    if history and history[-1].get("role") == "user" and history[-1].get("content") == prompt:
+        history.pop()
+    syn_messages = [*history, *messages_from_prompt(syn_prompt)]
     if wise:
         # Recheck: the panel itself has just spent declared quota.
-        targets = pool.rank_targets(syn_messages, routing="quality")
-        headroom = targets_with_declared_headroom(targets, pool.quota.snapshot())
-        if headroom:
-            model, providers = headroom[0].model, [headroom[0].provider.id]
-        elif declared_targets(targets):
+        targets = pool.rank_targets(
+            syn_messages, routing="quality", model=model, providers=providers, task=task,
+            max_tokens=max_tokens, quota_snapshot=pool.quota.snapshot(), keep_unfit=True,
+        )
+        if not targets:
             return PanelSynthesis(
                 provider_id=None,
                 model=None,
                 text=None,
                 error="skipped: declared local free quota is exhausted in wise mode",
             )
+        if declared_targets(targets):
+            model, providers = targets[0].model, [targets[0].provider.id]
     try:
         reply = pool.chat(
             syn_messages,
             model=model,
             providers=providers,
             routing="quality",
-            max_tokens=max(max_tokens, 1024),
+            max_tokens=max_tokens,
+            temperature=temperature,
+            task=task,
             timeout=timeout,
         )
+        problem = text_output_error(reply)
         return PanelSynthesis(
             provider_id=reply.provider_id,
             model=reply.model,
-            text=reply.text,
+            text=None if problem else reply.text,
+            error=problem,
+            usage=reply_usage(reply),
+            finish_reason=getattr(reply, "finish_reason", None) if not problem else None,
         )
     except Exception as exc:  # noqa: BLE001 - synthesis is a bonus, never fatal
         return PanelSynthesis(

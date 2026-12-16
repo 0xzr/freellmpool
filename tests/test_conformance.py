@@ -593,11 +593,7 @@ def test_router_tries_verified_targets_before_unverified(tmp_path):
     pool = Pool([alpha, beta], env={}, post=make_post({}), conformance=store)
     tools = [{"type": "function", "function": {"name": "answer", "parameters": {}}}]
 
-    ranked = pool._prefer_verified(
-        pool._order(pool._feature_targets(pool._all_targets(), {FEATURE_TOOLS}, exact_pin=False)),
-        {FEATURE_TOOLS},
-        exact_pin=False,
-    )
+    ranked = pool.rank_targets([{"role": "tool", "tool_call_id": "answer", "content": "42"}])
     assert ranked[0].provider.id == "beta"
     assert {t.provider.id for t in ranked} == {"alpha", "beta"}
     assert pool.chat([{"role": "user", "content": "x"}], tools=tools).provider_id == "beta"
@@ -1290,3 +1286,315 @@ def test_a_pool_reads_an_env_less_store_under_its_own_account(tmp_path):
     assert shared.env is None
     bound = ConformanceStore(path, env={"CLOUDFLARE_ACCOUNT_ID": "acct-1"})
     assert Pool([provider], env={}, conformance=bound).conformance is bound
+
+
+@pytest.mark.parametrize(
+    "historical",
+    [
+        {"role": "assistant", "content": "", "tool_calls": [{"type": "function"}]},
+        {"role": "tool", "tool_call_id": "sample", "content": "4"},
+        {"role": "assistant", "function_call": {"name": "size", "arguments": "{}"}},
+        {"role": "function", "name": "size", "content": "4"},
+    ],
+)
+def test_tool_history_and_visual_input_both_require_evidence(historical):
+    image = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "sample"}}]}
+    for messages in ([historical, image], [image, historical]):
+        assert required_features(iter(messages)) == frozenset({FEATURE_TOOLS, FEATURE_VISION})
+
+
+def test_router_carries_tool_requirements_into_follow_up_turns(tmp_path):
+    alpha, beta = _provider("alpha"), _provider("beta")
+    store = ConformanceStore(tmp_path / "conformance.json")
+    store.record(beta, "model-1", FEATURE_TOOLS, status=STATUS_PASS, classification="verified")
+    pool = Pool([alpha, beta], env={}, post=make_post({}), conformance=store)
+    messages = [
+        {"role": "user", "content": "What size?"},
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "sample", "type": "function", "function": {"name": "size", "arguments": "{}"},
+        }]},
+        {"role": "tool", "tool_call_id": "sample", "content": "4"},
+    ]
+    assert [t.provider.id for t in pool.rank_targets(messages)] == ["beta", "alpha"]
+    assert pool.chat(messages).provider_id == "beta"
+    store.record(alpha, "model-1", FEATURE_TOOLS, status=STATUS_UNSUPPORTED, classification="unsupported")
+    assert [t.provider.id for t in pool.rank_targets(messages)] == ["beta"]
+    assert pool.chat(messages, providers=["alpha"], model="model-1").provider_id == "alpha"
+
+
+def test_evidence_snapshot_reuses_reads_but_not_caller_mutations(tmp_path, monkeypatch):
+    provider = _provider("alpha")
+    path = tmp_path / "features.json"
+    store = ConformanceStore(path)
+    kwargs = {"status": STATUS_PASS, "classification": "verified"}
+    store.record(provider, "model-1", FEATURE_CHAT, **kwargs)
+    original_load = store._load
+    reads = []
+
+    def tracked(**options):
+        reads.append(options)
+        return original_load(**options)
+
+    monkeypatch.setattr(store, "_load", tracked)
+    first = store.snapshot()
+    first["targets"]["alpha/model-1"]["features"][FEATURE_CHAT]["status"] = "fail"
+    first["targets"].clear()
+    second = store.snapshot()
+    assert store.passes(provider, "model-1", [FEATURE_CHAT])
+    assert len(reads) == 1
+    assert second["targets"]["alpha/model-1"]["features"][FEATURE_CHAT]["status"] == STATUS_PASS
+
+    external = ConformanceStore(path)
+    external.record(provider, "model-1", FEATURE_TOOLS, **kwargs)
+    assert store.passes(provider, "model-1", [FEATURE_TOOLS])
+    path.unlink()
+    assert store.snapshot()["targets"] == {}
+
+
+def test_evidence_read_recovers_after_transient_failure_without_a_file_change(tmp_path, monkeypatch):
+    provider = _provider("alpha")
+    path = tmp_path / "features.json"
+    store = ConformanceStore(path)
+    store.record(provider, "model-1", FEATURE_CHAT, status=STATUS_PASS, classification="verified")
+    open_file = Path.open
+    attempts = 0
+
+    def flaky(file, mode="r", *args, **kwargs):
+        nonlocal attempts
+        if file == path and mode == "r":
+            attempts += 1
+            if attempts == 1:
+                raise OSError("temporarily unavailable")
+        return open_file(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", flaky)
+    assert not store.passes(provider, "model-1", [FEATURE_CHAT])
+    assert store.passes(provider, "model-1", [FEATURE_CHAT])
+
+
+def test_cli_records_a_target_in_one_atomic_save(tmp_path, monkeypatch):
+    from freellmpool import cli
+
+    provider = _provider("alpha")
+    store = ConformanceStore(tmp_path / "features.json")
+    save = store._save
+    saved = []
+
+    def tracked(state):
+        saved.append(state)
+        save(state)
+
+    def results(*args, **kwargs):
+        return {
+            f: {"status": STATUS_PASS, "classification": "verified"} for f in kwargs["features"]
+        }
+
+    monkeypatch.setattr(cli, "_runtime_catalog", lambda: [provider])
+    monkeypatch.setattr(cli, "_conformance_env", lambda catalog: {})
+    monkeypatch.setattr(cli, "ConformanceStore", lambda **kwargs: store)
+    monkeypatch.setattr(cli, "run_target_canaries", results)
+    monkeypatch.setattr(store, "_save", tracked)
+    for _ in range(2):
+        assert cli.main(["conformance", "run", "--features", "chat,tools,streaming"]) == 0
+    assert len(saved) == 2
+    evidence = store.evidence(provider, "model-1")
+    assert set(evidence) == {FEATURE_CHAT, FEATURE_TOOLS, FEATURE_STREAMING}
+    assert all(row["verification_count"] == 2 for row in evidence.values())
+
+
+def test_record_many_validates_every_result_before_mutating_the_store(tmp_path):
+    store = ConformanceStore(tmp_path / "features.json")
+    provider = _provider("alpha")
+    result = {"status": STATUS_PASS, "classification": "verified"}
+    store.record_many(provider, "model-1", {FEATURE_CHAT: result})
+    original = store.path.read_bytes()
+    with pytest.raises(ValueError, match="classification"):
+        store.record_many(
+            provider, "model-1",
+            {FEATURE_CHAT: result, FEATURE_TOOLS: {**result, "classification": ""}},
+        )
+    assert store.path.read_bytes() == original
+    assert store.evidence(provider, "model-1")[FEATURE_CHAT]["verification_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        '{"version":2,"targets":{}}', '{"version":true,"targets":{}}',
+        '{"version":1,"targets":', '{"version":1,"targets":[]}', '[]',
+    ],
+)
+def test_evidence_updates_preserve_future_and_interrupted_files(tmp_path, stored):
+    path = tmp_path / "conformance.json"
+    path.write_text(stored, encoding="utf-8")
+    store = ConformanceStore(path)
+    assert store.snapshot()["targets"] == {}
+    with pytest.raises(OSError):
+        store.record(
+            _provider("alpha"), "model-1", FEATURE_CHAT,
+            status=STATUS_PASS, classification="verified",
+        )
+    assert path.read_text(encoding="utf-8") == stored
+
+
+def test_cli_conformance_store_failure_stops_before_next_target(tmp_path, monkeypatch, capsys):
+    from freellmpool import cli
+
+    store = ConformanceStore(tmp_path / "conformance.json")
+    calls = []
+
+    def canned(provider, model, **kwargs):
+        calls.append(provider.id)
+        return {FEATURE_CHAT: {"status": STATUS_PASS, "classification": "verified"}}
+
+    def unavailable(state):
+        raise OSError("temporary write failure")
+
+    monkeypatch.setattr(cli, "_runtime_catalog", lambda: [_provider("alpha"), _provider("beta")])
+    monkeypatch.setattr(cli, "_conformance_env", lambda catalog: {})
+    monkeypatch.setattr(cli, "ConformanceStore", lambda **kwargs: store)
+    monkeypatch.setattr(cli, "run_target_canaries", canned)
+    monkeypatch.setattr(store, "_save", unavailable)
+    code = cli.main(["conformance", "run", "--features", "chat", "--json"])
+    assert code != 0
+    output = capsys.readouterr()
+    assert "evidence" in output.err
+    assert not output.out
+    assert calls == ["alpha"]
+
+
+def test_store_cannot_replace_an_over_budget_history(tmp_path, monkeypatch):
+    store = ConformanceStore(tmp_path / "history.json")
+    data = b'{"version": 1, "targets": {}}\n' + b' ' * 2048
+    store.path.write_bytes(data)
+    monkeypatch.setattr(conformance_module, "_MAX_BYTES", len(data) - 1)
+    with pytest.raises(OSError):
+        store.record(
+            _provider("alpha"), "model-1", FEATURE_CHAT,
+            status=STATUS_PASS, classification="verified",
+        )
+    assert store.path.read_bytes() == data
+
+
+def test_cli_skips_checks_when_existing_conformance_data_cannot_be_updated(
+    tmp_path, monkeypatch, capsys,
+):
+    from freellmpool import cli
+
+    path = tmp_path / "history.json"
+    previous = b'{"version":2,"targets":{"future":{}}}'
+    path.write_bytes(previous)
+    calls = []
+
+    def fake(provider, model, **kwargs):
+        calls.append(provider.id)
+        return {FEATURE_CHAT: {"status": STATUS_PASS, "classification": "verified"}}
+
+    monkeypatch.setattr(cli, "_runtime_catalog", lambda: [_provider("alpha")])
+    monkeypatch.setattr(
+        cli, "_conformance_env", lambda catalog: {"FREELLMPOOL_CONFORMANCE_FILE": str(path)},
+    )
+    monkeypatch.setattr(cli, "run_target_canaries", fake)
+    code = cli.main(["conformance", "run", "--features", "chat", "--json"])
+    output = capsys.readouterr()
+    assert calls == []
+    assert code != 0 and not output.out and "evidence" in output.err
+    assert path.read_bytes() == previous
+
+
+@pytest.mark.parametrize("mode", ["rank", "sync", "async", "stream"])
+def test_routing_uses_one_snapshot_and_one_lookup_per_candidate(tmp_path, monkeypatch, mode):
+    from helpers import make_stream_post
+
+    alpha, beta, gamma = (_provider(name) for name in ("alpha", "beta", "gamma"))
+    store = ConformanceStore(tmp_path / "conformance.json", env={})
+    for feature in (FEATURE_TOOLS, FEATURE_STREAMING):
+        store.record(beta, "model-1", feature, status=STATUS_PASS, classification="verified")
+        store.record(
+            gamma, "model-1", feature, status=STATUS_UNSUPPORTED, classification="unsupported"
+        )
+    post = make_post({})
+    pool = Pool(
+        [alpha, beta, gamma], env={}, quota=QuotaStore(tmp_path / "quota.json"),
+        conformance=store, post=post, stream_post=make_stream_post(),
+    )
+    reads = []
+    original_snapshot = store.snapshot
+    original_evidence = store.evidence
+
+    def snapshot():
+        reads.append("snapshot")
+        return original_snapshot()
+
+    def evidence(provider, model, *, snapshot):
+        reads.append(provider.id)
+        return original_evidence(provider, model, snapshot=snapshot)
+
+    async def apost(*args):
+        return post(*args)
+
+    monkeypatch.setattr(store, "snapshot", snapshot)
+    monkeypatch.setattr(store, "evidence", evidence)
+    messages = [{"role": "tool", "tool_call_id": "answer", "content": "42"}]
+    if mode == "rank":
+        assert [t.provider.id for t in pool.rank_targets(messages)] == ["beta", "alpha"]
+    elif mode == "sync":
+        assert pool.chat(messages).provider_id == "beta"
+    elif mode == "async":
+        assert asyncio.run(AsyncPool(pool, apost=apost).achat(messages)).provider_id == "beta"
+    else:
+        meta, *chunks = pool.stream_chat(messages)
+        assert meta["provider"] == "beta" and chunks == ["ok"]
+    assert reads == ["snapshot", "alpha", "beta", "gamma"]
+
+
+@pytest.mark.parametrize("feature", [FEATURE_JSON, FEATURE_JSON_SCHEMA])
+@pytest.mark.parametrize(
+    ("text", "classification"),
+    [
+        ('{"ok": 1}', "semantic_mismatch"),
+        ('{"ok": 1.0}', "semantic_mismatch"),
+        ('{"ok": true, "note": "ok"}', "semantic_mismatch"),
+        ('{"ok": true}', "verified"),
+    ],
+)
+def test_json_canary_requires_the_exact_boolean_object(feature, text, classification):
+    reply = Reply(text=text, provider_id="alpha", model="model-1", raw={})
+    assert validate_canary_result(feature, reply) == classification
+
+
+def test_utf8_signature_keeps_verification_history_readable_and_updatable(tmp_path):
+    path = tmp_path / "evidence.json"
+    p = _provider("alpha")
+    store = ConformanceStore(path)
+    store.record(p, "model-1", FEATURE_TOOLS, status=STATUS_PASS, classification="verified")
+    path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8-sig")
+    reopened = ConformanceStore(path)
+    assert reopened.evidence(p, "model-1")[FEATURE_TOOLS]["verification_count"] == 1
+    reopened.record(p, "model-1", FEATURE_TOOLS, status=STATUS_PASS, classification="verified")
+    assert ConformanceStore(path).evidence(p, "model-1")[FEATURE_TOOLS]["verification_count"] == 2
+
+
+def test_buffered_answer_uses_quota_but_is_not_streaming_evidence(tmp_path, monkeypatch):
+    import httpx
+
+    from freellmpool import client
+    from freellmpool.quota import QuotaStore
+
+    quota = QuotaStore(path=tmp_path / "usage.json")
+    provider = _provider("alpha")
+    sent = []
+
+    def reply(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json=openai_body("OK"))
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as transport:
+        monkeypatch.setattr(client, "_client", lambda: transport)
+        result = run_target_canaries(
+            provider, "model-1", env={}, features=(FEATURE_STREAMING,), quota=quota,
+        )
+
+    assert len(sent) == 1 and sent[0]["stream"] is True
+    assert quota.snapshot() == {"alpha::model-1": 1}
+    assert result[FEATURE_STREAMING] == {"status": "fail", "classification": "semantic_mismatch"}

@@ -10,6 +10,7 @@ import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import httpx
@@ -71,7 +72,15 @@ async def _bounded_json_get_async(
     *,
     timeout: float,
     max_bytes: int,
+    deadline: float,
 ) -> tuple[int, Any]:
+    # wait_for bounds awaits, not synchronous setup, immediately available
+    # chunks or JSON decoding. Do not start a late request or accept stale data.
+    def require_time() -> None:
+        if monotonic() >= deadline:
+            raise TimeoutError
+
+    require_time()
     async with httpx.AsyncClient(
         follow_redirects=False,
         timeout=httpx.Timeout(
@@ -83,14 +92,18 @@ async def _bounded_json_get_async(
         ),
         headers={"User-Agent": "freellmpool-catalog-sentinel/1"},
     ) as client:
+        require_time()
         async with client.stream("GET", url) as response:
+            require_time()
             chunks: list[bytes] = []
             size = 0
             async for chunk in response.aiter_bytes():
+                require_time()
                 size += len(chunk)
                 if size > max_bytes:
                     return response.status_code, None
                 chunks.append(chunk)
+            require_time()
             raw = b"".join(chunks)
             if not raw:
                 return response.status_code, None
@@ -106,17 +119,20 @@ def _bounded_json_get(
     timeout: float,
     max_bytes: int,
 ) -> tuple[int | None, Any]:
+    deadline = monotonic() + timeout
     try:
-        return asyncio.run(
+        result = asyncio.run(
             asyncio.wait_for(
                 _bounded_json_get_async(
                     url,
                     timeout=timeout,
                     max_bytes=max_bytes,
+                    deadline=deadline,
                 ),
                 timeout=timeout,
             )
         )
+        return result if monotonic() < deadline else (None, None)
     except (TimeoutError, httpx.HTTPError):
         return None, None
 

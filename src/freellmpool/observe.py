@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from typing import Any
 
 logger = logging.getLogger("freellmpool")
@@ -57,19 +58,23 @@ def configure_logging_from_env(env: Mapping[str, str] | None = None) -> bool:
 def emit(hook: EventHook | None, event: str, **fields: Any) -> None:
     """Log a structured event and, if present, pass it to the user hook.
 
-    Failures in the user hook are isolated — observability must never break a
+    Failures in logging and the user hook are isolated — observability must never break a
     completion. Log level is keyed off the event name.
     """
     payload = {"event": event, **fields}
     if logger.isEnabledFor(logging.DEBUG) or (
         event in ("error", "cooldown", "exhausted") and logger.isEnabledFor(logging.INFO)
     ):
-        _log(event, payload)
+        # A host-installed handler or filter can raise from Logger.log itself.
+        # Keep the structured event path independent of the logging destination.
+        with suppress(Exception):
+            _log(event, payload)
     if hook is not None:
         try:
             hook(payload)
         except Exception:  # noqa: BLE001 — a bad hook must not break routing
-            logger.debug("event hook raised", exc_info=True)
+            with suppress(Exception):
+                logger.debug("event hook raised", exc_info=True)
 
 
 def _log(event: str, payload: dict[str, Any]) -> None:

@@ -359,11 +359,17 @@ o `[settings] cache_ttl` sea positivo. Cuando se activa, las filas viven en
 SQLite con modo WAL y poda por TTL; `FREELLMPOOL_CACHE_MAX_ENTRIES` limita filas
 retenidas (predeterminado `10000`, usa `0` para desactivar poda por tamaño).
 
-Los contadores de cuota se escriben de inmediato por defecto. Procesos largos de
-proxy/MCP pueden reducir escrituras con `FREELLMPOOL_QUOTA_FLUSH_EVERY=N`, que
-agrupa hasta `N` solicitudes exitosas antes de volcar. Las rutas de apagado y
-`quota.snapshot()` vuelcan los conteos pendientes, así que dashboards y salidas
-de proceso ven totales actuales.
+Una respuesta en caché solo se reutiliza si el proveedor y el modelo siguen
+disponibles para esa solicitud. Si no se puede abrir la base de datos, el
+enrutamiento continúa sin caché. Usa `freellmpool doctor` para diagnosticar este
+problema o una duración no válida. El TTL y `cooldown_seconds` deben ser valores
+finitos y no negativos en segundos; en caso de error se usan 0 y 60, respectivamente.
+
+Por defecto, el pool guarda los contadores de cuota en lotes de hasta 32
+solicitudes o 1 segundo. Usa `FREELLMPOOL_QUOTA_FLUSH_EVERY=1` para guardar
+cada éxito de inmediato o ajusta `FREELLMPOOL_QUOTA_FLUSH_INTERVAL` (segundos).
+`quota.snapshot()` incluye los conteos pendientes sin forzar una escritura.
+`pool.flush()` y el cierre normal de Python guardan los lotes pendientes.
 
 ## Cómo funciona el enrutamiento
 

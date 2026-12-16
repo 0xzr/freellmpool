@@ -10,11 +10,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 
-from .config import configured_providers, effective_env, load_catalog
+from .config import effective_env, load_catalog, missing_provider_env
 from .key_inventory import KeyRecord, records_by_provider
-from .mode import provider_headroom_rows
+from .mode import ProviderHeadroom, provider_headroom_lookup
 from .models import Provider
-from .quota import QuotaStore
+from .plugins import with_registered_providers
+from .quota import QuotaStore, default_quota_path
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,7 @@ class ProviderCapacity:
     quota_hint: int
     inventory_count: int = 0
     expires_at: str | None = None
+    missing_env: tuple[str, ...] = ()
 
     @property
     def healthy(self) -> bool:
@@ -56,7 +58,7 @@ class CapacityReport:
         return self.healthy_count < self.target
 
     def checklist(self) -> list[ProviderCapacity]:
-        missing = [p for p in self.providers if p.status == "missing" and p.key_env]
+        missing = [p for p in self.providers if p.status == "missing" and (p.missing_env or p.key_env)]
         missing.sort(key=lambda p: (p.inventory_count, p.provider_id))
         return missing[: max(0, self.target - self.healthy_count)]
 
@@ -70,14 +72,14 @@ def build_capacity_report(
     inventory: list[KeyRecord] | None = None,
 ) -> CapacityReport:
     env = effective_env(env)
-    catalog = catalog or load_catalog()
-    quota = quota or QuotaStore()
+    if catalog is None:
+        catalog = with_registered_providers(load_catalog(env=env))
+    quota = quota if quota is not None else QuotaStore(path=default_quota_path(env))
     inventory = inventory or []
     inv = records_by_provider(inventory)
-    configured_ids = {p.id for p in configured_providers(catalog, env)}
-    snap = quota.snapshot()
+    headroom = provider_headroom_lookup(catalog, quota.snapshot())
     rows = [
-        _provider_capacity(provider, configured_ids, snap, inv.get(provider.id, []))
+        _provider_capacity(provider, env, headroom(provider), inv.get(provider.id, []))
         for provider in catalog
     ]
     rows.sort(key=_capacity_sort_key)
@@ -86,14 +88,13 @@ def build_capacity_report(
 
 def _provider_capacity(
     provider: Provider,
-    configured_ids: set[str],
-    snap: dict[str, int],
+    env: dict[str, str],
+    headroom: ProviderHeadroom,
     inventory: list[KeyRecord],
 ) -> ProviderCapacity:
-    configured = provider.id in configured_ids
+    configured = provider.is_configured(env)
+    missing = () if configured else missing_provider_env(provider, env)
     enabled_models = sum(1 for m in provider.models if m.enabled)
-    # A shared account cap counts once; independent model caps each keep their own.
-    headroom = provider_headroom_rows([provider], snap)[0]
     used_today = headroom.used
     quota_hint = headroom.limit
     expires_at = _soonest_expiry(inventory)
@@ -103,18 +104,13 @@ def _provider_capacity(
         reason = "no enabled models"
     elif not configured:
         status = "missing"
-        if provider.key_env:
-            reason = f"set {provider.key_env}"
-        elif provider.extra_env:
-            reason = "missing extra environment values"
-        else:
-            reason = "not configured"
+        reason = f"set {', '.join(missing)}" if missing else "not configured"
     elif headroom.remaining == 0:
         status = "exhausted"
         reason = "daily quota hint reached"
-    elif headroom.remaining is not None and headroom.remaining <= quota_hint * 0.2:
+    elif headroom.low_quota:
         status = "low_quota"
-        reason = "usage is above 80% of daily quota hint"
+        reason = "20% or less of model or shared daily quota remains"
     elif expires_at and _is_expired_or_today(expires_at):
         status = "invalid_key"
         reason = "inventory expiry date has passed or is today"
@@ -136,6 +132,7 @@ def _provider_capacity(
         quota_hint=quota_hint,
         inventory_count=len(inventory),
         expires_at=expires_at,
+        missing_env=missing,
     )
 
 

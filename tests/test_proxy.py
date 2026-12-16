@@ -552,7 +552,11 @@ const inventory = {{data: [{{id: 'alpha', status: 'ready', ready: true,
   ready_models: 2, enabled_models: 2, cooldown_remaining_s: 0,
   used_today: 45, daily_limit: 50, remaining: 5,
   models: [{{used_today: 30, daily_limit: 50, remaining: 5}},
-    {{used_today: 15, daily_limit: 50, remaining: 5}}]}}]}};
+    {{used_today: 15, daily_limit: 50, remaining: 5}}]}},
+  {{id: 'beta', status: 'cooldown', ready: false, enabled_models: 2,
+    ready_models: 0, cooldown_remaining_s: 4.3, remaining: 3}},
+  {{id: 'gamma', status: 'cooldown', ready: false, enabled_models: 1,
+    ready_models: 0, cooldown_remaining_s: 10, remaining: 0}}]}};
 const response = payload => ({{status: 200, ok: true, json: async () => payload}});
 const payloadFor = path => path.startsWith('/v1/status') ? status
   : path.startsWith('/v1/providers') ? inventory : {{}};
@@ -592,6 +596,10 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
     'all dashboard requests must use bearer auth');
   check(elements['provider-rows'].children[0].children.map(cell => cell.textContent).join('|')
     === 'alpha|ready|2/2|45 / 50|2/2 enabled models ready', 'capacity row missing');
+  check(elements['provider-rows'].children[1].children[4].textContent === 'cooldown; retry in 5s',
+    'round the inventory countdown up to the nearest second');
+  check(elements['provider-rows'].children[2].children[4].textContent === 'cooldown; daily quota exhausted',
+    'do not promise service when clearing the cooldown cannot restore quota');
   // Ready models are the inventory's ready_models; routing aliases are not counted.
   check(elements.models.textContent === '2', 'ready model count must come from the inventory');
   check(!calls.some(call => call.path.startsWith('/v1/models')), 'model list was fetched');
@@ -1021,7 +1029,8 @@ def test_streaming_sse(server):
     assert content == "ok"
 
 
-def test_streaming_counts_tokens(providers, env, quota):
+@pytest.mark.parametrize("options", [{}, {"response_format": {"type": "text"}}])
+def test_streaming_counts_tokens(providers, env, quota, options):
     """Streamed responses must accrue token usage (else estimated savings / tokens / tok/s never
     move for streaming clients like OpenCode). Tokens are estimated from the streamed
     text, so /status reflects the stream after it drains."""
@@ -1037,6 +1046,7 @@ def test_streaming_counts_tokens(providers, env, quota):
             data=json.dumps(
                 {
                     "model": "alpha/alpha-small",  # pin the openai-adapter provider
+                    **options,
                     "stream": True,
                     "messages": [{"role": "user", "content": "hello there"}],
                 }
@@ -1045,6 +1055,7 @@ def test_streaming_counts_tokens(providers, env, quota):
         )
         with urllib.request.urlopen(req) as resp:  # noqa: S310
             resp.read()  # drain the whole stream so end-of-stream accounting runs
+        assert len(stream.calls) == 1  # explicit plain text must not force buffered replay
         with urllib.request.urlopen(base + "/status") as resp:  # noqa: S310
             pool_stats = json.load(resp)["pool"]
         assert pool_stats["completion_tokens"] > 0  # streamed output is now counted
@@ -1787,6 +1798,14 @@ def _assert_responses_stream_accumulates(raw):
         kind = event["type"]
         if kind == "response.output_item.added":
             current["output"].append(event["item"])
+        elif kind == "response.function_call_arguments.delta":
+            item = current["output"][event["output_index"]]
+            assert item["id"] == event["item_id"]
+            item["arguments"] += event["delta"]
+        elif kind == "response.function_call_arguments.done":
+            item = current["output"][event["output_index"]]
+            assert item["id"] == event["item_id"]
+            assert item["arguments"] == event["arguments"]
         elif kind == "response.content_part.added":
             current["output"][event["output_index"]]["content"].append(event["part"])
         elif kind == "response.output_text.delta":
@@ -3082,3 +3101,713 @@ def test_new_id_each_turn_but_stable_within_a_stream(server, route):
     assert len(set(ids)) == 6
     if route == "responses":
         assert len(set(message_ids)) == 6
+
+
+@pytest.mark.parametrize("mode", ["plain", "buffered", "fallback", "unreported"])
+def test_chat_usage_opt_in_appends_a_single_empty_choices_event(providers, env, quota, mode):
+    sent = []
+    usage = {"prompt_tokens": 27, "completion_tokens": 15}
+    answer = '{"text":"sample"}' if mode == "buffered" else "sample"
+    post = make_post({"alpha.test": (200, {**openai_body(answer), "usage": usage})})
+
+    def stream_post(url, headers, body, timeout):
+        sent.append(body)
+        if mode == "fallback":
+            return 500, iter([])
+        lines = ['data: {"choices":[{"delta":{"content":"sample"}}]}']
+        if mode != "unreported":
+            lines.append('data: ' + json.dumps({"choices": [], "usage": usage}))
+        return 200, iter([*lines, "data: [DONE]"])
+
+    pool = Pool(providers[:1], env=env, quota=quota, post=post, stream_post=stream_post)
+    httpd, base = _serve(pool)
+    try:
+        body = {
+            "model": "alpha/alpha-small", "messages": [{"role": "user", "content": "Hi"}],
+            "stream": True, "stream_options": {"include_usage": True},
+        }
+        if mode == "buffered":
+            body["response_format"] = {"type": "json_object"}
+        req = urllib.request.Request(
+            base + "/v1/chat/completions", data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req) as response:  # noqa: S310 (local proxy)
+            raw = response.read().decode()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert raw.rstrip().endswith("data: [DONE]")
+    chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+    assert chunks[-1]["choices"] == []
+    assert all(c["choices"] and c["usage"] is None for c in chunks[:-1])
+    assert chunks[-2]["choices"][0]["finish_reason"] == "stop"
+    assert len({(c["id"], c["created"], c["model"]) for c in chunks}) == 1
+    if mode == "unreported":
+        assert chunks[-1]["x_freellmpool"]["usage_estimated"] is True
+        assert chunks[-1]["usage"]["completion_tokens"] == 1
+    else:
+        assert chunks[-1]["usage"] == {**usage, "total_tokens": 42}
+    if mode == "buffered":
+        assert not sent
+    else:
+        assert sent[0]["stream_options"] == {"include_usage": True}
+
+
+@pytest.mark.parametrize("route", ["responses", "messages"])
+def test_compatibility_streams_honor_late_usage(providers, env, quota, route):
+    def stream_post(*args):
+        return 200, iter([
+            'data: {"choices":[{"delta":{"content":"sample"}}]}',
+            'data: {"choices":[],"usage":{"prompt_tokens":27,"completion_tokens":15}}',
+            'data: [DONE]',
+        ])
+
+    pool = Pool(providers[:1], env=env, quota=quota, stream_post=stream_post)
+    httpd, base = _serve(pool)
+    try:
+        path = "/v1/" + route
+        req = urllib.request.Request(
+            base + path, data=json.dumps(_stream_request_body(path)).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req) as response:  # noqa: S310 (local proxy)
+            raw = response.read().decode()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    if route == "responses":
+        usage = _responses_stream_events(raw)[-1]["response"]["usage"]
+        assert usage["total_tokens"] == 42
+    else:
+        usage = next(p["usage"] for k, p in _sse_event_pairs(raw) if k == "message_delta")
+    assert (usage["input_tokens"], usage["output_tokens"]) == (27, 15)
+
+
+def test_messages_stream_does_not_retain_delivered_deltas(providers, env, quota):
+    import gc
+    import weakref
+
+    class Delta(str):
+        pass
+
+    refs = []
+
+    def deltas():
+        for _ in range(32):
+            part = Delta("abcd")
+            refs.append(weakref.ref(part))
+            yield part
+        gc.collect()
+        assert sum(ref() is not None for ref in refs) <= 2
+
+    pool = Pool(providers[:1], env=env, quota=quota)
+    handler = object.__new__(make_handler(pool))
+    handler._open_text_stream = lambda *args, **kwargs: (deltas(), {})
+    handler._send_event_stream_headers = lambda: None
+    counts = []
+
+    def capture(name, payload):
+        if name == "message_delta":
+            counts.append(payload["usage"]["output_tokens"])
+
+    handler._write_named_sse = capture
+    body = _stream_request_body("/v1/messages")
+    assert handler._stream_messages_text(
+        body, proxy_module.request_to_chat(body), "demo", deadline=pool._clock() + 5,
+    )
+    assert counts == [32]
+
+
+def test_proxy_preserves_typed_refusals_in_each_protocol(providers, env, quota):
+    text = "That edition is unavailable."
+    message = {"role": "assistant", "content": None, "refusal": text}
+    post = make_post({"beta.test": (200, {
+        "choices": [{"message": message, "finish_reason": "stop"}],
+    })})
+    requests = []
+
+    def stream_post(*args):
+        requests.append(args)
+        event = {"choices": [{"delta": {"refusal": text}, "finish_reason": "stop"}]}
+        return 200, iter(["data: " + json.dumps(event), "data: [DONE]"])
+
+    def stream(route, body):
+        req = urllib.request.Request(
+            base + route,
+            data=json.dumps({**body, "stream": True}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req) as response:  # noqa: S310
+            return response.read().decode()
+
+    pool = Pool(providers[1:2], env=env, quota=quota, post=post, stream_post=stream_post)
+    httpd, base = _serve(pool)
+    prompt = "Which editions are available?"
+    chat = {"model": "auto", "max_tokens": 32, "messages": [{"role": "user", "content": prompt}]}
+    responses = {"model": "auto", "input": prompt}
+    try:
+        _, result = _post_json(base + "/v1/chat/completions", chat)
+        assert result["choices"][0]["message"] == message
+        chunks = stream("/v1/chat/completions", chat).split("data: [DONE]")[0]
+        events = _responses_stream_events(chunks)
+        assert events[1]["choices"][0]["delta"] == {"refusal": text}
+
+        _, result = _post_json(base + "/v1/responses", responses)
+        part = {"type": "refusal", "refusal": text}
+        assert result["output"][0]["content"] == [part]
+        assert result["output_text"] == ""
+        events = _responses_stream_events(stream("/v1/responses", responses))
+        assert [e["delta"] for e in events if e["type"] == "response.refusal.delta"] == [text]
+        assert [e["refusal"] for e in events if e["type"] == "response.refusal.done"] == [text]
+        assert events[-1]["response"]["output"][0]["content"] == [part]
+
+        _, result = _post_json(base + "/v1/messages", chat)
+        assert result["stop_reason"] == "refusal"
+        events = _responses_stream_events(stream("/v1/messages", chat))
+        assert events[-2]["delta"]["stop_reason"] == "refusal"
+        assert len(post.calls) == 3 and len(requests) == 3
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_tokenmax_request_budget_is_applied_before_the_model_limit(providers, env, quota):
+    from dataclasses import replace
+
+    from freellmpool.models import Model
+
+    provider = replace(
+        providers[0], models=(Model("short", context=64), Model("long", context=4096)),
+    )
+    post = make_post({})
+    pool = Pool([provider], quota=quota, env=env, post=post)
+    httpd, base = _serve(pool)
+    try:
+        status, _ = _post_json(
+            base + "/tokenmax",
+            {"prompt": "compare", "max_models": 1, "max_completion_tokens": 100},
+        )
+        assert status == 200
+        assert [call["body"]["model"] for call in post.calls] == ["long"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("kind", ["json_schema", "json_object"])
+def test_responses_forwards_structured_output_and_reports_the_format(
+    providers, env, quota, kind, stream,
+):
+    fmt = {"type": kind}
+    expected = {"type": kind}
+    if kind == "json_schema":
+        schema = {
+            "name": "answer",
+            "description": "A number",
+            "schema": {
+                "type": "object", "properties": {"number": {"type": "integer"}},
+                "required": ["number"], "additionalProperties": False,
+            },
+            "strict": True,
+        }
+        fmt.update(schema)
+        expected["json_schema"] = schema
+    post = make_post({"alpha.test": (200, openai_body('{"number":42}'))})
+    pool = Pool(providers[:1], env=env, quota=quota, post=post)
+    httpd, base = _serve(pool)
+    try:
+        payload = {"input": "Give me a number", "text": {"format": fmt}, "stream": stream}
+        request = urllib.request.Request(
+            base + "/v1/responses", data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request) as response:  # noqa: S310 (local proxy)
+            raw = response.read().decode()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert len(post.calls) == 1
+    assert post.calls[0]["body"]["response_format"] == expected
+    if stream:
+        events = _assert_responses_stream_accumulates(raw)
+        assert events[0]["response"]["text"]["format"] == fmt
+        result = events[-1]["response"]
+    else:
+        result = json.loads(raw)
+    assert result["text"]["format"] == fmt
+    assert json.loads(result["output_text"]) == {"number": 42}
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+def test_responses_buffered_stream_only_marks_the_terminal_snapshot_incomplete(
+    providers, env, quota, reason,
+):
+    schema = {"name": "answer", "schema": {"type": "object"}, "strict": False}
+    chat_shape = {"type": "json_schema", "json_schema": schema}
+    upstream = openai_body("{}")
+    upstream["choices"][0]["finish_reason"] = reason
+    post = make_post({"alpha.test": (200, upstream)})
+    httpd, base = _serve(Pool(providers[:1], env=env, quota=quota, post=post))
+    try:
+        request = urllib.request.Request(
+            base + "/v1/responses",
+            data=json.dumps({
+                "input": "Return JSON", "stream": True, "response_format": chat_shape,
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request) as response:  # noqa: S310 (local proxy)
+            events = [
+                json.loads(line[6:]) for line in response.read().decode().splitlines()
+                if line.startswith("data: {")
+            ]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert len(post.calls) == 1
+    assert post.calls[0]["body"]["response_format"] == chat_shape
+    snapshots = [event["response"] for event in events if "response" in event]
+    assert [r["status"] for r in snapshots] == ["in_progress", "in_progress", "incomplete"]
+    assert all(r["incomplete_details"] is None for r in snapshots[:-1])
+    expected = "max_output_tokens" if reason == "length" else "content_filter"
+    assert snapshots[-1]["incomplete_details"] == {"reason": expected}
+    assert all(r["text"]["format"] == {"type": "json_schema", **schema} for r in snapshots)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "path,body",
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+        ("/v1/responses", {"input": "hi"}),
+    ],
+)
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("max_tokens", 0),
+        ("max_completion_tokens", -5),
+        ("max_output_tokens", 1.5),
+        ("max_tokens", True),
+        ("temperature", "nan"),
+        ("temperature", False),
+    ],
+)
+def test_invalid_openai_budget_never_dispatches(providers, env, quota, stream, path, body, field, value):
+    post = make_post({})
+    stream_post = make_stream_post({})
+    pool = Pool(providers[:1], quota=quota, env=env, post=post, stream_post=stream_post)
+    httpd, base = _serve(pool)
+    try:
+        payload = {**body, "model": "auto", "stream": stream, field: value}
+        req = urllib.request.Request(
+            base + path,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as raised:
+            with urllib.request.urlopen(req) as resp:  # noqa: S310
+                resp.read()
+        with raised.value as error:
+            assert error.code == 400
+            detail = json.load(error)["error"]
+            assert detail["type"] == "invalid_request_error"
+            assert field in detail["message"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert post.calls == stream_post.calls == []
+
+
+def test_openai_generation_defaults_and_legacy_numeric_strings(providers, env, quota):
+    post = make_post({})
+    pool = Pool(providers[:1], quota=quota, env=env, post=post)
+    httpd, base = _serve(pool)
+    try:
+        for fields in [
+            {"max_tokens": None, "max_completion_tokens": "22", "temperature": "0.25"},
+            {"max_output_tokens": 1.0, "temperature": None},
+            {},
+        ]:
+            assert _post_json(base + "/v1/responses", {"input": "hi", **fields})[0] == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert [(c["body"]["max_tokens"], c["body"]["temperature"]) for c in post.calls] == [
+        (22, 0.25), (1, 0.0), (1024, 0.0)
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("use_tools", [False, True])
+def test_responses_snapshots_describe_the_accepted_request(providers, env, quota, stream, use_tools):
+    call = {"id": "call_1", "type": "function", "function": {"name": "greet", "arguments": "{}"}}
+    tool_reply = {"choices": [{"message": {"content": None, "tool_calls": [call]}}]}
+    post = make_post({"alpha.test": (200, tool_reply)} if use_tools else {})
+    stream_post = make_stream_post({})
+    pool = Pool(providers[:1], quota=quota, env=env, post=post, stream_post=stream_post)
+    httpd, base = _serve(pool)
+    meta = {"trace": "local-demo"}
+    function = {"name": "greet", "parameters": {"type": "object"}, "strict": False}
+    payload = {
+        "input": "Hi", "instructions": "Reply briefly", "stream": stream,
+        "max_completion_tokens": "32", "temperature": "0.25", "metadata": meta,
+        "parallel_tool_calls": False,
+    }
+    if use_tools:
+        payload.update(
+            tools=[{"type": "function", "function": function}],
+            tool_choice={"type": "function", "function": {"name": "greet"}},
+        )
+    try:
+        req = urllib.request.Request(
+            base + "/v1/responses",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req) as response:  # noqa: S310 (local proxy)
+            if stream:
+                events = _responses_stream_events(response.read().decode())
+                snapshots = [event["response"] for event in events if "response" in event]
+            else:
+                snapshots = [json.load(response)]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert len(snapshots) == (3 if stream else 1)
+    for obj in snapshots:
+        assert obj["instructions"] == "Reply briefly"
+        assert obj["metadata"] == meta
+        assert obj["max_output_tokens"] == 32 and obj["temperature"] == 0.25
+        assert obj["parallel_tool_calls"] is False
+        assert obj["tools"] == ([{"type": "function", **function}] if use_tools else [])
+        assert obj["tool_choice"] == ({"type": "function", "name": "greet"} if use_tools else "auto")
+
+    calls = stream_post.calls if stream and not use_tools else post.calls
+    assert len(calls) == 1
+    body = calls[0]["body"]
+    assert "metadata" not in body
+    assert body["max_tokens"] == 32 and body["temperature"] == 0.25
+    assert body["messages"][0] == {"role": "system", "content": "Reply briefly"}
+
+
+@pytest.mark.parametrize("filename", ["Café du jour.wav", "東京 音声.wav", "ordinary.wav"])
+def test_transcription_preserves_httpx_upload_names(filename):
+    import httpx
+
+    audio = b"sample"
+    request = httpx.Request(
+        "POST", "https://audio.example.test/v1/audio/transcriptions",
+        files={"file": (filename, audio, "audio/wav")}, data={"language": "fr"},
+    )
+    form = proxy_module._parse_multipart_form(request.headers["Content-Type"], request.read())
+    assert form == {"file": (filename, audio), "language": "fr"}
+
+
+def test_transcription_keeps_legacy_latin1_upload_names():
+    filename = "Café.wav"
+    body = (
+        f'--sample\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+        '\r\naudio\r\n--sample--\r\n'
+    ).encode("latin-1")
+    parsed = proxy_module._parse_multipart_form("multipart/form-data; boundary=sample", body)
+    assert parsed["file"] == (filename, b"audio")
+
+
+@pytest.mark.parametrize(("flag", "calls"), [
+    ("false", 0), (1, 0), (False, 2), (True, 3),
+])
+def test_proxy_synthesis_requires_an_explicit_boolean(providers, env, quota, flag, calls):
+    post = make_post({})
+    pool = Pool(providers[:2], quota=quota, env=env, post=post)
+    httpd, base = _serve(pool)
+    try:
+        status = _expect_status(
+            base + "/freellmpool/battle",
+            {"prompt": "Compare two colors", "n": 2, "synthesize": flag},
+        )
+        assert len(post.calls) == calls
+        assert status == (200 if calls else 400)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses", "/v1/messages"])
+def test_nonboolean_stream_does_not_switch_protocol_or_dispatch(providers, env, quota, path):
+    post = make_post({})
+    stream_post = make_stream_post()
+    pool = Pool(providers[:1], quota=quota, env=env, post=post, stream_post=stream_post)
+    httpd, base = _serve(pool)
+    try:
+        body = {**_stream_request_body(path), "model": "auto"}
+        cases = [{"stream": val} for val in ("false", "true", 0, 1)]
+        if path == "/v1/chat/completions":
+            cases += [
+                {"stream_options": "usage"}, {"stream_options": {"include_usage": "false"}},
+            ]
+        statuses = [_expect_status(base + path, {**body, **case}) for case in cases]
+        assert statuses == [400] * len(cases)
+        assert post.calls == stream_post.calls == []
+        assert _expect_status(base + path, {**body, "stream": False}) == 200
+        assert _expect_status(base + path, {**body, "stream": True}) == 200
+        assert len(post.calls) == len(stream_post.calls) == 1
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.mark.parametrize("view", ["status", "readiness", "empty"])
+def test_proxy_views_use_one_consistent_health_snapshot(
+    view, monkeypatch, providers, env, quota, tmp_path
+):
+    from freellmpool.route_health import HealthRecord, RouteHealthStore
+
+    health = RouteHealthStore(path=tmp_path / "health.json", clock=lambda: 100.0)
+    pool = Pool([providers[1]], env=env, quota=quota, route_health=health)
+    blocked = HealthRecord(state="open", open_until=160.0, updated_at=90.0)
+    first = {"beta/*": blocked} if view == "status" else {}
+    if view == "readiness":
+        first["beta/beta-1"] = blocked
+    reads = []
+
+    def changing_snapshot():
+        reads.append(True)
+        if len(reads) == 1:
+            return first
+        # The only model was unavailable before the update, the whole
+        # provider is unavailable after it. Neither snapshot is ready.
+        return {"beta/*": blocked} if view == "readiness" else {}
+
+    monkeypatch.setattr(health, "snapshot", changing_snapshot)
+    if view == "status":
+        [row] = proxy_module._status_payload(pool, [])["providers"]
+        assert row["circuit_state"] == "open"
+        assert row["cooldown_remaining_s"] == 60.0
+    else:
+        [provider] = proxy_module._readiness_snapshot(pool).providers
+        assert provider.ready is (view == "empty")
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("endpoint", ["chat/completions", "responses", "messages", "embeddings"])
+def test_non_string_model_is_not_an_automatic_selection(providers, env, quota, endpoint):
+    post = make_post({})
+    stream_post = make_stream_post()
+    pool = Pool(
+        providers[:1], quota=quota, env=env, post=post, stream_post=stream_post,
+        embedders=providers[:1],
+    )
+    httpd, base = _serve(pool)
+    try:
+        path = "/v1/" + endpoint
+        body = {"input": "hello"} if endpoint == "embeddings" else _stream_request_body(path)
+        modes = (False,) if endpoint == "embeddings" else (False, True)
+        for stream in modes:
+            for value in (False, 0, [], {}, ["alpha"]):
+                request = {**body, "model": value, "stream": stream}
+                assert _expect_status(base + path, request) == 400
+        assert post.calls == stream_post.calls == []
+        if endpoint == "messages":
+            assert _expect_status(base + path, {**body, "stream": False, "model": None}) == 200
+            assert len(post.calls) == 1
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("field", ["refusal", "function_call"])
+def test_prior_assistant_metadata_replay(stream, field, providers, env, quota):
+    post = make_post({})
+    stream_post = make_stream_post()
+    pool = Pool(providers[:1], quota=quota, env=env, post=post, stream_post=stream_post)
+    messages = [{"role": "user", "content": "What color?"}]
+    if field == "function_call":
+        value = {"name": "get_color", "arguments": '{"item":"ocean"}'}
+        messages.append({"role": "assistant", "content": None, field: value})
+        messages.append({"role": "function", "name": "get_color", "content": "blue"})
+    else:
+        value = "I cannot see the object."
+        messages.append({"role": "assistant", "content": None, field: value})
+    messages.append({"role": "user", "content": "Thanks."})
+    httpd, base = _serve(pool)
+    try:
+        body = {"model": "auto", "stream": stream, "messages": messages}
+        assert _expect_status(base + "/v1/chat/completions", body) == 200
+        forwarded = (stream_post if stream else post).calls[0]["body"]["messages"]
+        assert forwarded[1][field] == value
+        assert forwarded[2:] == messages[2:]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_chat_choice_count_requires_one_result_before_dispatch(stream, providers, env, quota):
+    post = make_post({})
+    stream_post = make_stream_post()
+    pool = Pool(providers[:1], quota=quota, env=env, post=post, stream_post=stream_post)
+    httpd, base = _serve(pool)
+    url = base + "/v1/chat/completions"
+    body = {"model": "auto", "stream": stream, "messages": [{"role": "user", "content": "hi"}]}
+    try:
+        for count in (2, 0, -1, True, False, 1.5, "1"):
+            assert _expect_status(url, {**body, "n": count}) == 400
+        assert post.calls == stream_post.calls == []
+        for count in (1, None):
+            assert _expect_status(url, {**body, "n": count}) == 200
+        assert len((stream_post if stream else post).calls) == 2
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.mark.parametrize(
+    ("provider_id", "model_name"),
+    [("local", "日本語/要約モデル"), ("翻訳", "multilingual-v2"), ("local", "français")],
+)
+def test_proxy_returns_chat_for_international_catalog_names(provider_id, model_name, quota):
+    from freellmpool.models import Model, Provider
+
+    provider = Provider(
+        id=provider_id, label="Local text", adapter="openai", base_url="https://local.test",
+        models=(Model(model_name),), auth="none",
+    )
+    post = make_post({})
+    pool = Pool([provider], quota=quota, env={}, post=post)
+    httpd = serve(pool, host="127.0.0.1", port=0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        qualified = f"{provider_id}/{model_name}"
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{httpd.server_port}/v1/chat/completions",
+            data=json.dumps({
+                "model": qualified, "messages": [{"role": "user", "content": "Hello"}],
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as response:  # noqa: S310 - loopback
+            assert json.load(response)["model"] == qualified
+            assert urllib.parse.unquote(response.headers["X-Freellmpool-Provider"]) == provider_id
+            assert urllib.parse.unquote(response.headers["X-Freellmpool-Model"]) == model_name
+        assert [call["body"]["model"] for call in post.calls] == [model_name]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.mark.parametrize("route", ["chat/completions", "responses", "messages"])
+@pytest.mark.parametrize(
+    ("reported", "expected"),
+    [({}, (1, 1)), ({"completion_tokens": 0}, (1, 0)), ({"prompt_tokens": 7}, (7, 1))],
+)
+def test_short_stream_usage_matches_session_counts(providers, env, quota, route, reported, expected):
+    def stream_post(*args):
+        return 200, iter([
+            'data: {"choices":[{"delta":{"content":"OK"}}]}',
+            "data: " + json.dumps({"choices": [], "usage": reported}),
+            "data: [DONE]",
+        ])
+
+    pool = Pool(providers[:1], env=env, quota=quota, stream_post=stream_post)
+    httpd, base = _serve(pool)
+    try:
+        path = "/v1/" + route
+        body = {"model": "auto", "stream": True}
+        if route == "responses":
+            body["input"] = "Hi"
+        else:
+            body.update(messages=[{"role": "user", "content": "Hi"}], max_tokens=12)
+        if route == "chat/completions":
+            body["stream_options"] = {"include_usage": True}
+        req = urllib.request.Request(
+            base + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as response:  # noqa: S310 - loopback
+            raw = response.read().decode()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    if route == "chat/completions":
+        chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        usage = chunks[-1]["usage"]
+        assert (usage["prompt_tokens"], usage["completion_tokens"]) == expected
+    else:
+        if route == "responses":
+            result = _responses_stream_events(raw)[-1]["response"]
+            usage = result["usage"]
+            assert usage["total_tokens"] == sum(expected)
+            assert usage["input_tokens_details"] == {"cached_tokens": 0, "cache_write_tokens": 0}
+            assert usage["output_tokens_details"] == {"reasoning_tokens": 0}
+            assert result["x_freellmpool"]["usage_estimated"] is True
+        else:
+            usage = next(p["usage"] for k, p in _sse_event_pairs(raw) if k == "message_delta")
+        assert (usage.get("input_tokens"), usage["output_tokens"]) == expected
+    stats = pool.stats_snapshot()
+    assert (stats["prompt_tokens"], stats["completion_tokens"]) == expected
+
+
+@pytest.mark.parametrize("route", ["chat/completions", "responses"])
+@pytest.mark.parametrize("mode", ["direct", "buffered", "live"])
+def test_usage_details_survive_json_and_split_streams(providers, env, quota, route, mode):
+    first_usage = {"prompt_tokens": 18, "prompt_tokens_details": {"cached_tokens": 6}}
+    late_usage = {
+        "completion_tokens": 7,
+        "prompt_tokens_details": {"cache_write_tokens": 2, "text_tokens": 10, "other": 12},
+        "completion_tokens_details": {"reasoning_tokens": 4, "audio_tokens": 0, "text_tokens": -1},
+    }
+    full = {**first_usage, **late_usage}
+    full["prompt_tokens_details"] = {**late_usage["prompt_tokens_details"], "cached_tokens": 6}
+    answer = '{"color":"blue"}'
+    post = make_post({"alpha.test": (200, {**openai_body(answer), "usage": full})})
+
+    def stream_post(*args):
+        return 200, iter([
+            "data: " + json.dumps({"choices": [{"delta": {"content": answer}}], "usage": first_usage}),
+            "data: " + json.dumps({"choices": [], "usage": late_usage}),
+            "data: [DONE]",
+        ])
+
+    pool = Pool(providers[:1], env=env, quota=quota, post=post, stream_post=stream_post)
+    httpd, base = _serve(pool)
+    try:
+        path = "/v1/" + route
+        body = _stream_request_body(path)
+        body["model"] = "auto"
+        body["stream"] = mode != "direct"
+        if route == "chat/completions":
+            if body["stream"]:
+                body["stream_options"] = {"include_usage": True}
+            if mode == "buffered":
+                body["response_format"] = {"type": "json_object"}
+        elif mode == "buffered":
+            body["text"] = {"format": {"type": "json_object"}}
+        req = urllib.request.Request(
+            base + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req) as response:  # noqa: S310 (local proxy)
+            raw = response.read().decode()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert len(post.calls) == int(mode != "live")
+    if mode == "direct":
+        usage = json.loads(raw)["usage"]
+    elif route == "responses":
+        usage = _responses_stream_events(raw)[-1]["response"]["usage"]
+    else:
+        usage = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")][-1]["usage"]
+    assert usage["total_tokens"] == 25
+    if route == "responses":
+        assert usage["input_tokens_details"] == {"cached_tokens": 6, "cache_write_tokens": 2}
+        assert usage["output_tokens_details"] == {"reasoning_tokens": 4}
+    else:
+        assert usage["prompt_tokens_details"] == {"cached_tokens": 6, "cache_write_tokens": 2, "text_tokens": 10}
+        assert usage["completion_tokens_details"] == {"reasoning_tokens": 4, "audio_tokens": 0}
+    assert pool.stats_snapshot()["completion_tokens"] == 7

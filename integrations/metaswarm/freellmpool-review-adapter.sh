@@ -160,7 +160,8 @@ safe_invoke() {
   if command -v timeout >/dev/null 2>&1; then
     timeout "$timeout_secs" "$@" >"$stdout_file" 2>"$stderr_file" || exit_code=$?
   else
-    "$@" >"$stdout_file" 2>"$stderr_file" &
+    # Without an explicit redirect Bash gives background jobs /dev/null.
+    "$@" <&0 >"$stdout_file" 2>"$stderr_file" &
     local pid=$!
     local elapsed=0
     while kill -0 "$pid" 2>/dev/null; do
@@ -797,7 +798,7 @@ PROMPT_EOF
         --max-tokens "$MAX_TOKENS" \
         --timeout "$PROVIDER_TIMEOUT" \
         --system "$system_prompt" \
-        "$review_prompt" \
+        <"$review_prompt_file" \
       || exit_code=$?
   else
     safe_invoke "${XT_TIMEOUT:-$PROVIDER_TIMEOUT}" "$stdout_file" "$stderr_file" \
@@ -808,7 +809,7 @@ PROMPT_EOF
         --timeout "$PROVIDER_TIMEOUT" \
         --json \
         --system "$system_prompt" \
-        "$review_prompt" \
+        <"$review_prompt_file" \
       || exit_code=$?
   fi
 
