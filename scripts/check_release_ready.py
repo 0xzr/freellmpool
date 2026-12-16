@@ -295,7 +295,6 @@ PYPI_INSTALL_TIMEOUT_SECONDS = 600.0
 # older cached page (0.14.1 and 0.14.2 both failed with "from versions: ...
 # 0.14.1" right after the wait passed). That one answer is retried.
 PYPI_INSTALL_ATTEMPTS = 18
-_PIP_VERSION_MISSING = "No matching distribution found"
 PYPI_SIMPLE_URL = "https://pypi.org/simple/freellmpool/"
 
 
@@ -329,29 +328,50 @@ def wait_for_simple_index(version: str) -> None:
     )
 
 
+def _text(output: str | bytes | None) -> str:
+    if isinstance(output, bytes):
+        return output.decode("utf-8", errors="replace")
+    return output or ""
+
+
 def _pip_install(
     cmd: list[str], *, cwd: Path, timeout: float
 ) -> subprocess.CompletedProcess[str]:
     env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
-    return subprocess.run(
-        cmd, cwd=cwd, env=env, timeout=timeout, capture_output=True, text=True
-    )
+    try:
+        return subprocess.run(
+            cmd, cwd=cwd, env=env, timeout=timeout, capture_output=True, text=True
+        )
+    except subprocess.TimeoutExpired as exc:
+        # Show what pip said before it ran out of time.
+        sys.stderr.write(_text(exc.stdout) + _text(exc.stderr))
+        raise
 
 
 def install_from_pypi(py: Path, version: str, *, cwd: Path) -> None:
     """Install ``version`` from PyPI into ``py``'s environment.
 
-    A "No matching distribution found" answer means pip was served an index
-    page that does not list the upload yet, so it is retried. Any other
-    failure is real: pip's output is shown and the error raised at once.
+    "No matching distribution found for freellmpool==<version>" means pip was
+    served an index page that does not list the upload yet, so it is retried.
+    Any other failure, including a missing dependency, is real: pip's output is
+    shown and the error raised at once. All attempts share one
+    ``PYPI_INSTALL_TIMEOUT_SECONDS`` deadline.
     """
-    cmd = [str(py), "-m", "pip", "install", "--no-cache-dir", f"freellmpool=={version}"]
+    requirement = f"freellmpool=={version}"
+    cmd = [str(py), "-m", "pip", "install", "--no-cache-dir", requirement]
+    missing = f"No matching distribution found for {requirement}"
+    deadline = time.monotonic() + PYPI_INSTALL_TIMEOUT_SECONDS
     for attempt in range(1, PYPI_INSTALL_ATTEMPTS + 1):
-        result = _pip_install(cmd, cwd=cwd, timeout=PYPI_INSTALL_TIMEOUT_SECONDS)
+        remaining = max(1.0, deadline - time.monotonic())
+        result = _pip_install(cmd, cwd=cwd, timeout=remaining)
         if result.returncode == 0:
             return
         output = f"{result.stdout}{result.stderr}"
-        if _PIP_VERSION_MISSING not in output or attempt == PYPI_INSTALL_ATTEMPTS:
+        last = (
+            attempt == PYPI_INSTALL_ATTEMPTS
+            or time.monotonic() + PYPI_RETRY_SECONDS >= deadline
+        )
+        if missing not in output or last:
             sys.stderr.write(output)
             raise subprocess.CalledProcessError(
                 result.returncode, cmd, result.stdout, result.stderr

@@ -339,7 +339,8 @@ def test_pypi_smoke_waits_for_the_simple_index_to_list_a_fresh_upload(monkeypatc
 
     assert checks == ["0.14.0"] * 3
     assert sleeps == [release_ready.PYPI_RETRY_SECONDS] * 2
-    assert [timeout for _, timeout in installs] == [release_ready.PYPI_INSTALL_TIMEOUT_SECONDS]
+    [(_command, timeout)] = installs
+    assert 0 < timeout <= release_ready.PYPI_INSTALL_TIMEOUT_SECONDS
 
 
 def test_pypi_smoke_reports_an_install_failure_at_once(monkeypatch, capsys):
@@ -368,7 +369,7 @@ def test_pypi_smoke_retries_while_pip_is_served_a_stale_index(monkeypatch):
 
     assert checks == ["0.14.0"]
     assert len(installs) == 3
-    assert sleeps == [release_ready.PYPI_RETRY_SECONDS] * 2
+    assert sleeps == [10.0, 10.0]
 
 
 def test_pypi_smoke_gives_up_when_pip_never_sees_the_version(monkeypatch, capsys):
@@ -380,9 +381,73 @@ def test_pypi_smoke_gives_up_when_pip_never_sees_the_version(monkeypatch, capsys
     with pytest.raises(subprocess.CalledProcessError):
         release_ready.pypi_smoke("0.14.0")
 
-    assert len(installs) == release_ready.PYPI_INSTALL_ATTEMPTS
-    assert len(sleeps) == release_ready.PYPI_INSTALL_ATTEMPTS - 1
+    assert len(installs) == 18
+    assert len(sleeps) == 17
     assert "No matching distribution found" in capsys.readouterr().err
+
+
+def test_pypi_smoke_does_not_retry_a_missing_dependency(monkeypatch, capsys):
+    release_ready = _load_script("check_release_ready")
+    _, installs, sleeps = _scripted_pypi_smoke(monkeypatch, release_ready, missing_checks=0)
+    missing_dependency = "ERROR: No matching distribution found for httpx>=99\n"
+    monkeypatch.setattr(
+        release_ready,
+        "_pip_install",
+        lambda command, *, cwd, timeout: installs.append((command, timeout))
+        or subprocess.CompletedProcess(command, 1, "", missing_dependency),
+    )
+
+    with pytest.raises(subprocess.CalledProcessError):
+        release_ready.pypi_smoke("0.14.0")
+
+    assert len(installs) == 1
+    assert sleeps == []
+    assert "httpx>=99" in capsys.readouterr().err
+
+
+def test_pypi_smoke_retries_stop_at_one_shared_deadline(monkeypatch):
+    """Every attempt draws on one PYPI_INSTALL_TIMEOUT_SECONDS budget, and no
+    retry starts once the budget cannot cover the wait before it."""
+    release_ready = _load_script("check_release_ready")
+    _, installs, sleeps = _scripted_pypi_smoke(
+        monkeypatch, release_ready, missing_checks=0, stale_installs=999
+    )
+    now = [0.0]
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        now[0] = release_ready.PYPI_INSTALL_TIMEOUT_SECONDS - 5
+
+    monkeypatch.setattr(
+        release_ready, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=fake_sleep)
+    )
+
+    with pytest.raises(subprocess.CalledProcessError):
+        release_ready.install_from_pypi(Path("python"), "0.14.0", cwd=Path("."))
+
+    assert [timeout for _, timeout in installs] == [
+        release_ready.PYPI_INSTALL_TIMEOUT_SECONDS,
+        5,
+    ]
+    assert sleeps == [10.0]
+
+
+def test_pip_timeout_still_shows_what_pip_printed(monkeypatch, capsys):
+    release_ready = _load_script("check_release_ready")
+
+    def slow_run(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(
+            cmd, kwargs["timeout"], output=b"Collecting freellmpool==0.14.0\n", stderr=b"stalled\n"
+        )
+
+    monkeypatch.setattr(release_ready.subprocess, "run", slow_run)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        release_ready._pip_install(["pip"], cwd=Path("."), timeout=1.0)
+
+    err = capsys.readouterr().err
+    assert "Collecting freellmpool==0.14.0" in err
+    assert "stalled" in err
 
 
 def test_pypi_smoke_gives_up_when_the_index_never_lists_the_version(monkeypatch):
