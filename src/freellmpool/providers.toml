@@ -136,6 +136,10 @@ models = [
     # non-empty keyless completions, all within 2.1 s. It reasons, so the client
     # gives it the reasoning-token floor.
     { name = "z-ai/glm-5.3:free", rpd = 0 },
+    # New in the 2026-12-16 listing at $0 ("provided free of charge by Upstage"; the
+    # paid twin is upstage/solar-mini-4-5). Three sequential non-empty keyless
+    # completions on 2026-12-16, all within 0.9 s; a 24-token budget still answers.
+    { name = "upstage/solar-mini-4-5-free", rpd = 0 },
 ]
 
 # OpenCode Zen: keyless OpenAI-compatible gateway. Free promotional routes expire

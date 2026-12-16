@@ -10,8 +10,13 @@ All notable changes to this project are documented here. The format is based on
 - `z-ai/glm-5.3:free` on Kilo and OpenRouter joins automatic routing. On
   2026-12-15 both answered 429 "Provider returned error"; on 2026-12-16 each
   returned three sequential non-empty completions (slowest 2.1 s on Kilo, 2.6 s
-  on OpenRouter). The catalog now has 119 enabled chat routes (134 capability
-  routes).
+  on OpenRouter).
+- `upstage/solar-mini-4-5-free` (Solar Mini 4.5, 34B MoE with 3B active, 524K
+  context) on keyless Kilo joins automatic routing. The weekly catalog sentinel
+  flagged it in #172; Kilo lists it at $0, and it returned three sequential
+  non-empty completions on 2026-12-16 (slowest 0.9 s). The paid
+  `upstage/solar-mini-4-5` twin is not cataloged. The catalog now has 120
+  enabled chat routes (135 capability routes).
 
 ### Fixed
 - GLM-5 family models (`glm-5`, `glm-5.2`, `glm-5.3` and their gateway
