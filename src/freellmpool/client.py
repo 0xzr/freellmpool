@@ -15,6 +15,7 @@ router and adapters can be unit-tested without touching the network.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import random
 import re
@@ -267,6 +268,99 @@ _shared = None  # one pooled, keep-alive httpx.Client shared across calls/thread
 _shared_lock = threading.Lock()
 
 
+def _no_proxy_key(entry: str) -> str | None:
+    """The httpx mount pattern for one NO_PROXY entry, or None when httpx can't match it.
+
+    Follows httpx's own mapping, and also accepts the bracketed IPv6 forms
+    ("[::1]", "[::1]:8080") and the non-ASCII host names that httpx rejects.
+    """
+    import ipaddress
+
+    import httpx
+
+    def is_ip(text: str, version: int) -> bool:
+        try:
+            return ipaddress.ip_address(text.split("/")[0]).version == version
+        except ValueError:
+            return False
+
+    bracketed = re.fullmatch(r"\[([^\]]+)\](?::(\d+))?", entry)
+    if bracketed and is_ip(bracketed.group(1), 6):
+        host, port = bracketed.groups()
+        key = f"all://[{host}]" + (f":{port}" if port else "")
+    elif "://" in entry:
+        key = entry
+    elif is_ip(entry, 4):
+        key = f"all://{entry}"
+    elif is_ip(entry, 6):
+        key = f"all://[{entry}]"
+    elif entry.lower() == "localhost":
+        key = f"all://{entry}"
+    elif entry.isascii():
+        key = f"all://*{entry}"
+    else:
+        # httpx matches hosts in their Unicode form and can't put a wildcard in
+        # front of one, so a non-ASCII entry matches its exact host only.
+        key = f"all://{entry.lstrip('*.')}"
+    try:
+        httpx.URL(key)
+    except httpx.InvalidURL:
+        return None
+    return key
+
+
+def _environment_proxy_mounts(transport_cls: Any, limits: Any) -> dict[str, Any]:
+    """httpx's proxy routing from the environment, built from a normalized NO_PROXY."""
+    from urllib.request import getproxies
+
+    info = getproxies()
+    entries = [part.strip() for part in info.get("no", "").split(",") if part.strip()]
+    if "*" in entries:  # NO_PROXY=* turns every proxy off, as in httpx
+        return {}
+    mounts: dict[str, Any] = {}
+    for scheme in ("http", "https", "all"):
+        url = info.get(scheme)
+        if url:
+            proxy = url if "://" in url else f"http://{url}"
+            mounts[f"{scheme}://"] = transport_cls(proxy=proxy, limits=limits)
+    skipped = []
+    for entry in entries:
+        key = _no_proxy_key(entry)
+        if key is None:
+            skipped.append(entry)
+        else:
+            mounts[key] = None  # None routes the host to the direct transport
+    if skipped:
+        logging.getLogger("freellmpool").warning(
+            "ignoring NO_PROXY entries that httpx cannot match: %s", ", ".join(skipped)
+        )
+    return mounts
+
+
+def _http_client(client_cls: Any, transport_cls: Any, *, limits: Any, **options: Any) -> Any:
+    """Build an httpx client that survives NO_PROXY entries httpx can't parse.
+
+    httpx turns every NO_PROXY entry into a URL pattern while it builds a
+    client. A bracketed IPv6 address ("[::1]"), an IPv6 range or a non-ASCII
+    host name raises InvalidURL there, which made every provider call fail
+    before it was sent (#158). On that error the same proxy routing is built
+    here from a normalized NO_PROXY instead, and any entry that still can't
+    be matched is skipped and logged.
+    """
+    import httpx
+
+    try:
+        return client_cls(limits=limits, **options)
+    except httpx.InvalidURL:
+        pass
+    return client_cls(
+        transport=transport_cls(limits=limits),
+        mounts=_environment_proxy_mounts(transport_cls, limits),
+        limits=limits,
+        **options,
+    )
+
+
 def _client() -> Any:
     """A process-wide pooled httpx.Client. Reusing connections (keep-alive) avoids
     a TCP+TLS handshake on every request — a big win for repeated calls to the
@@ -279,7 +373,9 @@ def _client() -> Any:
 
                 import httpx
 
-                _shared = httpx.Client(
+                _shared = _http_client(
+                    httpx.Client,
+                    httpx.HTTPTransport,
                     headers={"User-Agent": _USER_AGENT},
                     limits=httpx.Limits(
                         max_keepalive_connections=20, max_connections=100, keepalive_expiry=30.0
