@@ -69,7 +69,7 @@ def test_demo_assets_are_well_formed_and_current():
     assert "TOKENMAXXING" in demo
     assert "--animation-duration: 8500ms" in demo
     assert "installed from current checkout" in demo.lower()
-    assert "24 cataloged providers, 119 enabled chat routes" in demo
+    assert "24 cataloged providers, 118 enabled chat routes" in demo
     assert "current checkout catalog" in demo.lower()
     assert "keyless start when available" in demo
     # The visible metrics, in card order; the <desc> text alone can hide a stale card.
@@ -78,7 +78,7 @@ def test_demo_assets_are_well_formed_and_current():
         for node in xml.dom.minidom.parseString(results).getElementsByTagName("text")
         if "metric" in node.getAttribute("class").split()
     ]
-    assert metrics == ["119", "24", "$0"]
+    assert metrics == ["118", "24", "$0"]
     assert "470 cataloged" in results
     assert "cataloged providers" in results
     assert "$0" in results

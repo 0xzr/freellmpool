@@ -17,7 +17,7 @@ counts, which track `main`.
 - Interfaces: CLI, Python library, OpenAI-compatible proxy, experimental
   Anthropic-compatible proxy path, and MCP server.
 - Audio: OpenAI-compatible speech-to-text through the transcription endpoint.
-- Catalog on `main`: 24 cataloged providers, 119 enabled chat routes, 470
+- Catalog on `main`: 24 cataloged providers, 118 enabled chat routes, 470
   cataloged chat models.
 - Strongest visual assets:
   - `assets/social-preview.png`

@@ -17,7 +17,7 @@ provider tiers behind one interface. It can run as a CLI, a Python library, a
 local OpenAI-compatible proxy, an experimental Anthropic-compatible proxy path,
 or an MCP server.
 
-The current packaged catalog has 24 cataloged providers, 119 enabled chat routes,
+The current packaged catalog has 24 cataloged providers, 118 enabled chat routes,
 and 470 cataloged chat models. It can produce a first reply without any API keys
 when a keyless provider is available, and users can add their own free-tier
 provider keys for more capacity.

@@ -18,6 +18,14 @@ All notable changes to this project are documented here. The format is based on
   updated (#178, #179).
 
 ### Fixed
+- Vercel AI Gateway's only automatic route, `poolside/laguna-s-2.1-free`, is
+  disabled: Vercel withdrew it (absent from the public listing since
+  2026-12-15, and its model endpoint answered 404 `model_not_found` in two
+  passes on 2026-12-16). A Vercel key now adds no automatic routes. The
+  documented `scripts/verify_vercel_gateway.py --public-only` check failed for
+  everyone (`invalid_model_listing`); it now reports `no_automatic_models`, and
+  the credentialed canary defaults to the first automatic catalog route instead
+  of a hard-coded id. The catalog now has 118 enabled chat routes.
 - A new mypy or ruff release can no longer fail every open pull request (and a
   release-evidence run) at once, as mypy 2.5.0 did on 2026-12-16. The `dev`
   extra pins both linters exactly, and Dependabot's weekly pip update proposes

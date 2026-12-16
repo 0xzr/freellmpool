@@ -2,7 +2,8 @@
 """Bounded, secret-safe acceptance checks for Vercel AI Gateway.
 
 Public pricing is checked for every automatic Vercel route before a credential
-is used. The default completion canary is an explicitly zero-priced route.
+is used. The default completion canary is the first automatic Vercel route in
+the packaged catalog; a priced route needs --attest-credit-spend.
 """
 
 from __future__ import annotations
@@ -34,7 +35,6 @@ from freellmpool.models import Provider  # type: ignore[import-untyped]  # noqa:
 
 BASE_URL = "https://ai-gateway.vercel.sh/v1"
 MODELS_URL = f"{BASE_URL}/models"
-DEFAULT_MODEL = "poolside/laguna-s-2.1-free"
 PACKAGED_CATALOG = SRC / "freellmpool" / "providers.toml"
 MAX_BODY_BYTES = 1_000_000
 TIMEOUT_SECONDS = 20.0
@@ -518,7 +518,7 @@ def verify(
     provider: Provider,
     *,
     api_key: str,
-    model: str = DEFAULT_MODEL,
+    model: str | None = None,
     attest_credit_spend: bool = False,
     fetch: FetchFn = _bounded_json_get,
     post: PostFn | None = None,
@@ -528,6 +528,9 @@ def verify(
     if not isinstance(api_key, str) or not api_key or len(api_key) > 8_192:
         raise VerificationError("auth_missing")
     public_catalog = audit_public_catalog(provider, fetch=fetch)
+    if model is None:
+        # audit_public_catalog fails closed when there is no automatic route.
+        model = str(public_catalog[0]["model"])
     selected = next((row for row in public_catalog if row["model"] == model), None)
     if selected is None:
         raise VerificationError("model_not_automatic")
@@ -615,7 +618,11 @@ def packaged_vercel_provider() -> Provider:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="automatic Vercel model to probe")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="automatic Vercel model to probe (default: the first automatic route in the catalog)",
+    )
     parser.add_argument(
         "--attest-credit-spend",
         action="store_true",

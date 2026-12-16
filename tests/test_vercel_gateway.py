@@ -483,6 +483,25 @@ def test_acceptance_runs_exactly_three_single_attempt_normal_client_calls():
     assert "OK" not in serialized
 
 
+def test_default_canary_is_the_first_automatic_catalog_route():
+    # The default once hard-coded a route Vercel later withdrew; it must follow
+    # the catalog instead.
+    provider = Provider(
+        id="vercel",
+        label="Vercel AI Gateway",
+        adapter="openai",
+        base_url="https://ai-gateway.vercel.sh/v1",
+        key_env="AI_GATEWAY_API_KEY",
+        models=(Model(AUTO_MODELS[0].name, rpd=0, enabled=False), *AUTO_MODELS[1:]),
+    )
+    post = _Post(AUTO_MODELS[1].name, provider="nvidia")
+
+    report = VERIFIER.verify(provider, api_key="secret", fetch=_fetcher(), post=post)
+
+    assert report["model"] == AUTO_MODELS[1].name
+    assert {call[2]["model"] for call in post.calls} == {AUTO_MODELS[1].name}
+
+
 def test_bounded_reader_rejects_oversized_response():
     class Response:
         headers = {}

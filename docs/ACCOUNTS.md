@@ -212,8 +212,10 @@ That's enough to start. Run `freellmpool ask "hello"`.
    caps: the request that crosses a limit may finish before later requests are
    rejected, so leave headroom below the included credit.
 
-   A configured key makes only the currently zero-priced
-   `poolside/laguna-s-2.1-free` route eligible for automatic routing. The priced
+   A configured key currently adds no automatic routes: Vercel withdrew the
+   zero-priced `poolside/laguna-s-2.1-free` route on 2026-12-16, and the
+   verifier below reports `no_automatic_models` until another zero-price route
+   is verified. The priced
    `deepseek/deepseek-v4-flash-0731` and unsuffixed
    `nvidia/nemotron-3.5-lightning` routes require explicit pins. The zero-price
    Ling and MiniMax candidates remain disabled pending provenance, completion,
@@ -230,8 +232,10 @@ That's enough to start. Run `freellmpool ask "hello"`.
    python3 scripts/verify_vercel_gateway.py --public-only
    ```
 
-   After Vercel has cleared any required customer verification, run the bounded
-   zero-price acceptance canary:
+   After Vercel has cleared any required customer verification, and once the
+   catalog has an automatic Vercel route again, run the bounded acceptance
+   canary. Until then both commands report `no_automatic_models`: the verifier
+   only accepts automatic routes, so there is nothing to verify.
 
    ```bash
    python3 scripts/verify_vercel_gateway.py
