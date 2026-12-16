@@ -679,6 +679,9 @@ def test_packaged_catalog_disables_withdrawn_vercel_laguna_free():
     row = vercel.model("poolside/laguna-s-2.1-free")
     assert row is not None and not row.enabled
     assert not [m.name for m in vercel.models if m.enabled and m.auto]
+    env_example = (Path(__file__).parent.parent / ".env.example").read_text(encoding="utf-8")
+    assert "No Vercel route is currently automatic" in env_example
+    assert "Only Poolside Laguna is currently zero-priced" not in env_example
 
 
 def test_packaged_catalog_adds_glm_5_3_free_after_three_clean_canaries():

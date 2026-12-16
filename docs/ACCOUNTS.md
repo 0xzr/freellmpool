@@ -232,8 +232,10 @@ That's enough to start. Run `freellmpool ask "hello"`.
    python3 scripts/verify_vercel_gateway.py --public-only
    ```
 
-   After Vercel has cleared any required customer verification, run the bounded
-   zero-price acceptance canary:
+   After Vercel has cleared any required customer verification, and once the
+   catalog has an automatic Vercel route again, run the bounded acceptance
+   canary. Until then both commands report `no_automatic_models`: the verifier
+   only accepts automatic routes, so there is nothing to verify.
 
    ```bash
    python3 scripts/verify_vercel_gateway.py
