@@ -521,6 +521,24 @@ def test_security_tooling_extra_is_complete_and_pinned():
     assert all(re.fullmatch(r"[a-z-]+==\d+(\.\d+)+", pin) for pin in extras["security"])
 
 
+def test_dev_linters_are_exactly_pinned_and_bumped_by_dependabot():
+    # A new mypy or ruff release can add checks that fail every open pull
+    # request at once (mypy 2.5.0 did on 2026-12-16). Exact pins keep the gate
+    # stable; Dependabot's weekly pip group proposes each bump in its own PR.
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    dev = pyproject["project"]["optional-dependencies"]["dev"]
+    linters = [pin for pin in dev if re.match(r"(mypy|ruff)\b", pin)]
+
+    assert len(linters) == 2, linters
+    assert all(re.fullmatch(r"(mypy|ruff)==\d+(\.\d+)+", pin) for pin in linters), linters
+
+    dependabot = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
+    pip = [u for u in dependabot["updates"] if u["package-ecosystem"] == "pip"]
+    assert len(pip) == 1
+    assert pip[0]["directory"] == "/"
+    assert pip[0]["schedule"]["interval"] == "weekly"
+
+
 def test_native_source_and_workflow_suppressions_are_rejected(tmp_path):
     source = tmp_path / "scripts" / "unsafe.py"
     source.parent.mkdir()
