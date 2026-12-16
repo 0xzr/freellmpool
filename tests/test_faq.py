@@ -16,7 +16,7 @@ def test_faq_lists_every_builtin_chat_provider():
 
     faq = (ROOT / "FAQ.md").read_text(encoding="utf-8")
 
-    assert len(providers) == 23
+    assert len(providers) == 24
     for provider in providers:
         assert f"`{provider['id']}`" in faq
 
@@ -69,11 +69,11 @@ def test_demo_assets_are_well_formed_and_current():
     assert "TOKENMAXXING" in demo
     assert "--animation-duration: 8500ms" in demo
     assert "installed from current checkout" in demo.lower()
-    assert "23 cataloged providers, 115 enabled chat routes" in demo
+    assert "24 cataloged providers, 119 enabled chat routes" in demo
     assert "current checkout catalog" in demo.lower()
     assert "keyless start when available" in demo
-    assert "115" in results
-    assert "463 cataloged" in results
+    assert "119" in results
+    assert "467 cataloged" in results
     assert "cataloged providers" in results
     assert "$0" in results
 

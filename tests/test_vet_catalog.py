@@ -54,6 +54,33 @@ def test_discovery_filters_paid_aggregator_routes(monkeypatch) -> None:
     assert vetter.list_live_models(_provider("opencode"), {}) == ["hy3-free"]
 
 
+def test_vaaya_discovery_keeps_only_free_suffix_routes(monkeypatch) -> None:
+    vetter = _load_vetter()
+    monkeypatch.setattr(
+        vetter,
+        "_http_get",
+        lambda url, headers: {
+            "data": [
+                {"id": "vaaya/free"},
+                {"id": "vaaya/best"},
+                {"id": "vendor/paid"},
+                {"id": "openai/gpt-oss-120b:free"},
+                {"id": "hexgrad/kokoro-82m:free"},
+                {"id": "openai/whisper-large-v3-turbo:free"},
+            ]
+        },
+    )
+
+    ids = vetter.list_live_models(_provider("vaaya"), {})
+
+    assert ids == [
+        "openai/gpt-oss-120b:free",
+        "hexgrad/kokoro-82m:free",
+        "openai/whisper-large-v3-turbo:free",
+    ]
+    assert [i for i in ids if vetter._looks_chat(i)] == ["openai/gpt-oss-120b:free"]
+
+
 def test_requesty_discovery_keeps_zero_priced_chat_routes(monkeypatch) -> None:
     vetter = _load_vetter()
     monkeypatch.setattr(

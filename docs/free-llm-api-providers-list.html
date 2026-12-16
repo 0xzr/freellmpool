@@ -29,7 +29,7 @@
 <p class="tag"><a href="https://0xzr.github.io/freellmpool/">freellmpool</a> › reference</p>
 <h1>Free LLM API providers (2026)</h1>
 
-<p class="lead"><strong>These 23 providers span recurring free tiers, finite trials, keyless
+<p class="lead"><strong>These 24 providers span recurring free tiers, finite trials, keyless
 endpoints, and explicit pin-only routes. Three need no API key at all, and LLM7 is key-optional. The table
 shows whether a key is required, roughly how many routes are enabled, and an access signal where known.
 Disabled or pending-canary routes are not automatic capacity. The catch with using several is that each has its own SDK and limits — the
@@ -49,6 +49,7 @@ routes remain visible for explicit decisions but are not all automatic free capa
 <tr data-provider="gemini"><td>Google Gemini</td><td>Yes (free)</td><td class=num>0</td><td>Free-tier models listed in AI Studio docs; routes disabled until probed</td></tr>
 <tr data-provider="openrouter"><td>OpenRouter</td><td>Yes (free)</td><td class=num>10</td><td>20 requests/min; 50/day, or 1,000/day after $10 of credit</td></tr>
 <tr data-provider="requesty"><td>Requesty</td><td>Yes (free)</td><td class=num>5</td><td>200 requests/day per account on zero-priced models; no card</td></tr>
+<tr data-provider="vaaya"><td>Vaaya</td><td>Yes (free)</td><td class=num>5</td><td>200K tokens/day and 30 requests/min per account on <code>:free</code> models, plus 30 min/day of Whisper; GitHub account 90+ days old; no card</td></tr>
 <tr data-provider="nvidia"><td>NVIDIA NIM</td><td>Yes (free)</td><td class=num>5</td><td>Account credits and model-specific rate limits</td></tr>
 <tr data-provider="cloudflare"><td>Cloudflare Workers AI</td><td>Yes (free)</td><td class=num>15</td><td>Daily Neuron allowance</td></tr>
 <tr data-provider="mistral"><td>Mistral</td><td>Yes (paid)</td><td class=num>0</td><td>Free mode has no API usage (402); routes disabled until pay-as-you-go credit</td></tr>
@@ -64,7 +65,7 @@ routes remain visible for explicit decisions but are not all automatic free capa
 <tr data-provider="siliconflow"><td>SiliconFlow</td><td>Yes (free)</td><td class=num>1</td><td>Fixed free-model limits; identity verification required</td></tr>
 </table>
 <p class="tag">* Enabled routes across chat, embeddings, and transcription in freellmpool's catalog
-(129 capability routes in total; 115 are chat routes); varies as tiers change.
+(134 capability routes in total; 119 are chat routes); varies as tiers change.
 ** Access signals are approximate and change without notice — always check the provider's current
 docs. freellmpool tracks your real per-day usage as you go.</p>
 
@@ -85,7 +86,7 @@ freellmpool providers                                         # see which tiers 
 <p>The catalog distinguishes recurring free tiers, finite trials, keyless endpoints, priced pins, and
 disabled candidates. OVHcloud and Kilo Gateway have enabled keyless routes; LLM7 accepts
 an optional key. Cerebras is finite-trial pin-only, while Pollinations, OpenCode Zen, Mistral, Gemini,
-SambaNova, and Morph currently have no enabled routes. Check each row and the dated activity audit instead of treating all 23 provider
+SambaNova, and Morph currently have no enabled routes. Check each row and the dated activity audit instead of treating all 24 provider
 groups as interchangeable free capacity.</p>
 <h3>What's the free LLM API with the highest limit?</h3>
 <p>There is no durable single winner: recurring allowances are model-, account-, and project-specific,

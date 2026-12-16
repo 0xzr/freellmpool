@@ -39,7 +39,7 @@ Features:
 - keyless start when default keyless routes are available; optional free-tier
   keys unlock more models and capacity
 
-The current packaged catalog has 23 cataloged providers, 115 enabled chat routes, and 463
+The current packaged catalog has 24 cataloged providers, 119 enabled chat routes, and 467
 cataloged chat models.
 
 The project is intentionally honest about limitations:

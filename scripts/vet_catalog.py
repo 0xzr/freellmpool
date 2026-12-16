@@ -60,6 +60,7 @@ _NON_CHAT_HINTS = (
     "audio",
     "voxtral",
     "orpheus",
+    "kokoro",
     "bark",
     "parler",
     "embed",
@@ -199,6 +200,10 @@ def list_live_models(provider: Provider, env: dict) -> list[str]:
         ids = [i for i in ids if i.endswith(":free") or i in free_aliases]
     elif provider.id == "opencode":
         ids = [i for i in ids if i.endswith("-free")]
+    elif provider.id == "vaaya":
+        # The same key reaches paid models; only `:free` ids are free. The
+        # `vaaya/free` alias is the same backend as gpt-oss-120b:free.
+        ids = [i for i in ids if i.endswith(":free")]
     elif provider.id == "requesty":
         ids = [
             m["id"]

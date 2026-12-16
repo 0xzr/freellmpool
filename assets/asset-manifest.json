@@ -10,16 +10,16 @@
   },
   "assets": {
     "demo": {
-      "svg_sha256": "35cd0a585a849d5e79cd489bddf65eb7d005dbe5e7d4ad29efce24d1e2f209c7",
-      "png_sha256": "acbf1f9e5001426447bec1cc9202212ada66507d0b6c2aec1a3a936b34064740"
+      "svg_sha256": "1cde744b674da83c5d28f9088a03763afc8c9e1613bab3173905e0c86613f1b4",
+      "png_sha256": "83fcdd09fe857953e18fd949b75a02ce9b65084cf0a68abf665938bfb6029c2f"
     },
     "social-preview": {
-      "svg_sha256": "a6f08a4cf4c1469bd58783376a1682f2acd4234a86eea1c191eb47bae8de6326",
-      "png_sha256": "fc58e264f94e8caf68a0bcef8c32b84d6a7251490843be99ba92c2803d9a1190"
+      "svg_sha256": "3d2969333b9021edc9e4328fff828bbf58f5b387ef69b40e910d7fcf5d2058b2",
+      "png_sha256": "5052af28bd9e4590a997c5365ac3d682a48cbdd659d7a0a793ec181b8e77a918"
     },
     "tokenmax-results": {
-      "svg_sha256": "e651242308a73f8574dfc36843fce3695356649f448edd0eb07a736739170ce4",
-      "png_sha256": "d369054841965b0c0659585d1b755bbb840d724818264f71ef5370840b79cd12"
+      "svg_sha256": "0a057bdb85d81153057d7caf93b81fa86566cf57efbf474cb8ca63199b5bd69f",
+      "png_sha256": "a91fad434d98373f82bc11237454e0629df8bcf958cabf26ac4884520bca9291"
     }
   }
 }

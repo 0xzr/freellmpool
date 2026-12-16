@@ -25,6 +25,7 @@ not encode data residency, this table says so instead of guessing.
 | `nvidia` | `https://integrate.api.nvidia.com/v1` | `NVIDIA_API_KEY` | NVIDIA describes worldwide services; endpoint region is not stated in the catalog. | Direct hosted NIM/API endpoint, not local NIM; prompts leave your machine. |
 | `openrouter` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | OpenRouter is a routing layer; downstream provider jurisdiction depends on the selected model route. | Extra aggregator hop; OpenRouter has privacy controls, but upstream provider logging can still matter. |
 | `requesty` | `https://router.requesty.ai/v1` | `REQUESTY_API_KEY` | Requesty is a routing layer; its free-models page says prompts and logs stay in Europe by default, while downstream jurisdiction depends on the selected model route. | Extra aggregator hop; requests appear in the Requesty dashboard, and the public model listing marks all four enabled NVIDIA routes as retained for 30 days and used for training (the Gemma route is retained for 30 days, not used for training; checked 2026-10-07). |
+| `vaaya` | `https://vaaya.ai/api/llm/v1` | `VAAYA_API_KEY` | Vaaya Inc. is a Delaware company; its privacy policy says data may be processed outside your country, and its free models are not available in mainland China. | Extra gateway hop; Vaaya's free-model page says prompts are never used to train models and the company that runs the free models does not keep them. The same key reaches paid models, so freellmpool catalogs only `:free` ids. |
 | `gemini` | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY` | Google API/project terms apply; catalog does not pin a region. | Direct Google Gemini API using your key; use Google Cloud controls/settings if you need them. |
 | `cloudflare` | `https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1` | `CLOUDFLARE_API_TOKEN` plus account id | Cloudflare's Workers AI docs say customer data is processed to provide the service; catalog does not pin a region. | Direct Cloudflare Workers AI endpoint scoped to your account. |
 | `mistral` | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` | Mistral AI publishes EU/GDPR-oriented privacy docs; catalog does not pin a region. | Direct Mistral API using your key; check Mistral's current API data controls. |
@@ -162,6 +163,8 @@ Provider policy links checked for this FAQ:
 - NVIDIA: <https://www.nvidia.com/en-us/about-nvidia/privacy-policy/>
 - OpenRouter: <https://openrouter.ai/docs/guides/privacy/provider-logging>,
   <https://openrouter.ai/docs/guides/features/zdr>
+- Vaaya: <https://vaaya.ai/privacy>, <https://vaaya.ai/terms#free-llm>,
+  <https://vaaya.ai/free-llm-api>
 - Google Gemini API: <https://ai.google.dev/gemini-api/terms>
 - Cloudflare Workers AI: <https://developers.cloudflare.com/workers-ai/platform/data-usage/>
 - Mistral AI: <https://docs.mistral.ai/admin/security-access/privacy>
