@@ -7,11 +7,11 @@ rate-limits you mid-run (exactly when long agent loops tend to die).
 
 ## Release status
 
-- **Latest release: 0.14.4.** GitHub and PyPI both provide 0.14.4, which adds
-  GLM-5.3 (Kilo and OpenRouter) and Solar Mini 4.5 (keyless Kilo) to automatic
-  routing and gives GLM-5 models reasoning-token headroom. 0.14.3 stopped a
-  request from waiting out one provider's Retry-After while another provider
-  could answer. It includes the Claude Code plugin, the
+- **Latest release: 0.14.5.** GitHub and PyPI both provide 0.14.5, a catalog
+  fix on 0.14.4: Hugging Face `c4ai-command-r-08-2024` and Vercel's withdrawn
+  zero-price Laguna route leave automatic routing. 0.14.4 added GLM-5.3 (Kilo
+  and OpenRouter) and Solar Mini 4.5 (keyless Kilo) to automatic routing and
+  gave GLM-5 models reasoning-token headroom. It includes the Claude Code plugin, the
   OpenCode v2 plugins, the Hermes profile,
   `freellmpool/spread` routing, public `/livez` and `/readyz`, authenticated
   `/v1/providers`, `/v1/models?ready=true`, and the 2026-12-15 provider refresh.

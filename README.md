@@ -23,12 +23,12 @@ enabled keyless route is available.
 
 ## Release and distribution status
 
-- **Latest release: 0.14.4.** The GitHub release and PyPI package are both
-  0.14.4, which adds three free routes to automatic routing (GLM-5.3 on Kilo
-  and OpenRouter, Solar Mini 4.5 on keyless Kilo) and gives GLM-5 models the
-  reasoning-token headroom they need to answer short requests. 0.14.3 stopped
-  a request from waiting out one provider's Retry-After while another provider
-  could answer. `pip install freellmpool` and
+- **Latest release: 0.14.5.** The GitHub release and PyPI package are both
+  0.14.5, a catalog fix on 0.14.4: two routes their providers withdrew leave
+  automatic routing (Hugging Face `c4ai-command-r-08-2024` and Vercel's
+  zero-price Laguna route), and the Vercel public check works again. 0.14.4
+  added GLM-5.3 (Kilo and OpenRouter) and Solar Mini 4.5 (keyless Kilo) to
+  automatic routing. `pip install freellmpool` and
   `uvx freellmpool` install the Claude Code plugin, the OpenCode v2 plugins,
   the Vaaya and Requesty providers, the keyless proxy's browser guard, MCP recipe path
   confinement, and the 2026-12-15 catalog refresh.
@@ -248,7 +248,7 @@ docker volume create freellmpool-data
 docker run --rm -p 127.0.0.1:8080:8080 \
   --volume freellmpool-data:/home/freellmpool/.config/freellmpool \
   --env GROQ_API_KEY \
-  ghcr.io/0xzr/freellmpool:0.14.4
+  ghcr.io/0xzr/freellmpool:0.14.5
 ```
 
 Omit `--env GROQ_API_KEY` if you want a credential-free start; the proxy can

@@ -29,7 +29,7 @@ def test_spanish_readme_tracks_current_launch_surface():
     assert "24 proveedores" in spanish
     assert "118 rutas de chat" in spanish
     assert "470 modelos de chat" in spanish
-    assert "Última versión: 0.14.4" in spanish
+    assert "Última versión: 0.14.5" in spanish
     assert "main contiene cambios aún no publicados" not in spanish
     assert "0.11.4" not in spanish
     assert "Estado de publicación en npm: pendiente" in spanish
