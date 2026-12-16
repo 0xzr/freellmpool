@@ -13,6 +13,7 @@ environment are returned by :func:`configured_providers`.
 
 from __future__ import annotations
 
+import codecs
 import copy
 import io
 import ipaddress
@@ -345,6 +346,9 @@ def _read_toml_cached(signature: tuple[Any, ...]) -> tuple[dict[str, Any], tuple
         return {}, None
     if not isinstance(content, bytes):
         return {}, ("config_unreadable", None, None)
+    # Some Windows editors sign UTF-8 files. Ignore only the leading
+    # signature, both for parsing and for syntax-error coordinates.
+    content = content.removeprefix(codecs.BOM_UTF8)
     try:
         data = tomllib.load(io.BytesIO(content))
         return (data if isinstance(data, dict) else {}), None

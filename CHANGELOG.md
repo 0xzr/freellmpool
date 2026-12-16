@@ -18,6 +18,11 @@ All notable changes to this project are documented here. The format is based on
   minutes for PyPI's install index to list a fresh upload, instead of failing
   in the short window after the upload appears in PyPI's JSON API. It then
   installs once, with a timeout, so a real install failure shows at once.
+- A `config.toml`, `keys.toml` or `providers.toml` saved with a UTF-8 BOM
+  (some Windows editors add one) is read normally. Before, settings, aliases
+  and the user catalog were silently ignored, and `keys add` and local-runtime
+  import refused the file. Files rewritten by freellmpool are saved without
+  the BOM. A real TOML syntax error is still reported at its own line (#161).
 
 ## [0.14.0] — 2026-12-15
 

@@ -81,3 +81,28 @@ def test_non_table_aliases_do_not_break_alias_discovery(tmp_path):
     path = tmp_path / "config.toml"
     path.write_text("aliases = 5\n", encoding="utf-8")
     assert "gpt-4o-mini" in known_aliases({"FREELLMPOOL_CONFIG_FILE": str(path)})
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_settings_aliases_and_custom_catalog_keep_utf8_editor_changes(tmp_path, encoding):
+    from freellmpool.config import config_diagnostics, resolve_alias
+
+    config = tmp_path / "config.toml"
+    catalog = tmp_path / "providers.toml"
+    env = {"FREELLMPOOL_CONFIG_FILE": str(config), "FREELLMPOOL_CONFIG": str(catalog)}
+    config.write_text(
+        '[aliases]\ndraft = "p/blue"\n[settings]\nlabel = "Café\ufeff"\n',
+        encoding=encoding, newline="\r\n",
+    )
+    catalog.write_text(_CATALOG.format(model="blue"), encoding=encoding, newline="\r\n")
+
+    assert resolve_alias("draft", env) == "p/blue"
+    assert "draft" in known_aliases(env)
+    assert load_config_file(env)["settings"]["label"] == "Café\ufeff"
+    assert not config_diagnostics(env)
+    assert [p.models[0].name for p in load_catalog(catalog) if p.id == "p"] == ["blue"]
+
+    # Keep the real syntax location instead of diagnosing the file signature.
+    config.write_text("[settings]\nvalue = ?\n", encoding=encoding)
+    error = config_diagnostics(env)[0]
+    assert error["code"] == "toml_syntax" and error["line"] == 2

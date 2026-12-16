@@ -1071,3 +1071,24 @@ def test_import_refuses_a_catalog_layout_it_cannot_append_to(tmp_path, existing)
     with pytest.raises(ValueError, match="refusing import"):
         import_runtime(runtime, path=path)
     assert path.read_text(encoding="utf-8") == existing
+
+
+def test_import_accepts_a_bom_signed_catalog(tmp_path):
+    from freellmpool.config import load_catalog
+
+    path = tmp_path / "providers.toml"
+    other = "[[provider]]\nid = 'other'\nadapter = 'openai'\nbase_url = 'https://example.com/v1'\n"
+    path.write_text(other, encoding="utf-8-sig")
+    runtime = LocalRuntime(
+        provider_id="local_lm_studio",
+        label="LM Studio",
+        base_url="http://127.0.0.1:1234/v1",
+        models=("qwen-local",),
+    )
+
+    import_runtime(runtime, path=path)
+
+    assert path.read_text(encoding="utf-8").startswith(other)
+    assert runtime.provider_id in {p.id for p in load_catalog(path)}
+    assert remove_runtime(runtime.provider_id, path=path) is True
+    assert path.read_text(encoding="utf-8").strip() == other.strip()
