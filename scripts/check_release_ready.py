@@ -291,6 +291,10 @@ def build_and_smoke(root: Path, *, version: str, dist_dir: Path | None = None) -
 PYPI_INDEX_ATTEMPTS = 12
 PYPI_RETRY_SECONDS = 10.0
 PYPI_INSTALL_TIMEOUT_SECONDS = 600.0
+# Even after the simple index lists a fresh upload, pip can still be served an
+# older cached page (0.14.1 and 0.14.2 both failed with "from versions: ...
+# 0.14.1" right after the wait passed). That one answer is retried.
+PYPI_INSTALL_ATTEMPTS = 18
 PYPI_SIMPLE_URL = "https://pypi.org/simple/freellmpool/"
 
 
@@ -324,6 +328,64 @@ def wait_for_simple_index(version: str) -> None:
     )
 
 
+def _text(output: str | bytes | None) -> str:
+    if isinstance(output, bytes):
+        return output.decode("utf-8", errors="replace")
+    return output or ""
+
+
+def _pip_install(
+    cmd: list[str], *, cwd: Path, timeout: float
+) -> subprocess.CompletedProcess[str]:
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    try:
+        # cmd is a fixed argument list run without a shell (venv python, pip,
+        # freellmpool==<the project's own version>).
+        return subprocess.run(  # nosemgrep
+            cmd, cwd=cwd, env=env, timeout=timeout, capture_output=True, text=True
+        )
+    except subprocess.TimeoutExpired as exc:
+        # Show what pip said before it ran out of time.
+        sys.stderr.write(_text(exc.stdout) + _text(exc.stderr))
+        raise
+
+
+def install_from_pypi(py: Path, version: str, *, cwd: Path) -> None:
+    """Install ``version`` from PyPI into ``py``'s environment.
+
+    "No matching distribution found for freellmpool==<version>" means pip was
+    served an index page that does not list the upload yet, so it is retried.
+    Any other failure, including a missing dependency, is real: pip's output is
+    shown and the error raised at once. All attempts share one
+    ``PYPI_INSTALL_TIMEOUT_SECONDS`` deadline.
+    """
+    requirement = f"freellmpool=={version}"
+    cmd = [str(py), "-m", "pip", "install", "--no-cache-dir", requirement]
+    missing = f"No matching distribution found for {requirement}"
+    deadline = time.monotonic() + PYPI_INSTALL_TIMEOUT_SECONDS
+    for attempt in range(1, PYPI_INSTALL_ATTEMPTS + 1):
+        remaining = max(1.0, deadline - time.monotonic())
+        result = _pip_install(cmd, cwd=cwd, timeout=remaining)
+        if result.returncode == 0:
+            return
+        output = f"{result.stdout}{result.stderr}"
+        last = (
+            attempt == PYPI_INSTALL_ATTEMPTS
+            or time.monotonic() + PYPI_RETRY_SECONDS >= deadline
+        )
+        if missing not in output or last:
+            sys.stderr.write(output)
+            raise subprocess.CalledProcessError(
+                result.returncode, cmd, result.stdout, result.stderr
+            )
+        print(
+            f"pip was served an index without freellmpool {version}; checking "
+            f"again in {PYPI_RETRY_SECONDS:g}s ({attempt}/{PYPI_INSTALL_ATTEMPTS})",
+            file=sys.stderr,
+        )
+        time.sleep(PYPI_RETRY_SECONDS)
+
+
 def pypi_smoke(version: str) -> None:
     wait_for_simple_index(version)
     with tempfile.TemporaryDirectory(prefix="flp-pypi-smoke-") as td:
@@ -332,12 +394,7 @@ def pypi_smoke(version: str) -> None:
         _run([sys.executable, "-m", "venv", str(venv)], cwd=root)
         py = venv / "bin" / "python"
         _run([str(py), "-m", "pip", "install", "--upgrade", "pip"], cwd=root)
-        # One install: once the index lists the version, any failure is real.
-        _run(
-            [str(py), "-m", "pip", "install", "--no-cache-dir", f"freellmpool=={version}"],
-            cwd=root,
-            timeout=PYPI_INSTALL_TIMEOUT_SECONDS,
-        )
+        install_from_pypi(py, version, cwd=root)
         _smoke_installed(venv, version)
 
 
