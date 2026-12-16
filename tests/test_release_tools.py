@@ -294,8 +294,17 @@ def test_wheel_smoke_checks_the_installed_wheel_not_the_checkout(tmp_path, monke
 
 
 
-def _scripted_pypi_smoke(monkeypatch, release_ready, *, missing_checks: int, install_fails=False):
-    """Run pypi_smoke with the index missing the version for ``missing_checks`` checks."""
+_PIP_MISSING = (
+    "ERROR: Could not find a version that satisfies the requirement freellmpool==0.14.0 "
+    "(from versions: 0.13.0)\nERROR: No matching distribution found for freellmpool==0.14.0\n"
+)
+
+
+def _scripted_pypi_smoke(
+    monkeypatch, release_ready, *, missing_checks: int, install_fails=False, stale_installs=0
+):
+    """Run pypi_smoke with the index missing the version for ``missing_checks``
+    checks and pip served a stale index for ``stale_installs`` installs."""
     checks: list[str] = []
     installs: list[tuple[list[str], float | None]] = []
     sleeps: list[float] = []
@@ -306,14 +315,17 @@ def _scripted_pypi_smoke(monkeypatch, release_ready, *, missing_checks: int, ins
             raise OSError("temporary network error")  # counts as "not listed yet"
         return len(checks) > missing_checks
 
-    def fake_run(command, *, cwd, timeout=None):
-        if "freellmpool==0.14.0" in command:
-            installs.append((command, timeout))
-            if install_fails:
-                raise subprocess.CalledProcessError(1, command)
+    def fake_pip_install(command, *, cwd, timeout):
+        installs.append((command, timeout))
+        if len(installs) <= stale_installs:
+            return subprocess.CompletedProcess(command, 1, "", _PIP_MISSING)
+        if install_fails:
+            return subprocess.CompletedProcess(command, 1, "", "ERROR: wheel is broken\n")
+        return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(release_ready, "_simple_index_lists", fake_lists)
-    monkeypatch.setattr(release_ready, "_run", fake_run)
+    monkeypatch.setattr(release_ready, "_run", lambda command, *, cwd, timeout=None: None)
+    monkeypatch.setattr(release_ready, "_pip_install", fake_pip_install)
     monkeypatch.setattr(release_ready, "_smoke_installed", lambda venv, version: None)
     monkeypatch.setattr(release_ready.time, "sleep", sleeps.append)
     return checks, installs, sleeps
@@ -330,7 +342,7 @@ def test_pypi_smoke_waits_for_the_simple_index_to_list_a_fresh_upload(monkeypatc
     assert [timeout for _, timeout in installs] == [release_ready.PYPI_INSTALL_TIMEOUT_SECONDS]
 
 
-def test_pypi_smoke_reports_an_install_failure_at_once(monkeypatch):
+def test_pypi_smoke_reports_an_install_failure_at_once(monkeypatch, capsys):
     release_ready = _load_script("check_release_ready")
     _, installs, sleeps = _scripted_pypi_smoke(
         monkeypatch, release_ready, missing_checks=0, install_fails=True
@@ -341,6 +353,36 @@ def test_pypi_smoke_reports_an_install_failure_at_once(monkeypatch):
 
     assert len(installs) == 1
     assert sleeps == []
+    assert "ERROR: wheel is broken" in capsys.readouterr().err
+
+
+def test_pypi_smoke_retries_while_pip_is_served_a_stale_index(monkeypatch):
+    """The simple index listed 0.14.2, then pip was served a page without it:
+    "No matching distribution found ... (from versions: ... 0.14.1)"."""
+    release_ready = _load_script("check_release_ready")
+    checks, installs, sleeps = _scripted_pypi_smoke(
+        monkeypatch, release_ready, missing_checks=0, stale_installs=2
+    )
+
+    release_ready.pypi_smoke("0.14.0")
+
+    assert checks == ["0.14.0"]
+    assert len(installs) == 3
+    assert sleeps == [release_ready.PYPI_RETRY_SECONDS] * 2
+
+
+def test_pypi_smoke_gives_up_when_pip_never_sees_the_version(monkeypatch, capsys):
+    release_ready = _load_script("check_release_ready")
+    _, installs, sleeps = _scripted_pypi_smoke(
+        monkeypatch, release_ready, missing_checks=0, stale_installs=999
+    )
+
+    with pytest.raises(subprocess.CalledProcessError):
+        release_ready.pypi_smoke("0.14.0")
+
+    assert len(installs) == release_ready.PYPI_INSTALL_ATTEMPTS
+    assert len(sleeps) == release_ready.PYPI_INSTALL_ATTEMPTS - 1
+    assert "No matching distribution found" in capsys.readouterr().err
 
 
 def test_pypi_smoke_gives_up_when_the_index_never_lists_the_version(monkeypatch):

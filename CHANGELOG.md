@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- The release check `check_release_ready.py --check-pypi` no longer fails
+  right after an upload when pip is served an older index page. Waiting for
+  the simple index was not enough: on 0.14.1 and 0.14.2 the index already
+  listed the new version, and pip still got a page without it ("No matching
+  distribution found"). That answer is now retried for up to three minutes;
+  any other install failure stops at once and prints pip's output.
+
 ## [0.14.2] — 2026-12-16
 
 Adds the Vaaya provider and fixes protocol canaries for reasoning models.
