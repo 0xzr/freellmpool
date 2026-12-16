@@ -7,8 +7,11 @@ rate-limits you mid-run (exactly when long agent loops tend to die).
 
 ## Release status
 
-- **Latest release: 0.14.0.** GitHub and PyPI both provide 0.14.0, including
-  the Claude Code plugin, the OpenCode v2 plugins, the Hermes profile,
+- **Latest release: 0.14.1.** GitHub and PyPI both provide 0.14.1, a bug-fix
+  release on 0.14.0: `NO_PROXY` entries httpx can't parse no longer break
+  every provider call, config files saved with a UTF-8 BOM are read, and each
+  proxy reply gets its own ID. It includes the Claude Code plugin, the
+  OpenCode v2 plugins, the Hermes profile,
   `freellmpool/spread` routing, public `/livez` and `/readyz`, authenticated
   `/v1/providers`, `/v1/models?ready=true`, and the 2026-12-15 provider refresh.
   Install it with `python -m pip install freellmpool`.

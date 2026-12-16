@@ -25,8 +25,11 @@ comparaciones.
 
 ## Estado de versión y distribución
 
-- **Última versión: 0.14.0.** La versión de GitHub y el paquete de PyPI son
-  0.14.0; incluyen el plugin de Claude Code, los plugins de OpenCode v2, el
+- **Última versión: 0.14.1.** La versión de GitHub y el paquete de PyPI son
+  0.14.1, una versión de correcciones sobre 0.14.0: las entradas de `NO_PROXY`
+  que httpx no entiende ya no rompen todas las llamadas, se leen los archivos
+  de configuración guardados con BOM UTF-8 y cada respuesta del proxy tiene su
+  propio ID. Se instala con `pip install freellmpool` e incluye el plugin de Claude Code, los plugins de OpenCode v2, el
   proveedor Requesty, la protección del proxy sin clave frente a sitios web,
   el confinamiento de rutas de las recetas MCP y la actualización del catálogo
   del 2026-12-15.
