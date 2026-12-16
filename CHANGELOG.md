@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- A `NO_PROXY` entry that httpx can't parse, such as a bracketed IPv6 address
+  (`[::1]`, `[::1]:8080`), an IPv6 range, or a non-ASCII host name, no longer
+  stops every provider call. httpx refused to build the HTTP client, so each
+  call failed before it was sent. Bracketed addresses and non-ASCII host names
+  now work as written. An entry httpx still can't match is skipped and named
+  in a warning. Working proxy settings are handled exactly as before. Spotted
+  by @ujjwalD16 while re-testing #155 (#158).
+- The release check `check_release_ready.py --check-pypi` waits up to two
+  minutes for PyPI's install index to list a fresh upload, instead of failing
+  in the short window after the upload appears in PyPI's JSON API.
+
 ## [0.14.0] — 2026-12-15
 
 Thank you to everyone who contributed to this release.
