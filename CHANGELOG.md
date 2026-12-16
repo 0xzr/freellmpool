@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- A new mypy or ruff release can no longer fail every open pull request (and a
+  release-evidence run) at once, as mypy 2.5.0 did on 2026-12-16. The `dev`
+  extra pins both linters exactly, and Dependabot's weekly pip update proposes
+  linter bumps in their own pull request, apart from other dependency updates.
+
 ## [0.14.4] — 2026-12-16
 
 Three free routes join automatic routing (GLM-5.3 on Kilo and OpenRouter,
