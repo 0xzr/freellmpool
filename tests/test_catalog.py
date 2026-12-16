@@ -470,3 +470,166 @@ def test_user_provider_writers_detect_existing_ids_from_parsed_records(tmp_path,
     assert [row["id"] for row in rows] == ["local"]
     if hasattr(os, "fchmod"):
         assert stat.S_IMODE(user_catalog.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (None, []),
+        ({"id": "not-a-list"}, []),
+        ([{"id": True}, {"id": "  "}, {"id": ["x"]}, {"id": "ok"}], ["ok"]),
+    ],
+)
+def test_discovery_ignores_missing_lists_and_non_model_ids(data, expected, monkeypatch):
+    import io
+
+    from freellmpool import catalog
+
+    def open_fixture(request, timeout):
+        return io.BytesIO(json.dumps({"data": data}).encode())
+
+    monkeypatch.setattr(catalog._NO_REDIRECT_OPENER, "open", open_fixture)
+    assert discover_openai_models("https://example.test/v1") == expected
+
+
+def test_incomplete_discovery_is_reported_as_unavailable(monkeypatch):
+    from http.client import IncompleteRead
+
+    from freellmpool import catalog
+
+    def interrupted(request, timeout):
+        raise IncompleteRead(b"")
+
+    monkeypatch.setattr(catalog._NO_REDIRECT_OPENER, "open", interrupted)
+    with pytest.raises(ValueError, match="model discovery failed"):
+        discover_openai_models("https://example.test/v1")
+
+
+@pytest.mark.parametrize("bom", [False, True])
+def test_catalog_sync_round_trips_compact_utf8_at_the_read_limit(tmp_path, monkeypatch, bom):
+    from io import BytesIO
+
+    from freellmpool import catalog
+
+    raw = '{"providers":[{"name":"Café","models":[{"id":"翻訳"}]}]}'.encode()
+    if bom:
+        raw = b"\xef\xbb\xbf" + raw
+    monkeypatch.setattr(catalog, "_MAX_CATALOG_BYTES", len(raw))
+    monkeypatch.setattr(catalog._NO_REDIRECT_OPENER, "open", lambda *a, **k: BytesIO(raw))
+    path = tmp_path / "catalog.json"
+    path.write_bytes(raw)
+    _, synced = sync_external_catalog(path=path)
+    assert synced[0].name == "Café"
+    assert synced[0].search_terms == ("翻訳",)
+    assert path.stat().st_size <= len(raw)
+    assert load_external_catalog(path) == synced
+
+
+@pytest.mark.parametrize("payload", [
+    b'{"message":"temporarily unavailable"}', b'{"providers":{}}',
+    b'{"providers":[{}]}', b'{"providers":[', OSError("offline"),
+])
+def test_failed_catalog_sync_preserves_previous_cache(payload, tmp_path, monkeypatch, capsys):
+    from io import BytesIO
+
+    from freellmpool import catalog, cli
+
+    path = tmp_path / "catalog.json"
+    previous = b'{"providers":[{"name":"Previous"}]}'
+    path.write_bytes(previous)
+    monkeypatch.setenv("FREELLMPOOL_EXTERNAL_CATALOG_PATH", str(path))
+
+    def fetch(*args, **kwargs):
+        if isinstance(payload, Exception):
+            raise payload
+        return BytesIO(payload)
+
+    monkeypatch.setattr(catalog._NO_REDIRECT_OPENER, "open", fetch)
+    assert cli.main(["catalog", "sync"]) != 0
+    output = capsys.readouterr()
+    assert "catalog sync" in output.err and "Synced" not in output.out
+    assert path.read_bytes() == previous
+
+
+def test_catalog_sync_replacement_failure_is_non_destructive(tmp_path, monkeypatch):
+    from io import BytesIO
+    from pathlib import Path
+
+    from freellmpool import catalog
+
+    path = tmp_path / "catalog.json"
+    previous = b'{"providers":[{"name":"Previous"}]}'
+    path.write_bytes(previous)
+    refreshed = b'{"providers":[{"name":"Current"}]}'
+    monkeypatch.setattr(catalog._NO_REDIRECT_OPENER, "open", lambda *a, **k: BytesIO(refreshed))
+
+    def interrupted(staged, destination):
+        assert staged.parent == destination.parent == tmp_path
+        assert load_external_catalog(staged)[0].name == "Current"
+        assert path.read_bytes() == previous
+        raise OSError("replacement interrupted")
+
+    monkeypatch.setattr(Path, "replace", interrupted)
+    with pytest.raises(OSError, match="replacement interrupted"):
+        sync_external_catalog(path=path)
+    assert path.read_bytes() == previous
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(("name", "url", "expected"), [
+    ("Example One", None, "example_one"),
+    ("First Demo", None, "example_one"),
+    ("GitHub Models", None, "github"),
+    ("First Demo", "https://second.test/v1/", "second"),
+    ("東京", None, "tokyo"),
+    ("北京", None, None),
+])
+def test_advisory_linking_handles_one_shot_iterables_and_full_names(name, url, expected):
+    from types import SimpleNamespace
+
+    rows = [
+        SimpleNamespace(id="example_one", label="First Demo", base_url="https://one.test"),
+        SimpleNamespace(id="second", label="First Demo", base_url="https://second.test/v1"),
+        SimpleNamespace(id="github", label="Code", base_url=None),
+        SimpleNamespace(id="tokyo", label="東京", base_url=None),
+    ]
+    item, = parse_external_catalog({"providers": [{"name": name, "baseUrl": url}]})
+    assert match_local_provider(item, rows) == expected
+    assert match_local_provider(item, iter(rows)) == expected
+
+
+def test_capacity_links_each_local_provider_once_and_preserves_external_order():
+    from types import SimpleNamespace
+
+    from freellmpool.catalog import partition_external_providers
+
+    rows = [SimpleNamespace(id="example", label="Example", base_url="https://one.test")]
+    items = parse_external_catalog({"providers": [
+        {"name": "Extra"}, {"name": "Example"},
+        {"name": "Alias", "baseUrl": "https://one.test/"}, {"name": "Other"},
+    ]})
+    linked, external = partition_external_providers(iter(items), iter(rows))
+    assert linked == {"example"}
+    assert [row.name for row in external] == ["Extra", "Other"]
+
+
+@pytest.mark.parametrize(("query", "provider", "matched"), [
+    ("Echo", "Echo", "Echo"),  # full provider over partial provider
+    ("Iris", "Iris", "Iris"),  # full provider over model with the same name
+    ("daisy", "Iris", "daisy"),  # full model over partial model
+    ("shared-iris", "Echo Plus", "shared-iris"),  # catalog order for genuine ties
+    ("super", "Echo Plus", "daisy-super"),  # retain model substring searches
+])
+def test_advisory_suggestion_prefers_full_names(query, provider, matched):
+    providers = parse_external_catalog({"providers": [
+        {"name": "Echo Plus", "models": [
+            {"id": "daisy-super", "rateLimit": "200 RPM"}, {"id": "Iris"}, {"id": "shared-iris"},
+        ]},
+        {"name": "Iris", "models": [{"id": "daisy", "rateLimit": "100 RPM"}, {"id": "shared-iris"}]},
+        {"name": "Echo"},
+    ]})
+    result = suggest_external_provider(query, providers)
+    assert result is not None
+    assert (result.provider.name, result.matched, result.distance, result.exact) == (
+        provider, matched, 0, True,
+    )

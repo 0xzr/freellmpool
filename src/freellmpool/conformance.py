@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import functools
 import hashlib
 import json
@@ -20,8 +21,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ._file_cache import file_revision
 from .errors import ProviderHTTPError
-from .models import Provider, Reply
+from .models import Provider, Reply, is_tool_message
 
 if TYPE_CHECKING:
     from .client import HTTPResult
@@ -152,11 +154,15 @@ def _clean_feature(value: object) -> dict[str, Any] | None:
 
 
 def _clean_state(value: object) -> dict[str, Any]:
-    if not isinstance(value, dict) or value.get("version") != _SCHEMA:
-        return _empty_state()
+    if (
+        not isinstance(value, dict)
+        or isinstance(value.get("version"), bool)
+        or value.get("version") != _SCHEMA
+    ):
+        raise ValueError("unsupported conformance file version")
     raw_targets = value.get("targets")
     if not isinstance(raw_targets, dict) or len(raw_targets) > _MAX_TARGETS:
-        return _empty_state()
+        raise ValueError("invalid conformance target table")
     targets: dict[str, Any] = {}
     for key, raw in raw_targets.items():
         if (
@@ -199,6 +205,20 @@ def _target_recency(value: object) -> str:
     )
 
 
+def _copy_state(state: dict[str, Any]) -> dict[str, Any]:
+    """Detach all mutable layers of a validated snapshot (leaf values are scalar)."""
+    return {
+        **state,
+        "targets": {
+            key: {
+                **target,
+                "features": {name: row.copy() for name, row in target["features"].items()},
+            }
+            for key, target in state["targets"].items()
+        },
+    }
+
+
 class ConformanceStore:
     """Small JSON-backed feature evidence store shared by CLI, router, and proxy.
 
@@ -210,6 +230,7 @@ class ConformanceStore:
         self.path = Path(path) if path is not None else default_conformance_path(env)
         self.env = env
         self._lock = threading.Lock()
+        self._cached: tuple[tuple[int, ...], dict[str, Any]] | None = None
 
     def bound_to(self, env: dict[str, str]) -> ConformanceStore:
         """This store reading and recording under ``env``'s endpoints.
@@ -224,13 +245,11 @@ class ConformanceStore:
         return bound
 
     def _load(self, *, for_write: bool = False) -> dict[str, Any]:
-        """Missing or malformed state reads as empty. A failed read does too,
-        except ``for_write``: then it raises, so a save never replaces
-        evidence that could not be read."""
+        """Reads tolerate invalid data. Only a missing file starts a new history."""
         try:
             if self.path.stat().st_size > _MAX_BYTES:
-                return _empty_state()
-            with self.path.open("r", encoding="utf-8") as handle:
+                raise ValueError("conformance file exceeds the size limit")
+            with self.path.open("r", encoding="utf-8-sig") as handle:
                 return _clean_state(json.load(handle))
         except FileNotFoundError:
             return _empty_state()
@@ -238,8 +257,17 @@ class ConformanceStore:
             if for_write:
                 raise
             return _empty_state()
-        except (ValueError, RecursionError):  # JSONDecodeError, bad UTF-8
+        except (ValueError, RecursionError) as exc:  # unreadable or incompatible format
+            if for_write:
+                raise OSError(errno.EINVAL, "incompatible or incomplete conformance file") from exc
             return _empty_state()
+
+    def check_update(self) -> None:
+        """Avoid spending a check on a history that cannot be updated.
+
+        This is advisory; record_many reloads under the writer lock.
+        """
+        self._load(for_write=True)
 
     @contextlib.contextmanager
     def _file_lock(self) -> Iterator[None]:
@@ -298,18 +326,39 @@ class ConformanceStore:
     ) -> None:
         """Persist one sanitized feature result, preserving only a bounded classification."""
 
-        if feature not in FEATURES:
-            raise ValueError(f"unknown conformance feature: {feature}")
-        if status not in STATUSES:
-            raise ValueError(f"invalid conformance status: {status}")
-        if (
-            not isinstance(classification, str)
-            or len(classification) > _MAX_CLASSIFICATION
-            or _SAFE_CLASSIFICATION.fullmatch(classification) is None
-        ):
-            raise ValueError("invalid conformance classification")
+        self.record_many(
+            provider, model, {feature: {"status": status, "classification": classification}},
+            verified_at=verified_at,
+        )
+
+    def record_many(
+        self,
+        provider: Provider,
+        model: str,
+        results: Mapping[str, Mapping[str, str]],
+        *,
+        verified_at: str | None = None,
+    ) -> None:
+        """Commit a target's bounded feature matrix in one read/modify/replace cycle."""
+        checked = {}
+        for feature, result in results.items():
+            if feature not in FEATURES:
+                raise ValueError(f"unknown conformance feature: {feature}")
+            status = result.get("status")
+            classification = result.get("classification")
+            if not isinstance(status, str) or status not in STATUSES:
+                raise ValueError(f"invalid conformance status: {status}")
+            if (
+                not isinstance(classification, str)
+                or len(classification) > _MAX_CLASSIFICATION
+                or _SAFE_CLASSIFICATION.fullmatch(classification) is None
+            ):
+                raise ValueError("invalid conformance classification")
+            checked[feature] = (status, classification)
+        if not checked:
+            return
         stamp = verified_at or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        if len(stamp) > 32:
+        if not isinstance(stamp, str) or len(stamp) > 32:
             raise ValueError("invalid conformance timestamp")
         key = f"{provider.id}/{model}"
         with self._lock, self._file_lock():
@@ -326,22 +375,33 @@ class ConformanceStore:
                     del targets[oldest]
                 raw = {"fingerprint": fingerprint, "features": {}}
                 targets[key] = raw
-            previous = raw["features"].get(feature)
-            count = int(previous.get("verification_count", 0)) + 1 if previous else 1
-            raw["features"][feature] = {
-                "status": status,
-                "classification": classification,
-                "verified_at": stamp,
-                "verification_count": min(count, 1_000_000),
-            }
+            for feature, (status, classification) in checked.items():
+                previous = raw["features"].get(feature)
+                count = int(previous.get("verification_count", 0)) + 1 if previous else 1
+                raw["features"][feature] = {
+                    "status": status,
+                    "classification": classification,
+                    "verified_at": stamp,
+                    "verification_count": min(count, 1_000_000),
+                }
             state["updated_at"] = stamp
             self._save(state)
+            self._cached = None
 
     def snapshot(self) -> dict[str, Any]:
         """Return a sanitized current snapshot without mutating a malformed source file."""
 
         with self._lock:
-            return self._load()
+            revision = file_revision(self.path)
+            if self._cached is not None and self._cached[0] == revision:
+                return _copy_state(self._cached[1])
+            state = self._load()
+            # Never cache a transient read failure or data read across a replace.
+            if revision is not None and state["targets"] and file_revision(self.path) == revision:
+                self._cached = (revision, _copy_state(state))
+            else:
+                self._cached = None
+            return state
 
     def evidence(
         self,
@@ -373,60 +433,80 @@ class ConformanceStore:
         evidence = self.evidence(provider, model, snapshot=snapshot)
         return all(evidence.get(feature, {}).get("status") == STATUS_PASS for feature in features)
 
+    def classify_targets(
+        self,
+        targets: Iterable[Target],
+        features: Iterable[str],
+    ) -> tuple[list[Target], list[Target]]:
+        """Return eligible and fully verified targets from one evidence snapshot.
+
+        Unknown capabilities remain eligible. An explicit unsupported result
+        disqualifies a target; only all-pass evidence gives it priority.
+        """
+        wanted = frozenset(features)
+        if not wanted:
+            all_targets = list(targets)
+            return all_targets, all_targets.copy()
+        snapshot = self.snapshot()
+        if not snapshot.get("targets"):
+            return list(targets), []
+        eligible = []
+        verified = []
+        for target in targets:
+            evidence = self.evidence(target.provider, target.model, snapshot=snapshot)
+            if not evidence:
+                eligible.append(target)
+                continue
+            passed = True
+            for name in wanted:
+                status = evidence.get(name, {}).get("status")
+                if status == STATUS_UNSUPPORTED:
+                    break
+                if status != STATUS_PASS:
+                    passed = False
+            else:
+                eligible.append(target)
+                if passed:
+                    verified.append(target)
+        return eligible, verified
+
     def eligible_targets(
         self,
         targets: Iterable[Target],
         features: Iterable[str],
     ) -> list[Target]:
-        """Targets not recorded as rejecting any required feature.
-
-        Only an ``unsupported`` canary result (the provider refused the feature) is
-        disqualifying. Targets without evidence stay eligible so a fresh install can
-        still route tool, streaming and agent traffic; ordinary failover moves past a
-        provider that turns out not to support the request.
-        """
-        wanted = frozenset(features)
-        if not wanted:
-            return list(targets)
-        snapshot = self.snapshot()
-        eligible = []
-        for target in targets:
-            evidence = self.evidence(target.provider, target.model, snapshot=snapshot)
-            if any(evidence.get(name, {}).get("status") == STATUS_UNSUPPORTED for name in wanted):
-                continue
-            eligible.append(target)
-        return eligible
+        """Targets not recorded as rejecting any required feature."""
+        return self.classify_targets(targets, features)[0]
 
     def verified_targets(
         self,
         targets: Iterable[Target],
         features: Iterable[str],
     ) -> list[Target]:
-        wanted = frozenset(features)
-        if not wanted:
-            return list(targets)
-        snapshot = self.snapshot()
-        return [
-            target
-            for target in targets
-            if self.passes(target.provider, target.model, wanted, snapshot=snapshot)
-        ]
+        """Targets with passing conformance evidence for every wanted feature."""
+        return self.classify_targets(targets, features)[1]
 
 
-def _has_vision_content(messages: Iterable[object] | None) -> bool:
+def _message_features(messages: Iterable[object] | None) -> set[str]:
+    # Scan once: an image can precede or follow a tool result, and callers
+    # may provide one-shot iterables rather than lists.
+    features: set[str] = set()
     for message in messages or ():
         if not isinstance(message, dict):
             continue
+        if is_tool_message(message):
+            features.add(FEATURE_TOOLS)
         content = message.get("content")
-        if not isinstance(content, list):
+        if not isinstance(content, list) or FEATURE_VISION in features:
             continue
         for part in content:
             if not isinstance(part, dict):
                 continue
             kind = part.get("type")
-            if kind in {"image", "image_url", "input_image"} or "image_url" in part:
-                return True
-    return False
+            if kind in ("image", "image_url", "input_image") or "image_url" in part:
+                features.add(FEATURE_VISION)
+                break
+    return features
 
 
 def required_features(
@@ -439,7 +519,7 @@ def required_features(
 ) -> frozenset[str]:
     """Infer protocol features required by a request without inspecting its text."""
 
-    features: set[str] = set()
+    features = _message_features(messages)
     if tools:
         features.add(FEATURE_TOOLS)
     if isinstance(response_format, Mapping):
@@ -450,8 +530,6 @@ def required_features(
             features.add(FEATURE_JSON_SCHEMA)
     if stream:
         features.add(FEATURE_STREAMING)
-    if _has_vision_content(messages):
-        features.add(FEATURE_VISION)
     if protocol == FEATURE_RESPONSES:
         features.add(FEATURE_RESPONSES)
     elif protocol == FEATURE_ANTHROPIC_MESSAGES:
@@ -505,7 +583,9 @@ def validate_canary_result(feature: str, result: Reply | str | Iterable[str]) ->
             value = json.loads(result.text)
         except (TypeError, ValueError, json.JSONDecodeError):
             return "malformed_json"
-        return "verified" if value == {"ok": True} else "semantic_mismatch"
+        # Python treats True, 1 and 1.0 as equal; JSON booleans are not numbers.
+        valid = isinstance(value, dict) and len(value) == 1 and value.get("ok") is True
+        return "verified" if valid else "semantic_mismatch"
     if feature == FEATURE_TOOLS:
         calls = result.message.get("tool_calls") if isinstance(result.message, dict) else None
         if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
@@ -572,6 +652,7 @@ def run_target_canaries(
     if len(set(selected)) != len(selected):
         raise ValueError("canary matrix features must be unique")
     bounded_timeout = max(0.1, min(float(timeout), 60.0))
+    stream_outcome: dict[str, Any] = {}
     if call_fn is None or stream_fn is None:
         from . import client
 
@@ -580,7 +661,9 @@ def run_target_canaries(
         call_fn = call_fn or functools.partial(client.call, post=_single_attempt_post)
         # A canary's budget stays exact (no reasoning floor) on the built-in
         # stream; an injected stream callable keeps its own signature.
-        stream_fn = stream_fn or functools.partial(client.stream_call, enforce_thinking_floor=False)
+        stream_fn = stream_fn or functools.partial(
+            client.stream_call, enforce_thinking_floor=False, outcome=stream_outcome,
+        )
     api_key = provider.api_key(env)
     target = None
     if quota is not None:
@@ -613,7 +696,12 @@ def run_target_canaries(
                     )
                 )
                 answered = True
-                classification = validate_canary_result(feature, chunks)
+                # A buffered answer counts against quota but does not
+                # demonstrate the provider's native streaming support.
+                classification = (
+                    "semantic_mismatch" if stream_outcome.get("buffered")
+                    else validate_canary_result(feature, chunks)
+                )
             else:
                 messages: list[dict[str, Any]]
                 if feature in {FEATURE_JSON, FEATURE_JSON_SCHEMA}:

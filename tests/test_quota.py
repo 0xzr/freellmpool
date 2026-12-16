@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import gc
+import json
 import os
 import signal
 import threading
 import weakref
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -477,3 +478,89 @@ def test_quota_lock_that_cannot_be_opened_defers_the_write(tmp_path, monkeypatch
     assert store._flush_timer is not None
     store.flush()
     assert QuotaStore(path=path, clock=clock).used("groq", "m") == 2
+
+
+@pytest.mark.parametrize("flush_every", [1, 32])
+def test_daily_quota_file_stays_bounded_across_days(tmp_path, flush_every):
+
+    path = tmp_path / "quota.json"
+    day = datetime(2026, 6, 1, tzinfo=UTC)
+    quota = QuotaStore(path=path, clock=lambda: day, flush_every=flush_every)
+    for _ in range(5):
+        assert quota.record("alpha", "m") == 1
+        quota.flush()
+        day += timedelta(days=1)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"2026-06-05": {"alpha::m": 1}}
+
+
+def test_used_and_over_budget_include_other_writers_and_pending_deltas(tmp_path):
+    path = tmp_path / "counts.json"
+    observer = QuotaStore(path=path, flush_every=10, flush_interval=3600)
+    writer = QuotaStore(path=path, flush_every=1)
+    try:
+        observer.record("alpha", "m")
+        writer.record("alpha", "m", 3)
+        assert observer.used("alpha", "m") == 4
+        assert observer.over_budget("alpha", "m", 4)
+        assert writer.used("alpha", "m") == 3  # Reading did not write the batch.
+    finally:
+        observer.flush()
+    assert writer.used("alpha", "m") == 4
+
+
+@pytest.mark.parametrize("flush_every", [1, 32])
+def test_late_previous_day_record_never_discards_newer_writer(tmp_path, flush_every):
+    path = tmp_path / "quota.json"
+    old = QuotaStore(
+        path=path, clock=lambda: datetime(2026, 6, 1, tzinfo=UTC), flush_every=flush_every,
+    )
+    new = QuotaStore(path=path, clock=lambda: datetime(2026, 6, 2, tzinfo=UTC), flush_every=1)
+    new.record("alpha", "m", 2)
+    old.record("alpha", "m", 5)
+    old.flush()
+    assert new.snapshot()["alpha::m"] == 2
+    assert old.snapshot()["alpha::m"] == 5
+
+
+def test_record_samples_utc_day_once_across_midnight(tmp_path):
+    before = datetime(2026, 6, 1, 23, 59, 59, tzinfo=UTC)
+    after = before + timedelta(seconds=1)
+    ticks = iter([before])
+    path = tmp_path / "quota.json"
+    store = QuotaStore(path=path, clock=lambda: next(ticks, after), flush_every=1)
+    assert store.record("alpha", "m") == 1
+    assert json.loads(path.read_text(encoding="utf-8")) == {"2026-06-01": {"alpha::m": 1}}
+    assert store.snapshot() == {}
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_record_reports_merged_total_after_batched_write(tmp_path, monkeypatch, inline):
+    batch = QuotaStore(
+        path=tmp_path / "q.json",
+        clock=lambda: datetime(2026, 6, 2, 12, 0, tzinfo=UTC),
+        flush_every=2,
+        flush_interval=60,
+    )
+    other = _store(tmp_path, 2)
+    if inline:
+        def no_workers(self):
+            raise RuntimeError("timer unavailable")
+
+        monkeypatch.setattr(threading.Timer, "start", no_workers)
+    else:
+        assert batch.record("demo", "m") == 1
+
+    other.record("demo", "m", 3)
+    result = batch.record("demo", "m", 2)
+    assert result == other.used("demo", "m") == (5 if inline else 6)
+
+
+def test_utf8_signature_preserves_daily_counts_on_read_and_update(tmp_path):
+    path = tmp_path / "quota.json"
+    now = datetime(2026, 6, 2, 12, 0, tzinfo=UTC)
+    path.write_text('{"2026-06-02": {"alpha::blue": 17}}', encoding="utf-8-sig")
+    store = QuotaStore(path=path, clock=lambda: now, flush_every=1)
+    before = store.snapshot()
+    store.record("alpha", "blue")
+    assert (before, store.snapshot()) == ({"alpha::blue": 17}, {"alpha::blue": 18})
+    assert not path.with_suffix(".json.corrupt").exists()

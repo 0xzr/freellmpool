@@ -190,3 +190,11 @@ def test_grounded_fixture_rubric_requires_facts_and_rejects_inventions():
     assert not tq.grounded_answer_passes(
         faithful + " It also writes credentials to .env.", case
     )
+
+
+def test_boolean_version_is_not_v1_task_evidence(tmp_path):
+    path = tmp_path / "task.json"
+    data = json.loads(tq._BUNDLED_EVIDENCE.read_text(encoding="utf-8"))
+    data["version"] = True
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert tq._read_evidence(path, tq.TASK_GROUNDED_READING) == {}

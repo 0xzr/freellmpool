@@ -196,6 +196,19 @@ Existing OpenAI-compatible apps work the same way: set
 Anthropic-compatible tools can use the experimental bridge with
 `ANTHROPIC_BASE_URL=http://localhost:8080`.
 
+For Chat Completions, send `stream_options={"include_usage": true}` with
+`stream=true` to get a final usage-only chunk before `[DONE]`. The proxy uses
+provider counts when available. If a live stream omits counts, the proxy marks
+its fallback with `x_freellmpool.usage_estimated=true`. Live Responses streams
+use the same flag. Missing counts are estimated at roughly one token per four
+characters, with a minimum of one for visible output. A provider's explicit
+zero still takes precedence.
+
+A provider can report a token limit or content filter before returning any
+text. For plain chat, the pool preserves that finish reason and usage rather
+than retrying. In Python, check `reply.finish_reason` or the stream metadata even
+when there are no text deltas.
+
 Text-only `/v1/responses` and `/v1/messages` requests stream incrementally from
 the selected provider. Tool calls and richer content intentionally stay on the
 buffered compatibility path. The browser dashboard and playground share one
@@ -364,10 +377,16 @@ freellmpool profile doctor opencode --dry-run
 Release 0.12.0 proxy surfaces:
 
 - `/v1/chat/completions` — OpenAI-compatible chat, token streaming, tool calling.
+  One completion per request: omit `n` or use `n=1`. Other counts return HTTP 400.
 - `/v1/responses` — Responses API shim with incremental text streaming; tools
   and rich content use the buffered compatibility path.
 - `/v1/messages` — experimental Anthropic-compatible Messages path with the
   same incremental-text / buffered-tool split.
+  Failed tool results (`is_error: true` or `status: "failed"`) carry a `[tool error]`
+  label in the translated result. Running tool calls are not supported.
+- `/v1/messages/count_tokens` — the router’s rough text estimate (characters / 4,
+  minimum one), including client tool schemas and call history. It skips image
+  data and does not predict model-specific tokenization or billed usage.
 - `/v1/embeddings` and `/v1/audio/transcriptions` — OpenAI-compatible embedding
   (`float` or `base64` vectors at each model's native size; `dimensions` is not
   supported) and Whisper-style multipart transcription.
@@ -416,6 +435,11 @@ from freellmpool import AsyncPool
 async with AsyncPool.from_default_config() as pool:
     reply = await pool.aask("Summarize the plot of Hamlet in 20 words.")
 ```
+
+For built-in chat adapters, both `AsyncPool.from_default_config(...)` and
+`AsyncPool(pool, ...)` accept an async `apost=` transport. It takes precedence
+over an injected synchronous `post=`, which otherwise runs in a worker thread.
+Registered synchronous adapters still use the underlying pool's `post=`.
 
 Pass `on_event=...` to either pool to receive structured routing/cache events
 (`attempt`/`success`/`error`/`cooldown`/`cache_hit`/`cache_miss`/`exhausted`) for logging or tracing. Add
@@ -474,7 +498,11 @@ glance. Full reference: [docs/CAPACITY.md](docs/CAPACITY.md).
 
 `FREELLMPOOL_MODE=wise` is the conservative quota mode: `ask` defaults to a
 smaller output budget and spread routing, `tokenmax` narrows its default fan-out,
-and broad multi-model calls require confirmation unless you pass `--yes`.
+and live CLI panels (`ask --second-opinion`, `battle` and panel recipes) and
+`tokenmax` require confirmation above three selected models. In a pipe or
+script, pass `--yes` to confirm. Confirmation does not enlarge the local budget.
+Wise mode keeps an explicit routing policy from the environment or settings;
+`ask --routing auto` uses the pool default even for a second opinion.
 Per-command `--mode normal|wise` overrides the environment, and
 `[settings] mode = "wise"` works from `config.toml`. The `conserve` role is a
 quota-conscious shorthand for small, spread-routed answers.
@@ -506,6 +534,10 @@ freellmpool recipe run pr-review --input patch.diff
 freellmpool recipe run repo-summary --path 'src/freellmpool/*.py'
 freellmpool recipe run metaswarm-worker-review --input worker.md --validation-output-file validation.txt
 ```
+
+Use UTF-8 text for `--input` and `--validation-output-file`. A leading
+UTF-8 file signature is fine. If decoding fails, the recipe stops before
+calling a model rather than reviewing a placeholder.
 
 Recipes use the same role presets and shared panel helper as `ask` and `battle`;
 there is no separate routing engine.
@@ -547,6 +579,21 @@ record — a crash before `jobs run` finishes still leaves the queue
 replayable, and cancelled jobs stay cancelled after restart. Duplicate
 submissions create distinct jobs; pass `--dedupe` to reject re-submission of
 the same recipe or role while a job is still pending.
+
+`jobs run` reads wise mode when executing, not when adding jobs. Like
+`ask`, a plain queued question defaults to 512 output tokens in wise mode.
+Direct and queued recipes also respect declared local allowances. When
+those allowances are exhausted, the runner stops with exit code 4 and
+leaves the blocked job `pending` in its original queue position. Run it
+again after the allowance resets.
+
+If logging a completion fails, `jobs run` retries the journal entry once,
+not the provider call. If the queue still cannot record a saved recipe
+result, the runner stops before starting more work. It reports the job as
+`deferred` and leaves it pending, as it does when a saved recipe result
+cannot be checked because the run journal is unreadable.
+Restore access and rerun `jobs run`. A deferred recovery returns exit code 3
+unless job failures (4) or the consecutive-failure stop (5) take precedence.
 
 ## As an MCP server
 
@@ -611,11 +658,18 @@ Response caching is off unless `FREELLMPOOL_CACHE_TTL` (seconds) or
 WAL mode and TTL pruning; `FREELLMPOOL_CACHE_MAX_ENTRIES` caps retained rows
 (default `10000`, set `0` to disable size pruning).
 
-Quota counters are written immediately by default. Long-running proxy/MCP
-processes can reduce file churn with `FREELLMPOOL_QUOTA_FLUSH_EVERY=N`, which
-batches up to `N` successful requests before flushing. Shutdown paths and
-`quota.snapshot()` flush pending counts, so dashboards and process exits still
-see current totals.
+A cache hit must still match an eligible provider and model. It retains the
+original source and token counts, but reports zero provider attempts. `ffp ask -v`
+labels the replay instead of reporting new savings. If the database
+cannot open, routing continues without caching. Run `freellmpool doctor` to
+diagnose this or an invalid duration. Cache TTL and `cooldown_seconds` must be
+finite, nonnegative seconds; invalid settings fall back to 0 and 60 respectively.
+
+Pool-managed quota counters batch up to 32 requests or 1 second by default.
+Set `FREELLMPOOL_QUOTA_FLUSH_EVERY=1` for an immediate write on each success,
+or tune the time bound with `FREELLMPOOL_QUOTA_FLUSH_INTERVAL` (seconds).
+`quota.snapshot()` includes pending counts without forcing a write.
+`pool.flush()` and normal Python process exit persist pending batches.
 
 Recent per-route health is persisted at
 `~/.config/freellmpool/route_health.json` (override with

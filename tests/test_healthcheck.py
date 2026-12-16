@@ -272,3 +272,56 @@ def test_render_health_table_uses_first_error_line_and_truncates_note():
     assert "second" not in text
     assert "X" * 80 in text
     assert "X" * 81 not in text
+
+
+def test_rate_limit_label_uses_status_not_numbers_in_the_note(quota, monkeypatch):
+    from freellmpool import benchmark
+
+    monkeypatch.setattr(benchmark, "discover_openai_models", lambda *args, **kwargs: ["small"])
+    results = {
+        "invalid": (400, "requested 429 tokens but fewer are available"),
+        "temporary": (503, "request 14292 temporarily unavailable"),
+        "busy": (429, "try again later"),
+    }
+    providers = [
+        Provider(
+            id=name, label=name, adapter="openai", auth="none",
+            base_url=f"https://{name}.test/v1", models=(Model("small"),),
+        )
+        for name in results
+    ]
+    post = make_post({
+        f"{name}.test": (code, {"error": {"message": note}})
+        for name, (code, note) in results.items()
+    })
+    rows = run_healthcheck(Pool(providers, quota=quota, post=post, env={}), timeout=1)
+    assert {row.target: row.status for row in rows} == {
+        "invalid/small": "fail", "temporary/small": "fail", "busy/small": "rate_limited",
+    }
+
+
+def test_health_discovery_uses_the_same_account_as_chat(quota, monkeypatch):
+    from freellmpool import benchmark
+
+    provider = Provider(
+        id="demo",
+        label="Demo",
+        adapter="openai",
+        base_url="https://demo.test/accounts/{account_id}/v1",
+        auth="none",
+        models=(Model("retired"), Model("current")),
+    )
+    actual = "https://demo.test/accounts/north/v1"
+
+    def discover(base_url, **kwargs):
+        if base_url != actual:
+            raise ValueError("account not found")
+        return ["current"]
+
+    monkeypatch.setattr(benchmark, "discover_openai_models", discover)
+    post = make_post({})
+    pool = Pool([provider], env={"CLOUDFLARE_ACCOUNT_ID": "north"}, quota=quota, post=post)
+    [row] = run_healthcheck(pool, timeout=1)
+    assert row.target == "demo/current"
+    assert post.calls[0]["url"] == actual + "/chat/completions"
+    assert quota.snapshot() == {"demo::current": 1}

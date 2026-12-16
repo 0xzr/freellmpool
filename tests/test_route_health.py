@@ -1283,3 +1283,479 @@ def test_route_health_preserves_future_fields_and_quarantines_corruption(tmp_pat
     store = RouteHealthStore(path=path, clock=lambda: 1_001)
     store.record_failure("beta/model", "availability")
     assert path.with_suffix(path.suffix + ".corrupt").read_text(encoding="utf-8") == "{not-json"
+
+
+def test_health_path_locks_are_released_when_no_operation_holds_them(tmp_path):
+    from freellmpool import route_health
+
+    for i in range(20):
+        RouteHealthStore(path=tmp_path / f"route-{i}.json").snapshot()
+    gc.collect()
+    assert not any(str(tmp_path) in key for key in route_health._PATH_LOCKS)
+
+
+def test_immediate_route_successes_survive_a_temporary_write_failure(
+    tmp_path, monkeypatch, providers, env,
+):
+
+    path = tmp_path / "routes.json"
+    health = RouteHealthStore(path=path, success_flush_interval=3600)
+    pool = Pool(
+        providers[1:2], env=env, post=make_post({}),
+        quota=QuotaStore(tmp_path / "quota.json"), route_health=health,
+    )
+
+    def unavailable(_routes):
+        raise OSError("temporary write interruption")
+
+    with monkeypatch.context() as m:
+        m.setattr(health, "_write", unavailable)
+        for _ in range(3):
+            assert pool.ask("hi").text == "ok"
+        visible = health.state("beta/beta-1")
+    pool.flush()
+    saved = RouteHealthStore(path=path).state("beta/beta-1")
+    assert visible is not None and visible.successes == 3
+    assert saved is not None and saved.successes == 3
+
+
+def test_interrupted_failure_keeps_local_cooldown_and_original_event_time(
+    tmp_path, monkeypatch,
+):
+    path = tmp_path / "health.json"
+    now = [100.0]
+    store = RouteHealthStore(
+        path=path, clock=lambda: now[0], success_flush_interval=60,
+        failure_threshold=1, base_cooldown=20,
+    )
+    key = "alpha/chat"
+    lease = store.acquire_many((key,))
+
+    def unavailable(_rows):
+        raise OSError("temporary write interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_write", unavailable)
+        store.record_failure(key, "availability", lease=lease)
+        local = store.state(key)
+        now[0] += 3.0
+        blocked = store.acquire_many((key,))
+        store.flush()
+    store.flush()
+    saved = RouteHealthStore(path=path, clock=lambda: now[0]).state(key)
+    assert (local.state, local.failures, local.open_until) == ("open", 1, 120.0)
+    assert blocked is None
+    assert saved == local
+
+
+def test_interrupted_failure_rebases_after_another_writer_recovers(
+    tmp_path, monkeypatch,
+):
+    path = tmp_path / "health.json"
+    now = [100.0]
+    store = RouteHealthStore(
+        path=path, clock=lambda: now[0], success_flush_interval=60,
+        success_flush_every=128, failure_threshold=1,
+    )
+    other = RouteHealthStore(path=path, clock=lambda: now[0])
+    key = "alpha/chat"
+    lease = store.acquire_many((key,))
+    for _ in range(9):
+        store.record_success(key, 10.0, lease=lease)
+
+    def unavailable(_rows):
+        raise OSError("temporary write interruption")
+
+    now[0] = 101.0
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_write", unavailable)
+        store.record_failure(key, "availability", lease=lease)
+        local = store.state(key)
+    now[0] = 105.0
+    other.record_success(key, 9.0, lease=other.acquire_many((key,)))
+    store.flush()
+    store.flush()
+    saved = other.state(key)
+    assert (local.state, local.successes, local.failures) == ("open", 9, 1)
+    assert (saved.state, saved.successes, saved.failures) == ("closed", 10, 1)
+    assert saved.updated_at == 105.0
+
+
+def test_interrupted_probe_release_retries_without_reclassifying_cancellation(
+    tmp_path, monkeypatch,
+):
+    now = [100.0]
+    path = tmp_path / "health.json"
+    key = "alpha/chat"
+    store = RouteHealthStore(
+        path=path, clock=lambda: now[0], failure_threshold=1,
+        base_cooldown=4.0, success_flush_interval=60,
+    )
+    store.record_failure(key, "availability")
+    now[0] = 105.0
+    lease = store.acquire_many((key,))
+    assert store.state(key).state == "half_open"
+
+    def unavailable(_rows):
+        raise OSError("temporary write interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_write", unavailable)
+        store.release_many((key,), lease=lease)
+        local = store.state(key)
+    now[0] = 108.0
+    store.flush()
+    saved = RouteHealthStore(path=path, clock=lambda: now[0]).state(key)
+    assert saved == local
+    assert (saved.state, saved.open_until, saved.failures) == ("open", 105.0, 1)
+    assert saved.half_open_until == 0.0
+
+
+def test_completed_health_write_is_not_replayed_after_lock_close_error(
+    tmp_path, monkeypatch,
+):
+    from contextlib import contextmanager
+
+    key = "alpha/chat"
+    path = tmp_path / "health.json"
+    store = RouteHealthStore(path=path, success_flush_interval=60)
+    lock = store._file_lock
+
+    @contextmanager
+    def close_error():
+        with lock():
+            yield
+        raise OSError("interrupted close")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_file_lock", close_error)
+        store.record_failure(key, "availability")
+    store.flush()
+    assert store.state(key).failures == 1
+    assert RouteHealthStore(path=path).state(key).failures == 1
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+def test_interrupted_update_remembers_the_last_successful_disk_read(
+    tmp_path, monkeypatch, outcome,
+):
+    path = tmp_path / "health.json"
+    reader = RouteHealthStore(path=path, success_flush_interval=3600)
+    other = RouteHealthStore(path=path)
+    other.record_success("demo/one", 30)
+    assert reader.state("demo/one").successes == 1
+    other.record_success("demo/one", 40)
+
+    def interrupted(*_args):
+        raise OSError("temporary storage outage")
+
+    with monkeypatch.context() as patch:
+        # A write failed after the new base (2, 0) was successfully read.
+        patch.setattr(reader, "_write", interrupted)
+        if outcome == "success":
+            reader.record_success("demo/one", 50)
+        else:
+            reader.record_failure("demo/one", "availability")
+        # The next read is temporarily unavailable. Use the new base, not the
+        # older snapshot, plus the pending event exactly once.
+        patch.setattr(reader, "_load", interrupted)
+        before = reader.state("demo/one")
+        repeated = reader.state("demo/one")
+    reader.flush()
+    saved = other.state("demo/one")
+    expected = (3, 0) if outcome == "success" else (2, 1)
+    for row in (before, repeated, saved):
+        assert (row.successes, row.failures) == expected
+
+
+@pytest.mark.parametrize("interruption", ["metadata", "text", "cancel_async", "local_timeout"])
+def test_incomplete_probe_neither_heals_nor_penalizes_the_route(
+    tmp_path, quota, interruption
+):
+    import httpx
+
+    now = [100.0]
+    health = RouteHealthStore(
+        path=tmp_path / "health.json",
+        clock=lambda: now[0],
+        failure_threshold=1,
+        base_cooldown=10,
+    )
+    keys = ("alpha/*", "alpha/alpha-model")
+    for key in keys:
+        health.record_failure(key, "availability")
+    now[0] = 112.0  # only exercise probes after the full previous cooldown
+
+    def stream_post(*args):
+        if interruption == "local_timeout":
+            raise httpx.PoolTimeout("local connection pool busy")
+        return 200, iter([
+            'data: {"choices":[{"delta":{"content":"hello"}}]}',
+            "data: [DONE]",
+        ])
+
+    async def cancelled(*args):
+        raise asyncio.CancelledError
+
+    pool = Pool(
+        [_provider()],
+        env={"ALPHA_KEY": "a"},
+        stream_post=stream_post,
+        quota=quota,
+        route_health=health,
+    )
+    if interruption == "cancel_async":
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(AsyncPool(pool, apost=cancelled).aask("hi"))
+    else:
+        stream = pool.stream_chat([{"role": "user", "content": "hi"}])
+        if interruption == "local_timeout":
+            with pytest.raises(AllProvidersExhausted):
+                next(stream)
+        else:
+            assert next(stream)["provider"] == "alpha"
+            if interruption == "text":
+                assert next(stream) == "hello"
+            stream.close()
+
+    for key in keys:
+        row = health.state(key)
+        assert (row.state, row.failures, row.successes) == ("open", 1, 0)
+        assert row.half_open_until == 0
+    assert pool.metrics.get("alpha/alpha-model") is None
+    assert health.acquire_many(keys) is not None
+
+
+def test_async_cancel_during_route_acquisition_releases_late_probe(tmp_path, quota, monkeypatch):
+    now = [100.0]
+    health = RouteHealthStore(
+        path=tmp_path / "health.json", clock=lambda: now[0],
+        failure_threshold=1, base_cooldown=10,
+    )
+    key = "alpha/alpha-model"
+    health.record_failure(key, "availability")
+    now[0] = 112.0
+    pool = Pool([_provider()], env={"ALPHA_KEY": "a"}, route_health=health, quota=quota)
+    acquire = pool._acquire_route
+    release_worker = threading.Event()
+    calls = []
+
+    async def exercise():
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def slow_acquire(target):
+            lease = acquire(target)
+            loop.call_soon_threadsafe(started.set)
+            assert release_worker.wait(5)
+            return lease
+
+        async def post(*args):
+            calls.append(args)
+            return _ok_result()
+
+        monkeypatch.setattr(pool, "_acquire_route", slow_acquire)
+        task = asyncio.create_task(AsyncPool(pool, apost=post).aask("hello"))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2)
+        finally:
+            release_worker.set()
+
+    asyncio.run(exercise())
+    assert not calls
+    row = health.state(key)
+    assert (row.state, row.half_open_until, row.successes, row.failures) == ("open", 0, 0, 1)
+
+
+@pytest.mark.parametrize("surface", ["sync", "async", "stream"])
+@pytest.mark.parametrize(("stage", "delay"), [
+    ("acquire", 0.25), ("acquire", 1.25), ("observe", 0.25), ("observe", 1.25),
+    ("observe", None),
+])
+def test_route_setup_consumes_overall_timeout(
+    tmp_path, quota, monkeypatch, surface, stage, delay,
+):
+    now = [100.0]
+    health = RouteHealthStore(
+        path=tmp_path / "health.json", clock=lambda: now[0],
+        failure_threshold=1, base_cooldown=10,
+    )
+    key = "alpha/alpha-model"
+    health.record_failure(key, "availability")
+    now[0] = 112.0
+    calls = []
+
+    def post(url, headers, body, timeout):
+        calls.append(timeout)
+        return _ok_result()
+
+    async def apost(*args):
+        return post(*args)
+
+    def stream_post(url, headers, body, timeout):
+        calls.append(timeout)
+        return 200, iter([
+            'data: {"choices":[{"delta":{"content":"hello"}}]}',
+            "data: [DONE]",
+        ])
+
+    def on_event(event):
+        if stage == "observe" and event["event"] == "attempt":
+            if delay is None:
+                raise asyncio.CancelledError
+            now[0] += delay
+
+    pool = Pool(
+        [_provider()], env={"ALPHA_KEY": "a"}, quota=quota, route_health=health,
+        clock=lambda: now[0], post=post, stream_post=stream_post, on_event=on_event,
+    )
+    acquire = pool._acquire_route
+
+    def slow_acquire(target):
+        lease = acquire(target)
+        if stage == "acquire":
+            now[0] += delay
+        return lease
+
+    monkeypatch.setattr(pool, "_acquire_route", slow_acquire)
+
+    def call():
+        if surface == "stream":
+            return list(pool.stream_chat([{"role": "user", "content": "hi"}], timeout=1))
+        if surface == "async":
+            return asyncio.run(AsyncPool(pool, apost=apost).aask("hi", timeout=1))
+        return pool.ask("hi", timeout=1)
+
+    if delay is None or delay > 1:
+        with pytest.raises(asyncio.CancelledError if delay is None else AllProvidersExhausted):
+            call()
+        assert not calls
+        assert health.state(key).state == "open"
+        assert not health.state(key).half_open_until
+        assert pool.metrics.get(key) is None
+    else:
+        call()
+        assert calls == [pytest.approx(1 - delay)]
+        assert pool.metrics.get(key).last_ms == 0
+        assert health.state(key).state == "closed"
+
+
+@pytest.mark.parametrize("surface", ["chat", "stream_start", "stream_mid", "embed", "transcribe"])
+def test_cancelled_sync_dispatch_releases_probe_without_recording_an_outcome(
+    tmp_path, quota, surface,
+):
+    now = [100.0]
+    health = RouteHealthStore(
+        path=tmp_path / "health.json", clock=lambda: now[0],
+        failure_threshold=1, base_cooldown=1.0,
+    )
+    keys = ("alpha/*", "alpha/alpha-model")
+    for key in keys:
+        health.record_failure(key, "availability")
+    now[0] += 2.0
+
+    def interrupted(*args):
+        raise asyncio.CancelledError
+
+    def lines():
+        yield 'data: {"choices":[{"delta":{"content":"hello"}}]}'
+        raise asyncio.CancelledError
+
+    catalog = [_provider()]
+    pool = Pool(
+        catalog, env={"ALPHA_KEY": "a"}, quota=quota, route_health=health,
+        post=interrupted, transcribe_post=interrupted,
+        stream_post=(lambda *args: (200, lines())) if surface == "stream_mid" else interrupted,
+        embedders=catalog, transcribers=catalog,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        if surface == "chat":
+            pool.ask("hi")
+        elif surface == "embed":
+            pool.embed("hi")
+        elif surface == "transcribe":
+            pool.transcribe(b"sample", "sample.wav")
+        else:
+            list(pool.stream_chat([{"role": "user", "content": "hi"}]))
+    # Quota and requests are spent at first byte, but no response completed.
+    assert pool.stats_snapshot()["requests"] == int(surface == "stream_mid")
+    assert pool.stats_snapshot()["completion_tokens"] == 0
+    assert pool.metrics.get("alpha/alpha-model") is None
+    for key in keys:
+        row = health.state(key)
+        assert (row.state, row.failures, row.successes) == ("open", 1, 0)
+        assert row.half_open_until == 0
+    assert health.acquire_many(keys) is not None
+
+
+def test_boolean_version_preserves_original_health_history(tmp_path):
+    path = tmp_path / "health.json"
+    original = b'{"version":true,"routes":{}}'
+    path.write_bytes(original)
+    store = RouteHealthStore(path=path, clock=lambda: 1000)
+    store.record_success("alpha/model", 10.0)
+    assert path.with_suffix(".json.corrupt").read_bytes() == original
+    assert store.snapshot()["alpha/model"].successes == 1
+
+
+def test_utf8_signature_keeps_existing_latency_and_successes(tmp_path):
+    path = tmp_path / "health.json"
+    RouteHealthStore(path=path).record_success("alpha/model", 125)
+    path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8-sig")
+    store = RouteHealthStore(path=path)
+    earlier = store.state("alpha/model")
+    store.record_success("alpha/model", 125)
+    assert earlier is not None and earlier.ewma_ms == 125
+    assert RouteHealthStore(path=path).state("alpha/model").successes == 2
+
+
+@pytest.mark.parametrize("operation", ["embeddings", "transcriptions"])
+@pytest.mark.parametrize("status", [200, 503, 400, "local"])
+@pytest.mark.parametrize("persistent", [False, True])
+def test_media_session_measurements_and_status(tmp_path, operation, status, persistent):
+    import httpx
+
+    clock = [0.0]
+
+    def post(*args):
+        clock[0] += 0.125
+        if status == "local":
+            raise httpx.PoolTimeout("local wait")
+        return HTTPResult(status, {"data": [{"embedding": [0.5]}], "text": "blue"}, "")
+
+    store = RouteHealthStore(path=tmp_path / "health.json") if persistent else None
+    pool = Pool(
+        [],
+        embedders=[_provider()],
+        transcribers=[_provider()],
+        env={"ALPHA_KEY": "a"},
+        route_health=store,
+        quota=QuotaStore(path=tmp_path / "quota.json"),
+        post=post,
+        transcribe_post=post,
+        clock=lambda: clock[0],
+    )
+
+    def run():
+        if operation == "embeddings":
+            return pool.embed("blue")
+        return pool.transcribe(b"sample", "voice.wav")
+
+    if status == 200:
+        run()
+    else:
+        with pytest.raises(AllProvidersExhausted):
+            run()
+    stat = pool.metrics.get("alpha/alpha-model")
+    route = _status_payload(pool, [])["routes"][operation][0]
+    if status in (400, "local"):
+        assert stat is None
+        assert route["success_rate"] is None
+    else:
+        assert stat is not None
+        assert (stat.ok, stat.fail) == ((1, 0) if status == 200 else (0, 1))
+        assert route["success_rate"] == stat.success_rate
+        assert route["ewma_ms"] == stat.ewma_ms == (125.0 if status == 200 else None)

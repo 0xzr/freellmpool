@@ -6,14 +6,18 @@ import html
 import os
 import re
 import sys
+import tempfile
 import webbrowser
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from .artifacts import RunRecord, RunRecordStore
-from .config import load_catalog
-from .quota import QuotaStore
+from .config import effective_env, load_catalog
+from .mode import provider_usage_lookup
+from .models import incomplete_output_note, token_count
+from .quota import QuotaStore, default_quota_path
 from .savings import BASELINE_LABEL, format_saved
 
 _BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE)
@@ -47,7 +51,7 @@ def render_markdown_report(record: RunRecord) -> str:
     ]
     for label, value in _record_fields(record):
         lines.append(f"- {label}: `{redact_secrets(value)}`")
-    if record.usage:
+    if _has_usage(record):
         prompt_tokens, completion_tokens = usage_totals(record)
         lines.append(f"- usage: `{prompt_tokens}` prompt tokens, `{completion_tokens}` completion tokens")
     if record.prompt:
@@ -90,7 +94,7 @@ def render_html_report(record: RunRecord) -> str:
         ("created", record.created_at),
     ]
     meta_rows.extend(_record_fields(record))
-    if record.usage:
+    if _has_usage(record):
         prompt_tokens, completion_tokens = usage_totals(record)
         meta_rows.append(("usage", f"{prompt_tokens} prompt tokens, {completion_tokens} completion tokens"))
     meta = "\n".join(
@@ -137,12 +141,34 @@ def render_html_report(record: RunRecord) -> str:
 
 
 def write_report(record: RunRecord, fmt: str, *, store: RunRecordStore | None = None) -> Path:
+    path, _ = write_report_with_text(record, fmt, store=store)
+    return path
+
+
+def write_report_with_text(
+    record: RunRecord, fmt: str, *, store: RunRecordStore | None = None
+) -> tuple[Path, str]:
+    """Return the saved document too, so the CLI need not render or read it again."""
     store = store or RunRecordStore()
     path = store.report_path(record.run_id, fmt)
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = render_html_report(record) if fmt in {"html", "htm"} else render_markdown_report(record)
-    path.write_text(text, encoding="utf-8")
-    return path
+    # report_path has already normalized aliases such as .HTM and HTML.
+    text = render_html_report(record) if path.suffix == ".html" else render_markdown_report(record)
+    # A report may already be open or have a previous complete version.
+    # Stage beside the destination and close before replacing on Windows.
+    temporary = tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=path.parent, prefix=".report-", suffix=".tmp", delete=False,
+    )
+    staged = Path(temporary.name)
+    try:
+        with temporary:
+            temporary.write(text)
+        staged.replace(path)
+    except BaseException:
+        with suppress(OSError):
+            staged.unlink(missing_ok=True)
+        raise
+    return path, text
 
 
 def render_record_list(records: list[RunRecord]) -> str:
@@ -166,8 +192,14 @@ def render_cost_report(
     catalog: Any | None = None,
 ) -> str:
     prompt_tokens, completion_tokens = usage_totals(record)
-    quota = quota or QuotaStore()
-    catalog = catalog if catalog is not None else load_catalog()
+    if quota is None or catalog is None:
+        env = effective_env()
+        if quota is None:
+            quota = QuotaStore(path=default_quota_path(env))
+        if catalog is None:
+            from .plugins import with_registered_providers
+
+            catalog = with_registered_providers(load_catalog(env=env))
     quota_snapshot = quota.snapshot()
     lines = [
         f"Cost audit for {record.run_id}",
@@ -181,12 +213,18 @@ def render_cost_report(
     targets = _record_targets(record)
     if targets:
         lines.append("  local quota hints:")
+        limits, shared = _catalog_limits(catalog, targets)
         for provider_id, model in targets:
             key = f"{provider_id}::{model}"
             used = int(quota_snapshot.get(key, 0))
-            rpd = _catalog_rpd(catalog, provider_id, model)
+            rpd = limits.get((provider_id, model), 0)
             hint = "unknown" if rpd <= 0 else str(rpd)
             lines.append(f"    {provider_id}/{model}: used {used}/{hint} today")
+        if shared:
+            usage = provider_usage_lookup(quota_snapshot, multiple=len(shared) > 1)
+            for provider_id, limit in shared.items():
+                used = usage(provider_id)
+                lines.append(f"    {provider_id} (shared): used {used}/{limit} today")
     lines.append(f"  baseline: {BASELINE_LABEL}")
     return "\n".join(lines)
 
@@ -209,14 +247,18 @@ def open_report_path(
     return opened
 
 
+def _has_usage(record: RunRecord) -> bool:
+    return bool(record.usage) or any(item.get("usage") for item in record.items)
+
+
 def usage_totals(record: RunRecord) -> tuple[int, int]:
-    prompt_tokens = _int(record.usage.get("prompt_tokens"))
-    completion_tokens = _int(record.usage.get("completion_tokens"))
+    prompt_tokens = token_count(record.usage.get("prompt_tokens")) or 0
+    completion_tokens = token_count(record.usage.get("completion_tokens")) or 0
     for item in record.items:
         usage = item.get("usage")
         if isinstance(usage, Mapping):
-            prompt_tokens += _int(usage.get("prompt_tokens"))
-            completion_tokens += _int(usage.get("completion_tokens"))
+            prompt_tokens += token_count(usage.get("prompt_tokens")) or 0
+            completion_tokens += token_count(usage.get("completion_tokens")) or 0
     return prompt_tokens, completion_tokens
 
 
@@ -239,6 +281,8 @@ def _record_fields(record: RunRecord) -> list[tuple[str, str]]:
     ):
         if value:
             fields.append((label, value))
+    if note := incomplete_output_note(record.metadata.get("finish_reason")):
+        fields.append(("output", note))
     return fields
 
 
@@ -267,17 +311,36 @@ def _record_targets(record: RunRecord) -> list[tuple[str, str]]:
     add(record.provider_id, record.model)
     for item in record.items:
         add(item.get("provider_id"), item.get("model"))
+    # Panel recipes store Markdown, not per-model items; battle items do
+    # not include the final synthesis. Older records lack this metadata.
+    panel_targets = record.metadata.get("panel_targets")
+    if isinstance(panel_targets, list):
+        for pair in panel_targets:
+            if isinstance(pair, list) and len(pair) == 2 and all(isinstance(name, str) for name in pair):
+                add(pair[0], pair[1])
     return targets
 
 
-def _catalog_rpd(catalog: Any, provider_id: str, model: str) -> int:
+def _catalog_limits(
+    catalog: Any, targets: list[tuple[str, str]]
+) -> tuple[dict[tuple[str, str], int], dict[str, int]]:
+    """Read the catalog once; per-model hints do not replace shared caps."""
+    wanted = set(targets)
+    providers = {pid for pid, _ in wanted}
+    limits: dict[tuple[str, str], int] = {}
+    shared: dict[str, int] = {}
     for provider in catalog:
-        if getattr(provider, "id", None) != provider_id:
+        pid = getattr(provider, "id", None)
+        if pid not in providers:
             continue
+        cap = int(getattr(provider, "rpd", 0) or 0)
+        if cap > 0:
+            shared.setdefault(pid, cap)
         for item in getattr(provider, "models", ()):
-            if getattr(item, "name", None) == model:
-                return int(getattr(item, "rpd", 0) or 0)
-    return 0
+            key = (pid, getattr(item, "name", None))
+            if key in wanted:
+                limits.setdefault(key, int(getattr(item, "rpd", 0) or 0))
+    return limits, shared
 
 
 def _h(value: str) -> str:
@@ -291,17 +354,17 @@ def _neutralize_external_references(value: str) -> str:
     return _SCRIPT_SRC_RE.sub("script source", text)
 
 
-def _int(value: Any) -> int:
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def resolve_report_target(store: RunRecordStore, target: str | None) -> tuple[RunRecord | None, Path | None]:
+def resolve_report_target(
+    store: RunRecordStore, target: str | None, *, strict: bool = False
+) -> tuple[RunRecord | None, Path | None]:
     if target is None:
-        return store.last(), None
+        return store.last(strict=strict), None
     candidate = Path(os.path.expanduser(target))
-    if candidate.suffix or candidate.exists() or "/" in target or "\\" in target:
+    if candidate.exists() or "/" in target or "\\" in target:
         return None, candidate
-    return store.get(target), None
+    # Imported run ids may contain dots. A suffix alone is not evidence of
+    # a file; prefer a matching record while keeping missing-path diagnostics.
+    record = store.get(target, strict=strict)
+    if record is None and candidate.suffix:
+        return None, candidate
+    return record, None

@@ -334,3 +334,293 @@ def test_recovery_defers_a_job_whose_run_records_cannot_be_read(tmp_path, monkey
     assert module.calls == 1
     assert [job.job_id for job in outcome.completed] == [job_id]
     assert not outcome.deferred
+
+
+def test_recovery_reads_back_only_to_latest_completed_matching_attempt(tmp_path, monkeypatch):
+    import json
+
+    store = _record_store(tmp_path)
+    meta = {"job_id": "demo", "job_attempt": 1}
+    for i in range(24):
+        store.append_new(kind="recipe", title=f"old {i}", metadata=meta)
+    latest = store.append_new(kind="recipe", title="saved", metadata=meta)
+    store.append_new(kind="recipe", title="failed", metadata=meta, status="failed")
+    store.append_new(kind="recipe", title="new attempt", metadata={**meta, "job_attempt": 2})
+    store.append_new(kind="recipe", title="other", metadata={**meta, "job_id": "other"})
+
+    calls = 0
+    loads = json.loads
+
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return loads(*args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", counted)
+    assert jobs._saved_run_record(store, "demo", 1) == latest
+    assert calls == 4
+
+
+def test_recovery_still_supports_injected_records_only_stores(tmp_path):
+    store = _record_store(tmp_path)
+    meta = {"job_id": "demo", "job_attempt": 1}
+    store.append_new(kind="recipe", title="first", metadata=meta)
+    latest = store.append_new(kind="recipe", title="second", metadata=meta)
+
+    class RecordsOnly:
+        def records(self, *, strict):
+            assert strict
+            return store.records(strict=True)
+
+    assert jobs._saved_run_record(RecordsOnly(), "demo", 1) == latest
+    assert jobs._saved_run_record(RecordsOnly(), "missing", 1) is None
+
+
+def test_restoring_a_saved_partial_recipe_keeps_the_finish_reason(tmp_path):
+    store = JobStore(tmp_path / "jobs.jsonl")
+    job_id = _add_recipe_job(store.path)
+    job = store.get(job_id)
+    store._append_event_locked(
+        job_id=job_id, event_type=JOB_EVENT_STARTED, status="running", spec=job.spec, attempt=1,
+    )
+    records = _record_store(tmp_path)
+    run = recipes.RecipeRun(
+        recipe=recipes.get_recipe("pr-review"), output="draft", finish_reason="length"
+    )
+    recipes.write_recipe_record(run, store=records, metadata={"job_id": job_id, "job_attempt": 1})
+    outcome = run_pending_jobs(store, pool_factory=lambda: pytest.fail("redispatch"), record_store=records)
+    [finished] = outcome.completed
+    assert finished.output == "draft" and finished.attempt_metadata["finish_reason"] == "length"
+
+
+def test_jobs_cli_reports_deferred_recovery_and_can_retry(tmp_path, monkeypatch, capsys):
+    from freellmpool.cli import main
+
+    monkeypatch.setenv("FREELLMPOOL_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("FREELLMPOOL_JOBS_PATH", str(tmp_path / "jobs.jsonl"))
+    store = JobStore()
+    job_id = _add_recipe_job(store.path)
+    job = store.get(job_id)
+    store._append_event_locked(
+        job_id=job_id, event_type=JOB_EVENT_STARTED, status="running", spec=job.spec, attempt=1,
+    )
+    records = _record_store(tmp_path)
+    result = recipes.RecipeRun(recipe=recipes.get_recipe("pr-review"), output="saved")
+    recipes.write_recipe_record(
+        result, store=records, metadata={"job_id": job_id, "job_attempt": 1}
+    )
+
+    def no_dispatch():
+        pytest.fail("a saved attempt must not be dispatched twice")
+
+    monkeypatch.setattr(jobs, "_default_pool_factory", lambda _: no_dispatch)
+    before = store.path.read_bytes()
+    monkeypatch.setenv("FREELLMPOOL_RUN_RECORDS_PATH", str(tmp_path))  # not a readable journal
+    assert main(["jobs", "run"]) == 3
+    assert "deferred:  1" in capsys.readouterr().out
+    assert store.path.read_bytes() == before
+
+    monkeypatch.setenv("FREELLMPOOL_RUN_RECORDS_PATH", str(records.path))
+    assert main(["jobs", "run"]) == 0
+    assert store.get(job_id).output == "saved"
+    assert len(store.events()) == 3
+
+
+@pytest.mark.parametrize("kind", ["ask", "recipe"])
+@pytest.mark.parametrize("after", [False, True], ids=["before", "on-close"])
+def test_job_completion_survives_a_transient_journal_error(tmp_path, monkeypatch, kind, after):
+    path = tmp_path / "jobs.jsonl"
+    (_add_ask_job if kind == "ask" else _add_recipe_job)(path)
+    pool, module = _Pool(), _RecipeModule()
+    records = _record_store(tmp_path)
+    append = JobStore._append_locked
+    failed = False
+
+    def interrupt(self, event):
+        nonlocal failed
+        if event.event == JOB_EVENT_COMPLETED and not failed:
+            failed = True
+            if after:
+                append(self, event)
+            raise OSError("temporary journal error")
+        return append(self, event)
+
+    monkeypatch.setattr(JobStore, "_append_locked", interrupt)
+    outcome = run_pending_jobs(
+        JobStore(path), pool_factory=lambda: pool, recipes_module=module, record_store=records,
+    )
+    assert failed and pool.calls + module.calls == 1
+    assert not outcome.failed and not outcome.deferred
+    [result] = outcome.completed
+    assert result.output == "answer" and result.attempt == 1
+    assert [event.event for event in JobStore(path).events()] == [
+        JOB_EVENT_QUEUED, JOB_EVENT_STARTED, JOB_EVENT_COMPLETED,
+    ]
+    assert len(records.records()) == int(kind == "recipe")
+
+
+@pytest.mark.parametrize("after", [False, True], ids=["before", "on-close"])
+def test_job_resolves_a_transient_record_write_without_duplicate_records(
+    tmp_path, monkeypatch, after
+):
+    path = tmp_path / "jobs.jsonl"
+    _add_recipe_job(path)
+    records = _record_store(tmp_path)
+    module = _RecipeModule()
+    append = records.append_new
+    failed = False
+
+    def interrupt(**kwargs):
+        nonlocal failed
+        if not failed:
+            failed = True
+            if after:
+                append(**kwargs)
+            raise OSError("temporary result write error")
+        return append(**kwargs)
+
+    monkeypatch.setattr(records, "append_new", interrupt)
+    outcome = run_pending_jobs(
+        JobStore(path), pool_factory=object, recipes_module=module, record_store=records,
+    )
+    assert failed and module.calls == 1
+    [result] = outcome.completed
+    [saved] = records.records()
+    assert result.run_id == saved.run_id
+    assert result.output == saved.output == "answer"
+
+
+def test_saved_result_outlives_queue_write_outage(tmp_path, monkeypatch):
+    path = tmp_path / "jobs.jsonl"
+    _add_recipe_job(path)
+    module = _RecipeModule()
+    records = _record_store(tmp_path)
+    append = JobStore._append_locked
+
+    def interrupt(self, event):
+        if event.event == JOB_EVENT_COMPLETED:
+            raise OSError("temporarily unable to log completion")
+        return append(self, event)
+
+    def run():
+        return run_pending_jobs(
+            JobStore(path), pool_factory=object, recipes_module=module, record_store=records,
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(JobStore, "_append_locked", interrupt)
+        for _ in range(2):
+            attempt = run()
+            assert not attempt.failed and len(attempt.deferred) == 1
+    [result] = run().completed
+    [saved] = records.records()
+    assert result.run_id == saved.run_id
+    assert result.output == "answer" and result.attempt == 1
+    assert module.calls == 1
+
+
+def test_ambiguous_recipe_write_defers_before_dispatching_more_jobs(tmp_path, monkeypatch):
+    path = tmp_path / "jobs.jsonl"
+    first = _add_recipe_job(path)
+    later = _add_ask_job(path)
+    module = _RecipeModule()
+    pool = _Pool()
+    records = _record_store(tmp_path)
+    append = records.append_new
+
+    def close_error(**kwargs):
+        append(**kwargs)
+        raise OSError("local result closed with an error")
+
+    def unreadable(*args, **kwargs):
+        raise OSError("cannot confirm whether the result was written")
+
+    def run():
+        return run_pending_jobs(
+            JobStore(path), pool_factory=lambda: pool, recipes_module=module, record_store=records,
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(records, "append_new", close_error)
+        patch.setattr(records, "latest_matching", unreadable)
+        outcome = run()
+        assert [job.job_id for job in outcome.deferred] == [first]
+        assert not outcome.failed and pool.calls == 0
+    assert [job.job_id for job in run().completed] == [first, later]
+    assert module.calls == pool.calls == len(records.records()) == 1
+
+
+def test_cancel_between_completion_retries_still_wins(tmp_path, monkeypatch):
+    path = tmp_path / "jobs.jsonl"
+    job_id = _add_ask_job(path)
+    pool = _Pool()
+    append = JobStore._append_event_locked
+    interrupted = False
+
+    def interrupt(self, **kwargs):
+        nonlocal interrupted
+        if kwargs["event_type"] == JOB_EVENT_COMPLETED and not interrupted:
+            interrupted = True
+            JobStore(path).cancel(job_id)
+            raise OSError("queue write unavailable")
+        return append(self, **kwargs)
+
+    monkeypatch.setattr(JobStore, "_append_event_locked", interrupt)
+    outcome = run_pending_jobs(JobStore(path), pool_factory=lambda: pool)
+    assert [job.job_id for job in outcome.cancelled] == [job_id]
+    assert pool.calls == 1 and not outcome.completed and not outcome.failed
+    assert [event.event for event in JobStore(path).events()] == [
+        JOB_EVENT_QUEUED, JOB_EVENT_STARTED, JOB_EVENT_CANCELLED,
+    ]
+
+
+@pytest.mark.parametrize("kind", ["ask", "recipe"])
+def test_job_survives_a_missed_queue_read_after_the_answer(tmp_path, monkeypatch, kind):
+    path = tmp_path / "jobs.jsonl"
+    (_add_ask_job if kind == "ask" else _add_recipe_job)(path)
+    pool = _Pool()
+    module = _RecipeModule()
+    records = _record_store(tmp_path)
+    original = Path.open
+    missed = False
+
+    def interrupt(self, mode="r", *args, **kwargs):
+        nonlocal missed
+        if self == path and mode == "rb" and (pool.calls or module.calls) and not missed:
+            missed = True
+            raise OSError("temporary local queue read error")
+        return original(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", interrupt)
+    outcome = run_pending_jobs(
+        JobStore(path), pool_factory=lambda: pool, recipes_module=module, record_store=records,
+    )
+    assert missed and pool.calls + module.calls == 1
+    [result] = outcome.completed
+    assert result.output == "answer" and result.attempt == 1
+    assert len(records.records()) == int(kind == "recipe")
+
+
+def test_partial_replay_resets_before_retry_and_gives_up_if_still_unreadable(tmp_path, monkeypatch):
+    path = tmp_path / "jobs.jsonl"
+    job_id = _add_ask_job(path)
+    cursor = jobs._JobReplay()
+    cursor.refresh(path)
+    JobStore(path).cancel(job_id)
+    events = cursor.events
+    reads = 0
+
+    def partial(path):
+        nonlocal reads
+        reads += 1
+        for event in events(path):
+            yield event
+            raise OSError("local storage unavailable after one event")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cursor, "events", partial)
+        with pytest.raises(OSError, match="storage unavailable"):
+            cursor.refresh(path)
+    cursor.refresh(path)
+    assert cursor.jobs[job_id] == JobStore(path).get(job_id)
+    assert reads == 2

@@ -172,3 +172,31 @@ def test_conformance_record_keeps_evidence_on_read_error(tmp_path, monkeypatch):
     assert path.read_text(encoding="utf-8") == before
     store.record(provider, "m2", "chat", status="pass", classification="ok")
     assert set(store.snapshot()["targets"]) == {"groq/m1", "groq/m2"}
+
+
+@pytest.mark.parametrize("kind", ["quota", "stats"])
+def test_snapshot_keeps_known_counts_once_during_read_failure(tmp_path, monkeypatch, kind):
+    path = tmp_path / "counts.json"
+    if kind == "quota":
+        store = QuotaStore(path=path, clock=_clock, flush_every=32, flush_interval=60)
+
+        def record(n):
+            store.record("alpha", "m", n)
+
+        key = "alpha::m"
+    else:
+        store = StatsStore(path=path, clock=_clock, flush_every=32, flush_interval=60)
+
+        def record(n):
+            store.add(requests=n)
+
+        key = "requests"
+    record(5)
+    store.flush()
+    record(2)
+    with _unreadable(monkeypatch, path):
+        during = store.snapshot().get(key)
+        store.flush()
+        again = store.snapshot().get(key)
+    store.flush()
+    assert during == again == store.snapshot()[key] == 7

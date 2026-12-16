@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import tomllib
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 from freellmpool.artifacts import RunRecordStore
 from freellmpool.models import Reply
@@ -150,8 +153,6 @@ def test_recipe_run_second_opinion_uses_panel_helper(monkeypatch):
 
 
 def test_panel_recipe_with_no_successful_answer_is_an_error(monkeypatch):
-    import pytest
-
     import freellmpool.recipes as recipes
     from freellmpool.recipes import RecipeError
 
@@ -552,3 +553,129 @@ def test_queued_recipe_skips_credential_validation_output(monkeypatch, tmp_path)
     assert len(outcome.failed) == 2
     assert all("credential" in (JobStore(jobs_path).get(job.job_id).last_error or "") for job in outcome.failed)
     assert captured == {}
+
+
+@pytest.mark.parametrize(
+    ("recipe", "flag"), [("launch-copy-critic", "--input"), ("repo-summary", "--path")]
+)
+def test_recipe_file_selection_never_consumes_stdin(
+    recipe, flag, tmp_path, monkeypatch, capsys
+):
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    source = tmp_path / "draft.txt"
+    source.write_text("specific draft", encoding="utf-8")
+
+    class FakePool:
+        def ask(self, prompt, **kwargs):
+            assert "specific draft" in prompt
+            return Reply(text="checked", provider_id="fake", model="reviewer", raw={})
+
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: FakePool()))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: pytest.fail("read unused pipe"))
+    assert main(["recipe", "run", recipe, flag, str(source)]) == 0
+    assert capsys.readouterr().out.strip() == "checked"
+
+
+@pytest.mark.parametrize("field", ["input", "validation_output"])
+def test_whitespace_does_not_satisfy_required_recipe_variables(field):
+    recipe = get_recipe("metaswarm-worker-review")
+    values = {"input": "draft", "validation_output": "passed"}
+    values[field] = " \t\n"
+    with pytest.raises(MissingRecipeVariableError, match=field):
+        render_prompt(recipe, values)
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter", None])
+def test_partial_recipe_text_keeps_its_notice_separate_in_both_reports(tmp_path, reason):
+    from freellmpool.reports import render_html_report, render_markdown_report
+
+    class FakePool:
+        def ask(self, *args, **kwargs):
+            return Reply("draft", "alpha", "model", {}, finish_reason=reason)
+
+    run = run_recipe(FakePool(), get_recipe("pr-review"), input_text="diff")
+    assert run.output == "draft" and run.finish_reason == reason
+    store = RunRecordStore(tmp_path / "records.jsonl")
+    record = write_recipe_record(run, store=store)
+    assert record.output == "draft" and record.metadata.get("finish_reason") == reason
+    for render in (render_markdown_report, render_html_report):
+        output = render(record)
+        assert "draft" in output
+        assert ("incomplete" in output) == bool(reason)
+        if reason:
+            assert reason in output
+
+
+def test_text_recipe_uses_task_from_role():
+    class Reader:
+        def ask(self, prompt, **kwargs):
+            assert kwargs["task"] == "grounded-reading"
+            return Reply(text="ok", provider_id="local", model="reader", raw={})
+
+    recipe = replace(get_recipe("pr-review"), role="grounded-reader")
+    assert run_recipe(Reader(), recipe, input_text="proposal").output == "ok"
+
+
+@pytest.mark.parametrize(
+    ("role", "limit", "expected_limit", "task", "temperature"),
+    [
+        ("grounded-reader", None, 1024, "grounded-reading", 0.0),
+        ("critic", None, 512, None, 0.1),
+        ("coder", 75, 75, None, 0.0),
+    ],
+)
+def test_panel_recipe_uses_role_defaults_unless_overridden(
+    monkeypatch, role, limit, expected_limit, task, temperature
+):
+    def panel(pool, *, prompt, **kwargs):
+        assert kwargs["max_tokens"] == expected_limit
+        assert kwargs.get("task") == task
+        assert kwargs.get("temperature", 0.0) == temperature
+        return PanelResult(
+            prompt=prompt,
+            answers=(PanelAnswer("local", "a", "local/a", "local", "ok", 1),),
+            requested_count=2,
+            selected_count=1,
+            max_tokens=expected_limit,
+        )
+
+    monkeypatch.setattr("freellmpool.recipes.run_panel", panel)
+    recipe = replace(get_recipe("second-opinion"), role=role)
+    result = run_recipe(object(), recipe, input_text="proposal", opinions=2, max_tokens=limit)
+    assert "ok" in result.output
+
+
+@pytest.mark.parametrize("field", ["--input", "--validation-output-file"])
+@pytest.mark.parametrize("encoding", ["cp1252", "utf-16"])
+def test_explicit_non_utf8_recipe_files_do_not_dispatch_placeholders(
+    tmp_path, monkeypatch, capsys, field, encoding,
+):
+    from freellmpool.cli import main
+    from freellmpool.router import Pool
+
+    source = tmp_path / "draft.txt"
+    source.write_bytes("Café".encode(encoding))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+    monkeypatch.setattr(Pool, "from_default_config", lambda: pytest.fail("unexpected dispatch"))
+    args = ["pr-review"] if field == "--input" else ["metaswarm-worker-review", "draft"]
+    assert main(["recipe", "run", *args, field, str(source)]) == 3
+    assert "UTF-8" in capsys.readouterr().err
+
+
+def test_explicit_recipe_input_strips_only_the_file_signature(tmp_path):
+    from freellmpool.recipes import read_input_file
+
+    source = tmp_path / "review.txt"
+    source.write_text("Café\ufeff", encoding="utf-8-sig")
+    assert read_input_file(str(source)) == "Café\ufeff"
+
+
+def test_utf8_character_split_by_input_cap_is_not_an_encoding_error(tmp_path, monkeypatch):
+    from freellmpool import recipes
+
+    source = tmp_path / "review.txt"
+    source.write_text("abcd東京", encoding="utf-8")
+    monkeypatch.setattr(recipes, "_MAX_PATH_TOTAL_BYTES", 6)
+    assert recipes.read_input_file(str(source)) == "abcd\n<truncated>"

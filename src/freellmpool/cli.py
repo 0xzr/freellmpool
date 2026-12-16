@@ -10,16 +10,20 @@ freellmpool proxy                run the OpenAI-compatible proxy server
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import shlex
 import sys
-from typing import Any, cast
+from collections.abc import Callable
+from typing import Any, TextIO, cast
 
 from . import __version__
 from .config import (
+    config_read_snapshot,
     configured_providers,
     effective_env,
     load_catalog,
+    missing_provider_env,
     resolve_model_selection,
     settings,
 )
@@ -42,36 +46,129 @@ from .mode import (
     WISE_DEFAULT_ROUTING,
     WISE_EXPENSIVE_MODEL_THRESHOLD,
     WISE_TOKENMAX_DEFAULT_MODELS,
+    WiseQuotaExhausted,
     confirm_expensive_operation,
     declared_quota_exhausted,
     declared_targets,
     is_wise_enabled,
+    remaining_lookup,
     render_quota_wise_status,
     shared_allowance,
-    target_remaining,
-    targets_with_declared_headroom,
+    wise_prompt_target,
 )
+from .models import incomplete_output_note, text_output_error
 from .panel import render_panel_markdown, run_panel
-from .quota import QuotaStore
+from .quota import QuotaStore, default_quota_path
 from .roles import format_roles, get_role
-from .router import Pool, Target, _parsed_json
+from .router import _JSON_FENCE, Pool, Target, _parsed_json
 from .routing_modes import PUBLIC_ROUTING_ALIASES, routing_override
 from .savings import format_saved
 from .task_quality import TASK_HINTS
 
 
+def _foreground_pool(args: argparse.Namespace) -> Pool:
+    """Keep a one-shot command's pending writes scoped to this invocation."""
+    pool = Pool.from_default_config()
+    args._flush_usage = getattr(pool, "flush", None)
+    return pool
+
+
+class _StdinError(OSError):
+    """A redirected input stream failed before a prompt could be assembled."""
+
+
 def _read_stdin() -> str:
-    if sys.stdin is None or sys.stdin.isatty():
-        return ""
-    return sys.stdin.read()
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return ""
+        return sys.stdin.read()
+    except (OSError, ValueError) as exc:
+        # Includes closed streams and decoding errors. Never dispatch just
+        # the command-line half of an incomplete piped prompt.
+        raise _StdinError(f"could not read stdin: {exc}") from exc
 
 
-def _runtime_catalog() -> Any:
+def _finite_number(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise argparse.ArgumentTypeError("expected a finite number")
+    return number
+
+
+def _positive_timeout(value: str) -> float:
+    timeout = _finite_number(value)
+    if timeout <= 0:
+        raise argparse.ArgumentTypeError("expected a positive timeout")
+    return timeout
+
+
+def _positive_tokens(value: str) -> int:
+    count = int(value)
+    if count <= 0:
+        raise argparse.ArgumentTypeError("expected a positive token count")
+    return count
+
+
+def _nonnegative_count(value: str) -> int:
+    count = int(value)
+    if count < 0:
+        raise argparse.ArgumentTypeError("expected a non-negative count")
+    return count
+
+
+def _listen_port(value: str) -> int:
+    port = int(value)
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError("expected a port from 0 to 65535")
+    return port
+
+
+def _client_port(value: str) -> int:
+    port = int(value)
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("expected a port from 1 to 65535")
+    return port
+
+
+def _provider_ids(value: str) -> list[str]:
+    """Normalize an explicit CLI selection; blank input must not mean every provider."""
+    ids = list(dict.fromkeys(part.strip() for part in value.split(",") if part.strip()))
+    if not ids:
+        raise argparse.ArgumentTypeError("expected at least one provider id")
+    return ids
+
+
+def _runtime_catalog(env: dict[str, str] | None = None) -> Any:
     """Built-in plus registered/entry-point providers, merged by provider id."""
 
     from .plugins import with_registered_providers
 
-    return with_registered_providers(load_catalog())
+    return with_registered_providers(load_catalog() if env is None else load_catalog(env=env))
+
+
+def _pool_mode_settings(pool: Pool, env: dict[str, str]) -> dict[str, Any]:
+    """Read settings separately only for pools built without the config factory."""
+    snapshot = getattr(pool, "_mode_settings", None)
+    return snapshot if isinstance(snapshot, dict) else settings(env)
+
+
+class _PanelDeclined(Exception):
+    """No panel workers should run without confirmation in wise mode."""
+
+
+def _panel_check(assume_yes: bool, option: str) -> Callable[[int], None]:
+    def confirm(width: int) -> None:
+        if width > WISE_EXPENSIVE_MODEL_THRESHOLD and not confirm_expensive_operation(
+            f"panel of {width} models", assume_yes=assume_yes, limit_option=option,
+        ):
+            raise _PanelDeclined
+
+    return confirm
+
+
+def _wise_pool(pool: Pool) -> bool:
+    env = cast("dict[str, str]", getattr(pool, "env", os.environ))
+    return is_wise_enabled(env, settings=_pool_mode_settings(pool, env))
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
@@ -100,20 +197,20 @@ def cmd_ask(args: argparse.Namespace) -> int:
         json_rule = "Respond with a single valid JSON value and nothing else — no prose, no markdown fences."
         system = f"{system}\n{json_rule}" if system else json_rule
 
-    pool = Pool.from_default_config()
-
-    # `--model provider/model` is shorthand for `--providers provider --model model`
-    # (any provider id in this pool counts as a prefix). With `--providers`, the model
-    # is used literally on those providers.
-    provider_filter, model_filter = resolve_model_selection(
-        args.model or None,
-        args.providers.split(",") if args.providers else None,
-        {p.id for p in pool.providers} if args.model else None,
-        catalog=pool.providers if args.model else (),
-    )
-
-    pool_env = cast("dict[str, str]", getattr(pool, "env", os.environ))
-    mode_settings = settings(pool_env)
+    # Resolve a one-shot request against the same settings revision as the
+    # pool. Long-lived gateways may still pick up new aliases between calls.
+    with config_read_snapshot():
+        pool = _foreground_pool(args)
+        pool_env = cast("dict[str, str]", getattr(pool, "env", os.environ))
+        mode_settings = _pool_mode_settings(pool, pool_env)
+        # With --providers the model remains a literal, including slash IDs.
+        provider_filter, model_filter = resolve_model_selection(
+            args.model or None,
+            args.providers,
+            {p.id for p in pool.providers} if args.model else None,
+            env=pool_env,
+            catalog=pool.providers if args.model else (),
+        )
     has_routing_config = bool(pool_env.get("FREELLMPOOL_ROUTING") or mode_settings.get("routing"))
     wise = is_wise_enabled(pool_env, override=args.mode, settings=mode_settings)
     max_tokens = args.max_tokens
@@ -131,10 +228,10 @@ def cmd_ask(args: argparse.Namespace) -> int:
     routing = routing_override(args.routing) if args.routing is not None else None
     if args.routing is None and routing is None and role is not None and role.routing is not None:
         routing = role.routing
-    if args.routing is None and routing is None and role is None and wise:
-        routing = WISE_DEFAULT_ROUTING
-    if args.routing is None and routing is None and role is None and args.mode == "normal":
-        if not has_routing_config:
+    if args.routing is None and role is None and not has_routing_config:
+        if wise:
+            routing = WISE_DEFAULT_ROUTING
+        elif args.mode == "normal":
             routing = "fair"
     task = args.task if args.task is not None else (role.task if role is not None else None)
 
@@ -147,41 +244,42 @@ def cmd_ask(args: argparse.Namespace) -> int:
     # single answer and a second-opinion panel alike. "Pinned" means the resolved
     # selection names a provider or model: `--model auto` or an alias for it is not.
     wise_snapshot = None
+    wise_target = None
     if wise and provider_filter is None and model_filter is None:
-        messages = []
-        if system:
-            messages.append({"role": "system", "content": system})
-        messages.append({"role": "user", "content": prompt})
-        targets = pool.rank_targets(
-            messages,
-            routing=routing,
-            model=model_filter,
-            providers=provider_filter,
-            task=task,
-        )
         wise_snapshot = pool.quota.snapshot()
-        if declared_quota_exhausted(targets, wise_snapshot):
+        try:
+            wise_target = wise_prompt_target(
+                pool, prompt, system=system, routing=routing, task=task,
+                max_tokens=max_tokens, snapshot=wise_snapshot,
+            )
+        except WiseQuotaExhausted as exc:
             print(
-                "freellmpool: declared local free quota is exhausted in wise mode; "
+                f"freellmpool: {exc}; "
                 "rerun with an explicit --model or --providers if you want to override.",
                 file=sys.stderr,
             )
             return 4
 
     if second_opinion:
+        # An explicit "auto" uses the pool default even for a panel. In
+        # wise mode the configured pool policy also wins over the fallback.
+        if args.routing is None and routing is None and not wise:
+            routing = "quality"
         result = run_panel(
             pool,
             prompt=prompt,
             system=system,
             n=args.opinions,
-            routing=routing or "quality",
+            routing=routing,
             model=model_filter,
             providers=provider_filter,
             max_tokens=max_tokens,
+            temperature=temperature,
             timeout=args.timeout,
             synthesize=args.synthesize,
             task=task,
             quota_snapshot=wise_snapshot,
+            before_dispatch=_panel_check(args.yes, "--opinions") if wise else None,
         )
         if not result.answers:
             print("freellmpool: no providers configured", file=sys.stderr)
@@ -189,12 +287,9 @@ def cmd_ask(args: argparse.Namespace) -> int:
         print(render_panel_markdown(result, title="freellmpool second opinion panel"))
         return 0 if result.successful_answers else 4
 
-    if wise_snapshot is not None:
-        headroom_targets = targets_with_declared_headroom(targets, wise_snapshot)
-        if headroom_targets:
-            target = headroom_targets[0]
-            provider_filter = [target.provider.id]
-            model_filter = target.model
+    if wise_target is not None:
+        provider_filter = [wise_target.provider.id]
+        model_filter = wise_target.model
     try:
         reply = pool.ask(
             prompt,
@@ -214,16 +309,20 @@ def cmd_ask(args: argparse.Namespace) -> int:
         print(f"freellmpool: {exc}", file=sys.stderr)
         return 4
 
+    if problem := text_output_error(reply):
+        print(f"freellmpool: {problem}", file=sys.stderr)
+        return 4
     text = reply.text
     if args.json:
         text = _strip_fences(text)
     print(text)
     if args.verbose:
-        saved = format_saved(reply.prompt_tokens, reply.completion_tokens)
-        print(
-            f"\n[served by {reply.provider_id}/{reply.model} · {saved}]",
-            file=sys.stderr,
-        )
+        source = f"{reply.provider_id}/{reply.model}"
+        if reply.cached:
+            print(f"\n[cache hit · originally served by {source}]", file=sys.stderr)
+        else:
+            saved = format_saved(reply.prompt_tokens, reply.completion_tokens)
+            print(f"\n[served by {source} · {saved}]", file=sys.stderr)
     if reply.finish_reason:
         hint = "; raise --max-tokens for a longer answer" if reply.finish_reason == "length" else ""
         print(
@@ -248,7 +347,14 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
     swarm. By default its returned answers are synthesized into one answer. The
     genuine rainbow animation runs on a real terminal.
     """
-    from .tokenmax import RAINBOW_BANNER, RainbowThrob, fan_out, parse_max_models, select_targets
+    from .tokenmax import (
+        RAINBOW_BANNER,
+        RainbowThrob,
+        answer_label,
+        fan_out,
+        parse_max_models,
+        select_targets,
+    )
 
     try:
         max_models = parse_max_models(args.max_models)
@@ -266,7 +372,7 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
         print("freellmpool: no prompt provided (pass text or pipe stdin)", file=sys.stderr)
         return 3
 
-    pool = Pool.from_default_config()
+    pool = _foreground_pool(args)
     if not pool.providers:
         print(
             "freellmpool: no providers configured; set at least one API key "
@@ -281,7 +387,7 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
     msgs.append({"role": "user", "content": prompt})
 
     pool_env = cast("dict[str, str]", getattr(pool, "env", os.environ))
-    mode_settings = settings(pool_env)
+    mode_settings = _pool_mode_settings(pool, pool_env)
     has_routing_config = bool(pool_env.get("FREELLMPOOL_ROUTING") or mode_settings.get("routing"))
     wise = is_wise_enabled(pool_env, override=args.mode, settings=mode_settings)
     routing_for_mode = None
@@ -292,22 +398,19 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
             routing_for_mode = "fair"
     wise_has_declared_targets = False
     if wise:
-        if routing_for_mode is None:
-            candidates, _n_providers = select_targets(pool, msgs, None)
-        else:
-            candidates, _n_providers = select_targets(pool, msgs, None, routing=routing_for_mode)
-        wise_has_declared_targets = bool(declared_targets(candidates))
         snapshot = pool.quota.snapshot()
-        if declared_quota_exhausted(candidates, snapshot):
+        candidates, _n_providers = select_targets(
+            pool, msgs, None, routing=routing_for_mode, max_tokens=args.max_tokens,
+            quota_snapshot=snapshot,
+        )
+        wise_has_declared_targets = bool(declared_targets(candidates))
+        if not candidates and declared_quota_exhausted(pool.rank_targets(msgs), snapshot):
             print(
                 "freellmpool: declared local free quota is exhausted in wise mode; "
                 "tokenmax will not fan out to unknown or paid fallback targets implicitly.",
                 file=sys.stderr,
             )
             return 4
-        headroom_targets = targets_with_declared_headroom(candidates, snapshot)
-        if headroom_targets:
-            candidates = headroom_targets
         limit = WISE_TOKENMAX_DEFAULT_MODELS if max_models is None else max_models
         take = shared_allowance(snapshot)
         picks: list[Any] = []
@@ -318,10 +421,9 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
                 picks.append(target)
         n_providers = len({target.provider.id for target in picks})
     else:
-        if routing_for_mode is None:
-            picks, n_providers = select_targets(pool, msgs, max_models)
-        else:
-            picks, n_providers = select_targets(pool, msgs, max_models, routing=routing_for_mode)
+        picks, n_providers = select_targets(
+            pool, msgs, max_models, routing=routing_for_mode, max_tokens=args.max_tokens,
+        )
     if not picks:
         print("freellmpool: no models available to blast", file=sys.stderr)
         return 3
@@ -332,6 +434,7 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
                 return 4
 
     label = f"TOKENMAXXING {len(picks)} models across {n_providers} providers"
+    finishes: dict[int, str] = {}
     with RainbowThrob(label):
         answered, failed = fan_out(
             pool,
@@ -339,7 +442,11 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
             picks,
             max_tokens=args.max_tokens,
             timeout=args.timeout,
+            finish_reasons=finishes,
         )
+    answered = [
+        (answer_label(lbl, finishes.get(i)), text) for i, (lbl, text) in enumerate(answered)
+    ]
 
     print(
         f"{RAINBOW_BANNER} TOKENMAX — {len(picks)} models / {n_providers} providers · "
@@ -364,13 +471,15 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
         try:
             syn_model = None
             syn_providers = None
+            syn_messages = [*msgs[:-1], {"role": "user", "content": syn_prompt}]
             if wise:
-                syn_messages = [{"role": "user", "content": syn_prompt}]
-                syn_targets = pool.rank_targets(syn_messages, routing="quality")
-                syn_headroom = targets_with_declared_headroom(syn_targets, pool.quota.snapshot())
-                if syn_headroom:
-                    syn_model = syn_headroom[0].model
-                    syn_providers = [syn_headroom[0].provider.id]
+                syn_targets = pool.rank_targets(
+                    syn_messages, routing="quality", max_tokens=1024,
+                    quota_snapshot=pool.quota.snapshot(), keep_unfit=True,
+                )
+                if declared_targets(syn_targets):
+                    syn_model = syn_targets[0].model
+                    syn_providers = [syn_targets[0].provider.id]
                 elif wise_has_declared_targets:
                     print(
                         "(synthesis skipped: declared local free quota exhausted in wise mode)",
@@ -378,14 +487,18 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
                     )
                     return 0
             syn = pool.chat(
-                [{"role": "user", "content": syn_prompt}],
+                syn_messages,
                 model=syn_model,
                 providers=syn_providers,
                 routing="quality",
                 max_tokens=1024,
                 timeout=args.timeout,
             )
-            print(f"{RAINBOW_BANNER} SYNTHESIS — via {syn.provider_id}/{syn.model}\n{syn.text}")
+            if problem := text_output_error(syn):
+                print(f"(synthesis failed: {problem})", file=sys.stderr)
+                return 0
+            via = answer_label(f"{syn.provider_id}/{syn.model}", getattr(syn, "finish_reason", None))
+            print(f"{RAINBOW_BANNER} SYNTHESIS — via {via}\n{syn.text}")
         except Exception as exc:  # noqa: BLE001 — synthesis is a bonus, never fatal
             print(f"(synthesis failed: {type(exc).__name__}: {exc})", file=sys.stderr)
     return 0
@@ -394,21 +507,33 @@ def cmd_tokenmax(args: argparse.Namespace) -> int:
 def _strip_fences(text: str) -> str:
     """Remove a leading ```json / ``` fence and trailing ``` if present."""
     t = text.strip()
-    if t.startswith("```"):
-        t = t.split("\n", 1)[1] if "\n" in t else t[3:]
-        if t.rstrip().endswith("```"):
-            t = t.rstrip()[:-3]
-    return t.strip()
+    if not t.startswith("```"):
+        return t
+    fenced = _JSON_FENCE.match(t)
+    if fenced and fenced["label"]:
+        return fenced["body"].strip()
+    body = fenced["body"] if fenced else t[3:]
+    # Non-JSON code labels are accepted by the CLI. Never discard a first
+    # line containing data: the suffix alone might be a different valid value.
+    first, newline, rest = body.partition("\n")
+    label = first.strip()
+    if newline and label.isidentifier() and label not in {"true", "false", "null", "NaN", "Infinity"}:
+        return rest.strip()
+    return body.strip()
 
 
 def cmd_providers(args: argparse.Namespace) -> int:
-    catalog = _runtime_catalog()
-    configured = {p.id for p in configured_providers(catalog)}
+    env = effective_env()
+    catalog = _runtime_catalog(env)
+    configured = {p.id for p in configured_providers(catalog, env)}
     n_models = sum(1 for p in catalog for m in p.models if m.enabled)
     print(f"freellmpool catalog: {len(catalog)} providers, {n_models} models\n")
     for p in catalog:
         mark = "✓" if p.id in configured else "·"
-        status = "configured" if p.id in configured else f"set {p.key_env}"
+        status = "configured"
+        if p.id not in configured:
+            missing = missing_provider_env(p, env)
+            status = f"set {', '.join(missing)}" if missing else "not configured"
         on = sum(1 for m in p.models if m.enabled)
         off = len(p.models) - on
         count = f"{on} models" + (f" (+{off} off)" if off else "")
@@ -421,8 +546,8 @@ def cmd_providers(args: argparse.Namespace) -> int:
 def cmd_providers_health(args: argparse.Namespace) -> int:
     from .healthcheck import render_health_table, run_healthcheck
 
-    pool = Pool.from_default_config()
-    provider_filter = args.providers.split(",") if args.providers else None
+    pool = _foreground_pool(args)
+    provider_filter = args.providers
     rows = run_healthcheck(
         pool,
         model=args.model,
@@ -436,12 +561,13 @@ def cmd_providers_health(args: argparse.Namespace) -> int:
 def cmd_models(args: argparse.Namespace) -> int:
     import json
 
-    catalog = _runtime_catalog()
-    configured = {p.id for p in configured_providers(catalog)}
-    conformance = ConformanceStore(env=effective_env())
-    conformance_snapshot = conformance.snapshot()
-    only = set(args.providers.split(",")) if args.providers else None
+    env = effective_env()
+    catalog = _runtime_catalog(env)
+    configured = {p.id for p in configured_providers(catalog, env)}
+    only = set(args.providers) if args.providers else None
     if args.json:
+        conformance = ConformanceStore(env=env)
+        conformance_snapshot = conformance.snapshot()
         rows = []
         for provider in catalog:
             if (only is not None and provider.id not in only) or (
@@ -451,11 +577,7 @@ def cmd_models(args: argparse.Namespace) -> int:
             for model in provider.models:
                 if not model.enabled and not args.all:
                     continue
-                evidence = conformance.evidence(
-                    provider,
-                    model.name,
-                    snapshot=conformance_snapshot,
-                )
+                evidence = conformance.evidence(provider, model.name, snapshot=conformance_snapshot)
                 rows.append(
                     {
                         "provider": provider.id,
@@ -474,26 +596,34 @@ def cmd_models(args: argparse.Namespace) -> int:
         return 0
 
     shown = 0
+    example: tuple[bool, str] | None = None
     for p in catalog:
         if only is not None and p.id not in only:
             continue
         if args.configured_only and p.id not in configured:
             continue
+        visible = [m for m in p.models if m.enabled or args.all]
+        if not visible:
+            continue
         mark = "✓" if p.id in configured else "·"
         keyless = "  (keyless)" if p.keyless and p.id in configured else ""
         print(f"\n{mark} {p.id}  —  {p.label}{keyless}")
-        for m in p.models:
-            if not m.enabled and not args.all:
-                continue
+        for m in visible:
             shown += 1
+            # Show an enabled, automatic choice from this listing, preferring
+            # configured providers. Do not advertise a disabled or pin-only run.
+            if m.enabled and m.auto and (example is None or (not example[0] and p.id in configured)):
+                example = (p.id in configured, f"{p.id}/{m.name}")
             tag = "  (off by default)" if not m.enabled else ""
             print(f"    {p.id}/{m.name}{tag}")
     if shown == 0:
         print("No models match. Try `freellmpool providers` to see configuration status.")
         return 0
+    if example is None:
+        return 0
     print(
-        f"\nPass any id above to `--model`, e.g. "
-        f'`freellmpool ask -m {catalog[0].id}/{catalog[0].models[0].name} "hi"`,'
+        "\nPass an enabled id above to `--model`, e.g. "
+        f'`freellmpool ask -m {example[1]} "hi"`,'
     )
     print("or just `--model <model-name>` to use that model on any provider that has it.")
     return 0
@@ -502,7 +632,7 @@ def cmd_models(args: argparse.Namespace) -> int:
 def cmd_benchmark(args: argparse.Namespace) -> int:
     from .benchmark import benchmark, render_table
 
-    pool = Pool.from_default_config()
+    pool = _foreground_pool(args)
     if not pool.providers:
         print(
             "freellmpool: no providers configured; set at least one API key "
@@ -510,9 +640,12 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 3
-    provider_filter = args.providers.split(",") if args.providers else None
+    provider_filter = args.providers
+    count = sum(
+        1 for p in pool.providers if provider_filter is None or p.id in provider_filter
+    )
     print(
-        f"Benchmarking {len(pool.providers)} providers "
+        f"Benchmarking {count} provider{'s' if count != 1 else ''} "
         f"(one model each{', pinned' if args.model else ''})...",
         file=sys.stderr,
     )
@@ -527,8 +660,7 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
 
 
 def cmd_quota(args: argparse.Namespace) -> int:
-    store = QuotaStore()
-    snap = store.snapshot()
+    snap = QuotaStore(path=default_quota_path(effective_env())).snapshot()
     if not snap:
         print("No usage recorded today (UTC).")
         return 0
@@ -540,7 +672,7 @@ def cmd_quota(args: argparse.Namespace) -> int:
 
 def cmd_quota_wise_status(args: argparse.Namespace) -> int:
     pool = Pool.from_default_config()
-    mode_settings = settings(pool.env)
+    mode_settings = _pool_mode_settings(pool, pool.env)
     print(
         render_quota_wise_status(
             pool.providers,
@@ -551,10 +683,10 @@ def cmd_quota_wise_status(args: argparse.Namespace) -> int:
     return 0
 
 
-def _quota_leaderboard(limit: int = 5) -> list[tuple[str, float]]:
+def _quota_leaderboard(env: dict[str, str], limit: int = 5) -> list[tuple[str, float]]:
     """Top providers by requests served today, as (id, fraction-of-leader)."""
     totals: dict[str, int] = {}
-    for key, count in QuotaStore().snapshot().items():
+    for key, count in QuotaStore(path=default_quota_path(env)).snapshot().items():
         pid = key.split("::", 1)[0]
         totals[pid] = totals.get(pid, 0) + int(count)
     ranked = sorted(totals.items(), key=lambda kv: -kv[1])[:limit]
@@ -563,9 +695,9 @@ def _quota_leaderboard(limit: int = 5) -> list[tuple[str, float]]:
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
-    from .stats import StatsStore
+    from .stats import StatsStore, default_stats_path
 
-    snap = StatsStore().snapshot()
+    snap = StatsStore(path=default_stats_path(effective_env())).snapshot()
     tokens = snap["prompt_tokens"] + snap["completion_tokens"]
     print("freellmpool — lifetime (served free):")
     print(f"  requests:    {snap['requests']:,}")
@@ -580,21 +712,36 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_markup(text: str) -> None:
+    """Keep redirected SVG and HTML valid and readable on legacy output pipes."""
+    encoding = getattr(sys.stdout, "encoding", None)
+    if encoding and not encoding.lower().startswith("utf"):
+        # The documents assume UTF-8. Use character references, not code-page
+        # bytes or JSON escapes, so readers recover the original Unicode text.
+        text = text.encode("ascii", "xmlcharrefreplace").decode("ascii")
+    print(text)
+
+
 def cmd_badge(args: argparse.Namespace) -> int:
     from . import svg
-    from .stats import StatsStore
+    from .stats import StatsStore, default_stats_path
 
-    snap = StatsStore().snapshot()
+    env = effective_env()
+    snap = StatsStore(path=default_stats_path(env)).snapshot()
     if args.summary:
-        out = svg.summary_svg(snap, _quota_leaderboard())
+        out = svg.summary_svg(snap, _quota_leaderboard(env))
     else:
         out = svg.badge_svg(snap, metric=args.metric)
     if args.output:
-        with open(args.output, "w", encoding="utf-8") as fh:
-            fh.write(out)
+        try:
+            with open(args.output, "w", encoding="utf-8") as fh:
+                fh.write(out)
+        except OSError as exc:
+            print(f"freellmpool badge: could not write output: {exc}", file=sys.stderr)
+            return 3
         print(f"wrote {args.output}", file=sys.stderr)
     else:
-        print(out)
+        _print_markup(out)
     return 0
 
 
@@ -632,11 +779,17 @@ def cmd_keys_checklist(args: argparse.Namespace) -> int:
     report = build_capacity_report(target=args.target, inventory=load_inventory())
     todo = report.checklist()
     if not todo:
-        print(f"Enough healthy providers: {report.healthy_count}/{args.target}.")
+        if report.needs_action:
+            print(f"Only {report.healthy_count}/{args.target} healthy providers. "
+                  "No missing settings to add. Run 'ffp keys status --all' for details.")
+        else:
+            print(f"Enough healthy providers: {report.healthy_count}/{args.target}.")
         return 0
     print(f"Manual key checklist to reach {args.target} healthy providers:")
     for row in todo:
-        print(f"  - {row.provider_id}: create a key manually, then set {row.key_env}")
+        needs_key = not row.keyless and row.key_env in row.missing_env
+        prefix = "create a key manually, then " if needs_key else ""
+        print(f"  - {row.provider_id}: {prefix}{row.reason}")
     return 0
 
 
@@ -868,7 +1021,7 @@ def cmd_keys_add(args: argparse.Namespace) -> int:
 
 def cmd_capacity_status(args: argparse.Namespace) -> int:
     from .capacity import build_capacity_report
-    from .catalog import load_external_catalog, match_local_provider, sync_external_catalog
+    from .catalog import load_external_catalog, partition_external_providers, sync_external_catalog
     from .key_inventory import load_inventory
 
     external: list[Any] = []
@@ -884,14 +1037,14 @@ def cmd_capacity_status(args: argparse.Namespace) -> int:
         external = load_external_catalog()
         cache_note = f"External catalog cache: {len(external)} providers"
 
-    local_catalog = load_catalog()
-    linked = {match_local_provider(item, local_catalog) for item in external}
-    linked.discard(None)
-    external_only = [item for item in external if match_local_provider(item, local_catalog) is None]
-
-    report = build_capacity_report(
-        target=args.target, inventory=load_inventory(), catalog=local_catalog
-    )
+    # The links and the report must describe the same runtime catalog,
+    # including registered additions and replacements by provider id.
+    with config_read_snapshot():
+        local_catalog = _runtime_catalog()
+        report = build_capacity_report(
+            target=args.target, inventory=load_inventory(), catalog=local_catalog
+        )
+    linked, external_only = partition_external_providers(external, local_catalog)
     print(f"LLM capacity: {report.healthy_count}/{args.target} healthy providers")
     print(cache_note)
     if external:
@@ -916,9 +1069,15 @@ def cmd_capacity_status(args: argparse.Namespace) -> int:
 
 
 def cmd_catalog_sync(args: argparse.Namespace) -> int:
+    from http.client import HTTPException
+
     from .catalog import sync_external_catalog
 
-    path, providers = sync_external_catalog(timeout=args.timeout)
+    try:
+        path, providers = sync_external_catalog(timeout=args.timeout)
+    except (OSError, HTTPException, ValueError, RecursionError) as exc:
+        print(f"freellmpool catalog sync: {exc}", file=sys.stderr)
+        return 1
     print(f"Synced {len(providers)} external providers.")
     print(f"Cache: {path}")
     top = providers[:5]
@@ -1082,7 +1241,11 @@ def cmd_capability_sync(args: argparse.Namespace) -> int:
     from .capability import sync_capability_table
 
     aa_key = os.environ.get("FREELLMPOOL_AA_API_KEY")
-    path, stats = sync_capability_table(timeout=args.timeout, aa_api_key=aa_key)
+    try:
+        path, stats = sync_capability_table(timeout=args.timeout, aa_api_key=aa_key)
+    except (OSError, ValueError) as exc:
+        print(f"freellmpool capability sync: {exc}", file=sys.stderr)
+        return 1
     by_source = ", ".join(f"{k}={v}" for k, v in sorted(stats["by_source"].items()))
     print(f"Synced capability scores → {path}")
     print(
@@ -1105,16 +1268,21 @@ def cmd_capability_sync(args: argparse.Namespace) -> int:
 
 
 def cmd_capability_status(args: argparse.Namespace) -> int:
-    from .capability import capability_table, model_capability, user_capability_path
-    from .config import load_catalog
+    from .capability import (
+        benchmark_score,
+        capability_table,
+        model_capability,
+        user_capability_path,
+    )
 
-    table = capability_table()
-    user = user_capability_path()
+    with config_read_snapshot():
+        table = capability_table()
+        user = user_capability_path()
+        names = sorted({m.name for p in _runtime_catalog() for m in p.models})
     print(f"Capability scores: {len(table)} benchmark-scored models")
     print(f"  user cache: {user if user.exists() else '(none — using bundled snapshot)'}")
-    names = sorted({m.name for p in load_catalog() for m in p.models})
     scored = sorted(((model_capability(n, table), n) for n in names), reverse=True)
-    covered = sum(1 for n in names if _in_table(n, table))
+    covered = sum(benchmark_score(n, table) is not None for n in names)
     print(f"  catalog models with a benchmark score: {covered}/{len(names)} (rest use heuristic)")
     print(f"  top {args.limit} catalog models by capability:")
     for cap, name in scored[: args.limit]:
@@ -1143,7 +1311,8 @@ def cmd_conformance_run(args: argparse.Namespace) -> int:
         )
         return 2
     configured = configured_providers(catalog, env)
-    quota = QuotaStore()
+    quota = QuotaStore(path=default_quota_path(env))
+    args._flush_usage = quota.flush
     targets: list[tuple[Any, str]] = []
     if args.include_disabled:
         if not args.provider or not args.model or args.providers or args.all_models:
@@ -1179,8 +1348,8 @@ def cmd_conformance_run(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-        only = {part.strip() for part in args.providers.split(",")} if args.providers else None
-        snapshot = quota.snapshot()
+        only = set(args.providers) if args.providers else None
+        remaining = remaining_lookup(quota.snapshot())
         exhausted = 0
         for provider in configured:
             if only is not None and provider.id not in only:
@@ -1198,7 +1367,7 @@ def cmd_conformance_run(args: argparse.Namespace) -> int:
                 with_quota = [
                     model
                     for model in models
-                    if target_remaining(Target(provider, model.name, model.rpd), snapshot) != 0
+                    if remaining(Target(provider, model.name, model.rpd)) != 0
                 ]
                 exhausted += len(models) - len(with_quota)
                 models = with_quota
@@ -1216,6 +1385,15 @@ def cmd_conformance_run(args: argparse.Namespace) -> int:
         return 3
 
     store = ConformanceStore(env=env)
+    try:
+        store.check_update()
+    except OSError as exc:
+        print(
+            f"freellmpool: cannot update conformance evidence at {store.path} "
+            f"({exc.strerror or type(exc).__name__}); no checks were run",
+            file=sys.stderr,
+        )
+        return 1
     rows: list[dict[str, Any]] = []
     for target_provider, target_model in targets:
         results = run_target_canaries(
@@ -1227,14 +1405,7 @@ def cmd_conformance_run(args: argparse.Namespace) -> int:
             quota=quota,
         )
         try:
-            for feature, result in results.items():
-                store.record(
-                    target_provider,
-                    target_model,
-                    feature,
-                    status=result["status"],
-                    classification=result["classification"],
-                )
+            store.record_many(target_provider, target_model, results)
         except OSError as exc:
             # The store refuses to save over evidence it could not read.
             print(
@@ -1298,7 +1469,7 @@ def cmd_conformance_status(args: argparse.Namespace) -> int:
 
     import json
 
-    state = ConformanceStore().snapshot()
+    state = ConformanceStore(env=effective_env()).snapshot()
     if args.json:
         print(json.dumps(state, separators=(",", ":"), sort_keys=True))
         return 0
@@ -1316,29 +1487,41 @@ def cmd_conformance_status(args: argparse.Namespace) -> int:
     return 0
 
 
-def _in_table(name: str, table: Any) -> bool:
-    from .capability import normalize_model_name
-
-    return normalize_model_name(name) in table
-
-
+@config_read_snapshot()
 def cmd_doctor(args: argparse.Namespace) -> int:
     from .cache import default_cache_path, default_max_entries
     from .catalog import default_external_catalog_path, load_external_catalog
     from .catalog_validation import validate_catalog
-    from .config import config_diagnostics, effective_env, settings, user_catalog_error
+    from .config import (
+        config_diagnostics,
+        effective_env,
+        pool_durations,
+        settings,
+        user_catalog_error,
+    )
     from .key_inventory import default_config_path
 
     env = effective_env()
     cfg = settings()
-    catalog = load_catalog()
+    catalog = _runtime_catalog()
     configured = configured_providers(catalog, env)
     pool = Pool.from_default_config()
     quota_path = pool.quota.path
-    cache_path = default_cache_path()
+    cache_path = default_cache_path(env)
     external_path = default_external_catalog_path()
     external = load_external_catalog(external_path)
     config_issues = config_diagnostics()
+    _, cache_ttl, invalid = pool_durations(env, cfg)
+    for name in invalid:
+        config_issues.append({
+            "code": "setting_value",
+            "message": f"{name} must be a finite, nonnegative number of seconds",
+        })
+    if cache_ttl > 0 and pool._cache is None:
+        config_issues.append({
+            "code": "cache_unavailable",
+            "message": "Cannot open the SQLite cache; check the cache path and permissions",
+        })
     external_note = "missing"
     if external_path.exists():
         import time
@@ -1359,8 +1542,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"providers: {len(configured)}/{len(catalog)} configured")
     print(f"routing: {pool.routing}")
     print(f"quota: {quota_path} ({'exists' if quota_path.exists() else 'new'})")
-    cache_ttl = env.get("FREELLMPOOL_CACHE_TTL") or cfg.get("cache_ttl", 0)
-    print(f"cache: {cache_path} ttl={cache_ttl} max={default_max_entries()}")
+    print(f"cache: {cache_path} ttl={cache_ttl:g} max={default_max_entries(env)}")
     print(
         f"external catalog: {external_path} "
         f"({len(external)} cached provider{'s' if len(external) != 1 else ''}, {external_note})"
@@ -1455,22 +1637,31 @@ def cmd_proxy(args: argparse.Namespace) -> int:
         )
         return 3
 
-    httpd = serve(pool, host=args.host, port=args.port, api_key=proxy_key)
-    n_models = sum(len(p.models) for p in pool.providers)
-    auth_enabled = proxy_key is not None
-    auth_note = "  auth: Bearer key required\n" if auth_enabled else ""
-    base_url = safe_base_url(args.host, args.port)
-    print(
-        f"freellmpool proxy on {base_url}/v1  "
-        f"({len(pool.providers)} providers, {n_models} models)\n"
-        f"{auth_note}"
-        f"  point your OpenAI client at:  OPENAI_BASE_URL={base_url}/v1\n"
-        f"  dashboard:  {base_url}/dashboard\n"
-        f"{format_setup_hints(base_url=base_url, auth_enabled=auth_enabled, token_label=SetupTokenLabel.YOUR_PROXY_KEY)}"
-        "  press Ctrl-C to stop",
-        file=sys.stderr,
-    )
     try:
+        httpd = serve(pool, host=args.host, port=args.port, api_key=proxy_key)
+    except OSError as exc:
+        print(f"freellmpool: cannot start proxy on {args.host}:{args.port}: {exc}", file=sys.stderr)
+        return 3
+    try:
+        n_models = sum(1 for p in pool.providers for m in p.models if m.enabled)
+        auth_enabled = proxy_key is not None
+        auth_note = "  auth: Bearer key required\n" if auth_enabled else ""
+        # A requested port of zero lets the OS choose the actual listener.
+        base_url = safe_base_url(args.host, args.port or httpd.server_port)
+        try:
+            print(
+                f"freellmpool proxy on {base_url}/v1  "
+                f"({len(pool.providers)} providers, {n_models} models)\n"
+                f"{auth_note}"
+                f"  point your OpenAI client at:  OPENAI_BASE_URL={base_url}/v1\n"
+                f"  dashboard:  {base_url}/dashboard\n"
+                f"{format_setup_hints(base_url=base_url, auth_enabled=auth_enabled, token_label=SetupTokenLabel.YOUR_PROXY_KEY)}"
+                "  press Ctrl-C to stop",
+                file=sys.stderr,
+            )
+        except (OSError, ValueError):
+            # A disconnected terminal must not leave the listener open.
+            return 3
         httpd.serve_forever()
     except KeyboardInterrupt:
         s = pool.stats_snapshot()
@@ -1778,7 +1969,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         return 0
 
     if not args.yes and not args.agent and not args.tailnet:
-        print(render_interactive_intro(report))
+        print(render_interactive_intro(report, port=args.port))
         try:
             choice = input("Setup path: ")
         except EOFError:
@@ -1821,17 +2012,23 @@ def cmd_battle(args: argparse.Namespace) -> int:
         print("freellmpool: no prompt provided (pass text or pipe stdin)", file=sys.stderr)
         return 3
 
-    pool = Pool.from_default_config()
+    pool = _foreground_pool(args)
+    wise = _wise_pool(pool)
     result = run_battle(
         pool,
         prompt,
+        quota_snapshot=pool.quota.snapshot() if wise else None,
+        before_dispatch=_panel_check(args.yes, "--models") if wise else None,
         n=args.models,
         max_tokens=args.max_tokens,
         timeout=args.timeout,
-        routing=routing_override(args.routing) if args.routing is not None else "quality",
+        routing=routing_override(args.routing) or pool.routing,
         synthesize=args.synthesize,
     )
     if not result.answers:
+        if wise and pool.providers:
+            print("freellmpool: no eligible models with local quota in wise mode", file=sys.stderr)
+            return 4
         print("freellmpool: no providers configured", file=sys.stderr)
         return 3
     if result.truncated:
@@ -1915,7 +2112,9 @@ def cmd_recipe_run(args: argparse.Namespace) -> int:
 
     try:
         recipe = get_recipe(args.name)
-        stdin = _read_stdin()
+        # File and path inputs take precedence. Reading an unrelated pipe
+        # could block even though collect_recipe_input would discard it.
+        stdin = "" if args.input or recipe.input_mode == "path" else _read_stdin()
         input_text, path = collect_recipe_input(
             recipe,
             prompt=args.prompt or "",
@@ -1926,9 +2125,13 @@ def cmd_recipe_run(args: argparse.Namespace) -> int:
         validation_output = args.validation_output
         if args.validation_output_file:
             validation_output = read_input_file(args.validation_output_file)
+        pool = _foreground_pool(args)
+        wise = _wise_pool(pool)
         result = run_recipe(
-            Pool.from_default_config(),
+            pool,
             recipe,
+            quota_snapshot=pool.quota.snapshot() if wise else None,
+            before_dispatch=_panel_check(args.yes, "--opinions") if wise else None,
             input_text=input_text,
             path=path,
             validation_output=validation_output,
@@ -1937,74 +2140,82 @@ def cmd_recipe_run(args: argparse.Namespace) -> int:
             max_tokens=args.max_tokens,
             timeout=args.timeout,
         )
-    except (RecipeError, NoProvidersConfigured, AllProvidersExhausted) as exc:
+    except (RecipeError, WiseQuotaExhausted, NoProvidersConfigured, AllProvidersExhausted) as exc:
         print(f"freellmpool recipe: {exc}", file=sys.stderr)
         return 3
     except OSError as exc:
         print(f"freellmpool recipe: {exc}", file=sys.stderr)
         return 3
     print(result.output)
+    if note := incomplete_output_note(result.finish_reason):
+        print(f"freellmpool recipe: answer is {note}", file=sys.stderr)
     return 0
+
+
+def _queued_job_payload(args: argparse.Namespace) -> dict[str, object]:
+    """Validate what can be known at enqueue time, without opening input files."""
+    from .jobs import JOB_KIND_ASK, JOB_KIND_RECIPE, JobError, ask_job_role
+    from .recipes import get_recipe
+
+    prompt = args.prompt or ""
+    payload: dict[str, object] = {"prompt": prompt, "timeout": args.timeout}
+    if args.max_tokens is not None:
+        payload["max_tokens"] = args.max_tokens
+    options = {
+        "input": args.input,
+        "path": args.path,
+        "validation_output": args.validation_output,
+        "validation_output_file": args.validation_output_file,
+        "opinions": args.opinions,
+    }
+    if args.recipe is None:
+        if args.synthesize or any(value is not None for value in options.values()):
+            raise JobError("recipe input and panel options require --recipe")
+        if args.role is not None and not args.role.strip():
+            raise JobError("--role requires a role name")
+        if not prompt.strip():
+            if args.role:
+                raise JobError("--role requires a prompt")
+            raise JobError("provide --recipe <name> [prompt] or a prompt with optional --role")
+        role = ask_job_role(args.role)
+        payload.update(kind=JOB_KIND_ASK, role=role.name if role is not None else None)
+        return payload
+
+    if args.role is not None:
+        raise JobError("choose either --recipe or --role, not both")
+    recipe = get_recipe(args.recipe)
+    if recipe.input_mode == "path":
+        if not args.path:
+            raise JobError(f"recipe '{recipe.name}' requires --path <glob>")
+    elif not args.input and not prompt.strip():
+        raise JobError(f"recipe '{recipe.name}' requires a prompt or --input <file>")
+    if "validation_output" in recipe.variables and not (
+        (args.validation_output or "").strip() or args.validation_output_file
+    ):
+        raise JobError(f"recipe '{recipe.name}' requires --validation-output or --validation-output-file")
+
+    # Resolve relative paths at execution from the original working directory.
+    payload.update(kind=JOB_KIND_RECIPE, recipe=recipe.name, cwd=os.getcwd())
+    payload.update({key: value for key, value in options.items() if value is not None})
+    payload.setdefault("opinions", 3)
+    payload["synthesize"] = bool(args.synthesize)
+    return payload
 
 
 def cmd_jobs_add(args: argparse.Namespace) -> int:
     """Queue a recipe or ask job to the local JSONL store."""
-    from .jobs import JOB_KIND_ASK, JOB_KIND_RECIPE, JobError, JobSpec, JobStore, ask_job_role
+    from .jobs import JobError, JobSpec, JobStore
+    from .recipes import RecipeError
 
     try:
-        if args.recipe:
-            spec_payload: dict[str, object] = {
-                "kind": JOB_KIND_RECIPE,
-                "recipe": args.recipe,
-                "prompt": args.prompt or "",
-                # Relative --input, --path and --validation-output-file are
-                # read from here when the job runs, wherever the runner is.
-                "cwd": os.getcwd(),
-            }
-            if args.input:
-                spec_payload["input"] = args.input
-            if args.path:
-                spec_payload["path"] = args.path
-            if args.validation_output is not None:
-                spec_payload["validation_output"] = args.validation_output
-            if args.validation_output_file:
-                spec_payload["validation_output_file"] = args.validation_output_file
-            spec_payload["opinions"] = args.opinions
-            spec_payload["synthesize"] = bool(args.synthesize)
-            if args.max_tokens is not None:
-                spec_payload["max_tokens"] = args.max_tokens
-            spec_payload["timeout"] = args.timeout
-            dedupe = args.recipe if args.dedupe else None
-        elif args.role or args.prompt:
-            if args.role and not args.prompt:
-                print(
-                    "freellmpool jobs add: --role requires a prompt",
-                    file=sys.stderr,
-                )
-                return 2
-            try:
-                role = ask_job_role(args.role)
-            except JobError as exc:
-                print(f"freellmpool jobs add: {exc}", file=sys.stderr)
-                return 2
-            spec_payload = {
-                "kind": JOB_KIND_ASK,
-                "role": role.name if role is not None else None,
-                "prompt": args.prompt or "",
-            }
-            if args.max_tokens is not None:
-                spec_payload["max_tokens"] = args.max_tokens
-            spec_payload["timeout"] = args.timeout
-            dedupe = args.role if args.dedupe else None
-        else:
-            print(
-                "freellmpool jobs add: provide --recipe <name> [prompt] or --role <role> with a prompt",
-                file=sys.stderr,
-            )
-            return 2
+        spec_payload = _queued_job_payload(args)
+    except (JobError, RecipeError) as exc:
+        print(f"freellmpool jobs add: {exc}", file=sys.stderr)
+        return 2
+    try:
         store = JobStore()
         kind = str(spec_payload["kind"])
-        job = store.add(JobSpec(kind=kind, payload=spec_payload, dedupe_key=dedupe))
+        job = store.add(JobSpec(kind=kind, payload=spec_payload), dedupe_by_name=args.dedupe)
     except JobError as exc:
         print(f"freellmpool jobs add: {exc}", file=sys.stderr)
         return 3
@@ -2014,12 +2225,19 @@ def cmd_jobs_add(args: argparse.Namespace) -> int:
 
 
 def cmd_jobs_list(args: argparse.Namespace) -> int:
-    from .jobs import JobStore, render_jobs
+    from .jobs import JOB_KNOWN_STATUSES, JobStore, render_jobs
 
     store = JobStore()
-    if args.status:
-        statuses = {s.strip() for s in args.status.split(",") if s.strip()}
+    if args.status is not None:
+        statuses = {s.strip().lower() for s in args.status.split(",") if s.strip()}
+        if not statuses or not statuses <= JOB_KNOWN_STATUSES:
+            choices = ", ".join(sorted(JOB_KNOWN_STATUSES))
+            print(f"freellmpool jobs list: --status must select from {choices}", file=sys.stderr)
+            return 2
         jobs = [job for job in store.jobs() if job.status in statuses]
+        if not jobs:
+            print("No jobs match the selected status filter.")
+            return 0
     else:
         jobs = store.jobs()
     print(render_jobs(jobs))
@@ -2073,8 +2291,12 @@ def cmd_jobs_run(args: argparse.Namespace) -> int:
     print(render_run_summary(outcome))
     if outcome.halted_by_max_failures:
         return 5
-    if outcome.had_failures:
+    if outcome.had_failures or outcome.halted_by_quota:
         return 4
+    if outcome.deferred:
+        # Recovery could not read its journal. No job failed, but a
+        # foreground caller still needs to retry when storage is available.
+        return 3
     return 0
 
 
@@ -2109,21 +2331,25 @@ def cmd_report_list(args: argparse.Namespace) -> int:
     from .reports import render_record_list
 
     store = RunRecordStore()
-    print(render_record_list(store.recent(limit=args.limit)))
+    print(render_record_list(store.recent(limit=args.limit, strict=True)))
     return 0
 
 
 def cmd_report_last(args: argparse.Namespace) -> int:
     from .artifacts import RunRecordStore
-    from .reports import open_report_path, render_html_report, render_markdown_report, write_report
+    from .reports import open_report_path, write_report_with_text
 
     store = RunRecordStore()
-    record = store.last()
+    record = store.last(strict=True)
     if record is None:
         print("freellmpool report: no run records found", file=sys.stderr)
         return 3
     fmt = "html" if args.html else "md"
-    path = write_report(record, fmt, store=store)
+    try:
+        path, text = write_report_with_text(record, fmt, store=store)
+    except OSError as exc:
+        print(f"freellmpool report: could not write report: {exc}", file=sys.stderr)
+        return 3
     if args.open:
         open_report_path(path)
         return 0
@@ -2131,9 +2357,9 @@ def cmd_report_last(args: argparse.Namespace) -> int:
         print(path)
         return 0
     if args.html:
-        print(render_html_report(record))
+        _print_markup(text)
     else:
-        print(render_markdown_report(record), end="")
+        print(text, end="")
     return 0
 
 
@@ -2142,12 +2368,16 @@ def cmd_report_open(args: argparse.Namespace) -> int:
     from .reports import open_report_path, resolve_report_target, write_report
 
     store = RunRecordStore()
-    record, path = resolve_report_target(store, args.target)
+    record, path = resolve_report_target(store, args.target, strict=True)
     if record is None and path is None:
         print("freellmpool report: no run records found", file=sys.stderr)
         return 3
     if record is not None:
-        path = write_report(record, "html", store=store)
+        try:
+            path = write_report(record, "html", store=store)
+        except OSError as exc:
+            print(f"freellmpool report: could not write report: {exc}", file=sys.stderr)
+            return 3
     assert path is not None
     if not path.exists():
         print(f"freellmpool report: report not found: {path}", file=sys.stderr)
@@ -2160,7 +2390,7 @@ def cmd_cost_show(args: argparse.Namespace) -> int:
     from .artifacts import RunRecordStore
     from .reports import render_cost_report
 
-    record = RunRecordStore().get(args.run_id)
+    record = RunRecordStore().get(args.run_id, strict=True)
     if record is None:
         print(
             f"freellmpool cost: run not found: {args.run_id}. "
@@ -2197,7 +2427,7 @@ def cmd_profile_install(args: argparse.Namespace) -> int:
     if profile is None:
         print(f"freellmpool: unknown profile '{args.name}'", file=sys.stderr)
         return 3
-    if args.base_url:
+    if args.base_url is not None:
         try:
             profile = profile_with_base_url(profile, args.base_url)
         except (TypeError, ValueError):
@@ -2212,8 +2442,6 @@ def cmd_profile_install(args: argparse.Namespace) -> int:
 
 
 def cmd_profile_doctor(args: argparse.Namespace) -> int:
-    import math
-
     from .config import effective_env, settings
     from .profiles import (
         get_profile,
@@ -2232,7 +2460,7 @@ def cmd_profile_doctor(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 3
-    if args.base_url:
+    if args.base_url is not None:
         try:
             profile = profile_with_base_url(profile, args.base_url)
         except (TypeError, ValueError):
@@ -2300,20 +2528,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument(
         "-m", "--model", help="model name, or provider/model (e.g. groq/llama-3.3-70b-versatile)"
     )
-    p_ask.add_argument("-p", "--providers", help="comma-separated provider ids to allow")
+    p_ask.add_argument("-p", "--providers", type=_provider_ids, help="comma-separated provider ids to allow")
     p_ask.add_argument(
         "--max-tokens",
-        type=int,
+        type=_positive_tokens,
         default=None,
         help="max output tokens (default: 1024, or the role's default)",
     )
     p_ask.add_argument(
         "--temperature",
-        type=float,
+        type=_finite_number,
         default=None,
         help="sampling temperature (default: 0.0, or the role's default)",
     )
-    p_ask.add_argument("--timeout", type=float, default=90.0, help="upstream provider timeout seconds")
+    p_ask.add_argument("--timeout", type=_positive_timeout, default=90.0, help="upstream provider timeout seconds")
     p_ask.add_argument(
         "-r",
         "--role",
@@ -2354,6 +2582,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", help="ask for JSON output and strip code fences"
     )
     p_ask.add_argument("-v", "--verbose", action="store_true", help="report which provider served")
+    p_ask.add_argument(
+        "-y", "--yes", action="store_true", help="confirm panels over three models in wise mode"
+    )
     p_ask.set_defaults(func=cmd_ask)
 
     p_roles = sub.add_parser("roles", help="list available ask roles")
@@ -2377,10 +2608,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="narrow the eligible ranked target set (default: all eligible, hard cap 256)",
     )
     p_tokenmax.add_argument(
-        "--max-tokens", type=int, default=400, help="max output tokens per model"
+        "--max-tokens", type=_positive_tokens, default=400, help="max output tokens per model"
     )
     p_tokenmax.add_argument(
-        "--timeout", type=float, default=90.0, help="upstream provider timeout seconds"
+        "--timeout", type=_positive_timeout, default=90.0, help="upstream provider timeout seconds"
     )
     p_tokenmax.add_argument(
         "--no-synthesize",
@@ -2410,24 +2641,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="number of models to compare (clamped to 2-5)",
     )
     p_battle.add_argument(
-        "--max-tokens", type=int, default=512, help="max output tokens per model"
+        "--max-tokens", type=_positive_tokens, default=512, help="max output tokens per model"
     )
-    p_battle.add_argument("--timeout", type=float, default=90.0, help="upstream timeout seconds")
+    p_battle.add_argument("--timeout", type=_positive_timeout, default=90.0, help="upstream timeout seconds")
     p_battle.add_argument(
         "--routing",
         choices=PUBLIC_ROUTING_ALIASES,
         default="quality",
-        help="routing mode for candidate selection",
+        help="routing for candidates (default: quality; auto uses the pool default)",
     )
     p_battle.add_argument(
         "--synthesize",
         action="store_true",
         help="append a synthesis using the shared second-opinion synthesis path",
     )
+    p_battle.add_argument(
+        "-y", "--yes", action="store_true", help="confirm panels over three models in wise mode"
+    )
     p_battle.set_defaults(func=cmd_battle)
 
     p_playground = sub.add_parser("playground", help="print the local playground URL")
-    p_playground.add_argument("--port", type=int, default=8080, help="proxy port")
+    p_playground.add_argument("--port", type=_client_port, default=8080, help="proxy port")
     p_playground.set_defaults(func=cmd_playground)
 
     p_recipe = sub.add_parser("recipe", help="run bundled JSON workflow recipes")
@@ -2448,8 +2682,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_recipe_run.add_argument("--validation-output-file", help="read validation output from a file")
     p_recipe_run.add_argument("--opinions", type=int, default=3, help="panel size for panel recipes")
     p_recipe_run.add_argument("--synthesize", action="store_true", help="append panel synthesis")
-    p_recipe_run.add_argument("--max-tokens", type=int, default=None, help="max output tokens")
-    p_recipe_run.add_argument("--timeout", type=float, default=90.0, help="upstream timeout seconds")
+    p_recipe_run.add_argument("--max-tokens", type=_positive_tokens, default=None, help="max output tokens")
+    p_recipe_run.add_argument("--timeout", type=_positive_timeout, default=90.0, help="upstream timeout seconds")
+    p_recipe_run.add_argument(
+        "-y", "--yes", action="store_true", help="confirm panels over three models in wise mode"
+    )
     p_recipe_run.set_defaults(func=cmd_recipe_run)
 
     p_jobs = sub.add_parser(
@@ -2471,11 +2708,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--validation-output-file", help="read recipe validation output from a file"
     )
     p_jobs_add.add_argument(
-        "--opinions", type=int, default=3, help="panel size for panel recipes"
+        "--opinions", type=int, help="panel size for panel recipes (default: 3)"
     )
     p_jobs_add.add_argument("--synthesize", action="store_true", help="append panel synthesis")
-    p_jobs_add.add_argument("--max-tokens", type=int, default=None, help="max output tokens")
-    p_jobs_add.add_argument("--timeout", type=float, default=90.0, help="upstream timeout seconds")
+    p_jobs_add.add_argument("--max-tokens", type=_positive_tokens, default=None, help="max output tokens")
+    p_jobs_add.add_argument("--timeout", type=_positive_timeout, default=90.0, help="upstream timeout seconds")
     p_jobs_add.add_argument(
         "--dedupe",
         action="store_true",
@@ -2554,15 +2791,15 @@ def build_parser() -> argparse.ArgumentParser:
         "health", help="test configured providers with a tiny request"
     )
     p_prov_health.add_argument("-m", "--model", help="pin one model name to test on every provider")
-    p_prov_health.add_argument("-p", "--providers", help="comma-separated provider ids to test")
+    p_prov_health.add_argument("-p", "--providers", type=_provider_ids, help="comma-separated provider ids to test")
     p_prov_health.add_argument(
-        "--timeout", type=float, default=20.0, help="per-call timeout seconds"
+        "--timeout", type=_positive_timeout, default=20.0, help="per-call timeout seconds"
     )
     p_prov_health.set_defaults(func=cmd_providers_health)
     p_prov.set_defaults(func=cmd_providers)
 
     p_models = sub.add_parser("models", help="list every available provider/model id")
-    p_models.add_argument("-p", "--providers", help="comma-separated provider ids to filter")
+    p_models.add_argument("-p", "--providers", type=_provider_ids, help="comma-separated provider ids to filter")
     p_models.add_argument(
         "-c", "--configured-only", action="store_true", help="only show configured providers"
     )
@@ -2604,7 +2841,7 @@ def build_parser() -> argparse.ArgumentParser:
     keys_sub = p_keys.add_subparsers(dest="keys_command", required=True)
     p_keys_status = keys_sub.add_parser("status", help="show key inventory and provider readiness")
     p_keys_status.add_argument(
-        "--target", type=int, default=5, help="desired healthy provider count"
+        "--target", type=_nonnegative_count, default=5, help="desired healthy provider count"
     )
     p_keys_status.add_argument("--all", action="store_true", help="include missing providers")
     p_keys_status.set_defaults(func=cmd_keys_status)
@@ -2612,7 +2849,7 @@ def build_parser() -> argparse.ArgumentParser:
         "checklist", help="manual actions to reach target capacity"
     )
     p_keys_checklist.add_argument(
-        "--target", type=int, default=5, help="desired healthy provider count"
+        "--target", type=_nonnegative_count, default=5, help="desired healthy provider count"
     )
     p_keys_checklist.set_defaults(func=cmd_keys_checklist)
     p_keys_add = keys_sub.add_parser(
@@ -2689,14 +2926,14 @@ def build_parser() -> argparse.ArgumentParser:
         "sync", help="sync mnfst/awesome-free-llm-apis metadata into a local cache"
     )
     p_catalog_sync.add_argument(
-        "--timeout", type=float, default=20.0, help="download timeout seconds"
+        "--timeout", type=_positive_timeout, default=20.0, help="download timeout seconds"
     )
     p_catalog_sync.set_defaults(func=cmd_catalog_sync)
     p_catalog_status = catalog_sub.add_parser(
         "status", help="show cached external provider metadata"
     )
     p_catalog_status.add_argument(
-        "--limit", type=int, default=10, help="number of providers to show"
+        "--limit", type=_nonnegative_count, default=10, help="number of providers to show"
     )
     p_catalog_status.set_defaults(func=cmd_catalog_status)
 
@@ -2707,12 +2944,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap_sync = capability_sub.add_parser(
         "sync", help="refresh capability scores from public benchmarks (Arena; AA with a key)"
     )
-    p_cap_sync.add_argument("--timeout", type=float, default=20.0, help="download timeout seconds")
+    p_cap_sync.add_argument("--timeout", type=_positive_timeout, default=20.0, help="download timeout seconds")
     p_cap_sync.set_defaults(func=cmd_capability_sync)
     p_cap_status = capability_sub.add_parser(
         "status", help="show capability-score coverage and the top-scoring models"
     )
-    p_cap_status.add_argument("--limit", type=int, default=15, help="number of models to show")
+    p_cap_status.add_argument(
+        "--limit", type=_nonnegative_count, default=15, help="number of models to show"
+    )
     p_cap_status.set_defaults(func=cmd_capability_status)
 
     p_conformance = sub.add_parser(
@@ -2744,7 +2983,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=default_features,
         help=f"comma-separated features ({', '.join(FEATURES)})",
     )
-    p_conf_run.add_argument("--providers", help="comma-separated configured provider ids")
+    p_conf_run.add_argument("--providers", type=_provider_ids, help="comma-separated configured provider ids")
     p_conf_run.add_argument(
         "--provider",
         help="one exact configured provider id (only with --include-disabled)",
@@ -2789,7 +3028,7 @@ def build_parser() -> argparse.ArgumentParser:
         "status", help="show provider capacity and quota hints"
     )
     p_capacity_status.add_argument(
-        "--target", type=int, default=5, help="desired healthy provider count"
+        "--target", type=_nonnegative_count, default=5, help="desired healthy provider count"
     )
     p_capacity_status.add_argument("--all", action="store_true", help="include missing providers")
     capacity_refresh = p_capacity_status.add_mutually_exclusive_group()
@@ -2804,10 +3043,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="deprecated compatibility alias; cache-first is now the default",
     )
     p_capacity_status.add_argument(
-        "--catalog-timeout", type=float, default=8.0, help="external catalog sync timeout seconds"
+        "--catalog-timeout", type=_positive_timeout, default=8.0, help="external catalog sync timeout seconds"
     )
     p_capacity_status.add_argument(
-        "--external-limit", type=int, default=8, help="external-only candidates to show with --all"
+        "--external-limit", type=_nonnegative_count, default=8, help="external-only candidates to show with --all"
     )
     p_capacity_status.set_defaults(func=cmd_capacity_status)
 
@@ -2815,8 +3054,8 @@ def build_parser() -> argparse.ArgumentParser:
         "benchmark", help="time each configured provider and report latency / success"
     )
     p_bench.add_argument("-m", "--model", help="pin one model name to test on every provider")
-    p_bench.add_argument("-p", "--providers", help="comma-separated provider ids to test")
-    p_bench.add_argument("--timeout", type=float, default=30.0, help="per-call timeout seconds")
+    p_bench.add_argument("-p", "--providers", type=_provider_ids, help="comma-separated provider ids to test")
+    p_bench.add_argument("--timeout", type=_positive_timeout, default=30.0, help="per-call timeout seconds")
     p_bench.set_defaults(func=cmd_benchmark)
 
     p_doctor = sub.add_parser("doctor", help="show local diagnostics without calling providers")
@@ -2824,7 +3063,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_proxy = sub.add_parser("proxy", help="run the OpenAI-compatible proxy server")
     p_proxy.add_argument("--host", default="127.0.0.1")
-    p_proxy.add_argument("--port", type=int, default=8080)
+    p_proxy.add_argument(
+        "--port", type=_listen_port, default=8080, help="listen port (0 picks a free port)"
+    )
     p_proxy.add_argument(
         "--api-key",
         default=None,
@@ -2907,7 +3148,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="include Tailnet gateway commands and remote client environment",
     )
-    p_init.add_argument("--port", type=int, default=8080, help="proxy/tailnet port")
+    p_init.add_argument(
+        "--port", type=_client_port, help="proxy/tailnet port (default: configured port or 8080)"
+    )
     p_init.add_argument(
         "--force",
         action="store_true",
@@ -2972,7 +3215,61 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class _LegacyOutput:
+    """Keep redirected output usable when a legacy code page cannot encode it."""
+
+    def __init__(self, stream: TextIO):
+        self._stream = stream
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+    def write(self, text: str) -> int:
+        try:
+            return self._stream.write(text)
+        except UnicodeEncodeError:
+            import json
+            import re
+
+            # Escape non-ASCII runs only, not quotes or existing backslashes.
+            # Unlike backslashreplace this preserves JSON, including emoji.
+            safe = re.sub(r"[^\x00-\x7f]+", lambda m: json.dumps(m[0])[1:-1], text)
+            self._stream.write(safe)
+            return len(text)
+
+
 def main(argv: list[str] | None = None) -> int:
+    stream = sys.__stdout__
+    if argv is not None or stream is None or stream is not sys.stdout:
+        # Embedded callers own their streams and handle their own I/O errors.
+        return _run_cli(argv)
+    try:
+        try:
+            return _run_cli(argv)
+        finally:
+            # Flush even on argparse's SystemExit. A short write can otherwise
+            # fail only at interpreter shutdown, with a traceback and exit 120.
+            stream.flush()
+    except BrokenPipeError:
+        from contextlib import suppress
+
+        # The downstream reader (e.g. head) has enough. Do not retry at exit.
+        with suppress(BrokenPipeError):
+            stream.close()
+        return 1
+
+
+def _run_cli(argv: list[str] | None) -> int:
+    encoding = getattr(sys.stdout, "encoding", None)
+    if encoding and not encoding.lower().startswith("utf"):
+        from contextlib import redirect_stdout
+
+        with redirect_stdout(_LegacyOutput(sys.stdout)):
+            return _main(argv)
+    return _main(argv)
+
+
+def _main(argv: list[str] | None) -> int:
     from .observe import configure_logging_from_env
 
     configure_logging_from_env()  # honor FREELLMPOOL_LOG=<level> for the CLI/proxy
@@ -2980,11 +3277,28 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return cast(int, args.func(args))
+    except _PanelDeclined:
+        return 4
+    except _StdinError as exc:
+        print(f"freellmpool: {exc}", file=sys.stderr)
+        return 3
+    except OSError as exc:
+        # A missing journal is an empty history. An unreadable journal is not.
+        if isinstance(exc, BrokenPipeError) or args.command not in {"jobs", "report", "cost"}:
+            raise
+        print(f"freellmpool {args.command}: I/O error: {exc}", file=sys.stderr)
+        return 3
     except (EOFError, KeyboardInterrupt):
         # No input on a non-TTY/piped stdin (or Ctrl-D/Ctrl-C at a prompt) —
         # exit cleanly instead of dumping a traceback.
         print("\nfreellmpool: cancelled (no input)", file=sys.stderr)
         return 130
+    finally:
+        # Embedded callers may run stats or quota before interpreter exit.
+        # Flush only this command's usage; leave long-lived callers batched.
+        flush = getattr(args, "_flush_usage", None)
+        if flush is not None:
+            flush()
 
 
 if __name__ == "__main__":  # pragma: no cover

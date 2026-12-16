@@ -105,7 +105,7 @@ const ALIASES = ["agent", "spread", "auto", "fast", "quality", "fair"]
 const fail = (message) => { throw new Error(message) }
 
 // Fake host: a provider registry whose editor.update really mutates the stored provider.
-async function setup({ seed, integrationFails = false, plugin = mod.default }) {
+async function setup({ seed, integrationFails = false, plugin = mod.default, events }) {
   const providers = new Map()
   const modelLists = new Map()
   if (seed) {
@@ -133,9 +133,11 @@ async function setup({ seed, integrationFails = false, plugin = mod.default }) {
     provider: { transform: async (fn) => fn(editor) },
     tool: { transform: async (fn) => fn({ add: (tool) => tools.set(tool.name, tool) }) },
     event: { subscribe: () => (async function* () {})() },
+    ...events,
   }
   const cleanup = await plugin.setup(ctx)
   if (typeof cleanup !== "function") fail("server plugin setup did not return a cleanup function")
+  if (events) return cleanup
   cleanup()
   const entry = providers.get("freellmpool")
   return {
@@ -188,6 +190,58 @@ for (const alias of ALIASES) {
 const broken = await setup({ integrationFails: true })
 if (broken.provider?.integrationID !== undefined) fail("provider was linked to an integration that failed to register")
 if (!broken.modelIDs.includes("agent")) fail("provider models were lost when the integration failed")
+
+// A swarm can include early stops or fail completely. Do not offer
+// unlabelled fragments (or no evidence at all) as complete answers.
+async function swarm(answers) {
+  const payload = { answers, failed: ["demo/failed"], total: answers.length + 1, n_providers: 1 }
+  globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify(payload) })
+  const result = await fresh.tools.get("freellmpool_tokenmax").execute({ prompt: "List birds" })
+  return result.content
+}
+const partial = await swarm([
+  { model: "demo/a", text: "One", finish_reason: "length" },
+  { model: "demo/b", text: "Two", finish_reason: "content_filter" },
+  { model: "demo/c", text: "Three" },
+])
+if (!partial.includes("### demo/a · incomplete (length)\\nOne") ||
+    !partial.includes("### demo/b · incomplete (content_filter)\\nTwo") ||
+    !partial.includes("### demo/c\\nThree")) fail("tokenmax lost the answer finish reasons")
+const empty = await swarm([])
+if (empty.includes("Synthesize") || !empty.includes("demo/failed")) fail("tokenmax requested synthesis without answers")
+
+// A delayed proxy reply must not leave a lookup or toast alive after unload.
+// Resolve retry sleeps without waiting for a real event stream or backoff.
+process.env.FREELLMPOOL_TOAST = "1"
+const live = (await import(import.meta.resolve("opencode-freellmpool") + "?toasts")).default
+process.env.FREELLMPOOL_TOAST = "0"
+const { getEventListeners } = await import("node:events")
+let lookups = 0, notifications = 0, respond, lookupSignal, lifetime
+const originalTimeout = globalThis.setTimeout
+globalThis.setTimeout = (fn, ms) => ms < 5000 ? setImmediate(fn) : originalTimeout(fn, ms)
+globalThis.fetch = async (_, { signal }) => {
+  if (++lookups <= 4) return { ok: true, text: async () => "{}" }
+  lookupSignal = signal
+  return new Promise((resolve) => { respond = resolve })
+}
+const dispose = await setup({ plugin: live, events: {
+  event: { subscribe: async function* ({ signal }) {
+    lifetime = signal
+    for (const id of ["unmatched", "late"]) {
+      const info = { id, role: "assistant", finish: "stop", providerID: "freellmpool" }
+      yield { type: "message.updated", properties: { info } }
+    }
+  } },
+  ui: { toast: { show: () => { notifications++ } } },
+} })
+for (let i = 0; i < 12 && !respond; i++) await new Promise((r) => setImmediate(r))
+globalThis.setTimeout = originalTimeout
+if (!respond) fail("event lookup did not start")
+const pending = getEventListeners(lifetime, "abort").length
+dispose()
+respond({ ok: true, text: async () => JSON.stringify({ recent: [{ provider: "demo", model: "a" }] }) })
+await new Promise((r) => setImmediate(r))
+if (pending > 1 || !lookupSignal.aborted || notifications) fail("event lookups outlived retry or plugin disposal")
 
 // 4. the tools reach the proxy the provider uses: its configured baseURL and key, else the env
 const requests = []

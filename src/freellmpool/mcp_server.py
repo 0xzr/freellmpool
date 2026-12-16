@@ -41,6 +41,7 @@ from typing import Any
 from .battle import render_battle_markdown, run_battle
 from .config import resolve_model_selection
 from .mode import current_mode, provider_headroom_rows, render_quota_wise_status
+from .models import incomplete_output_note, text_output_error
 from .panel import (
     MAX_PANEL_COUNT,
     clamp_max_tokens,
@@ -70,7 +71,14 @@ from .task_quality import (
     task_evidence_table,
     task_resolution,
 )
-from .tokenmax import HARD_CAP, RAINBOW_BANNER, fan_out, max_models_field, select_targets
+from .tokenmax import (
+    HARD_CAP,
+    RAINBOW_BANNER,
+    answer_label,
+    fan_out,
+    max_models_field,
+    select_targets,
+)
 
 # MCP protocol revisions this server speaks, newest first. `initialize` answers with
 # the client's requested revision when it is one of these, otherwise the newest.
@@ -98,6 +106,33 @@ _SERVER_INSTRUCTIONS = (
     '`freellmpool tokenmax "<prompt>"` in their own terminal.'
 )
 
+_ASK_PROPERTIES = {
+    "prompt": {"type": "string", "description": "The question or task."},
+    "system": {"type": "string", "description": "Optional system instruction."},
+    "model": {
+        "type": "string",
+        "description": "Optional model name or provider/model (e.g. groq/llama-3.3-70b-versatile). With 'provider' set, the model is used exactly as given on that provider. Default: auto.",
+    },
+    "provider": {
+        "type": "string",
+        "description": "Optional provider id to restrict to (e.g. groq, cerebras).",
+    },
+    "routing": {
+        "type": "string",
+        "enum": list(PUBLIC_ROUTING_ALIASES),
+        "description": "How to pick the model: agent (strongest healthy tier with quota spreading), quality (capability matched to prompt), spread (whole-pool breadth), fast (lowest latency), fair (provider balance), or auto (server default).",
+    },
+    "task": {
+        "type": "string",
+        "enum": list(TASK_HINTS),
+        "description": "Optional task hint for quality routing; auto classifies locally.",
+    },
+    "max_tokens": {
+        "type": "integer",
+        "description": "Max output tokens (default 1024).",
+    },
+}
+
 TOOLS = [
     {
         "name": "free_llm_ask",
@@ -109,32 +144,7 @@ TOOLS = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "prompt": {"type": "string", "description": "The question or task."},
-                "system": {"type": "string", "description": "Optional system instruction."},
-                "model": {
-                    "type": "string",
-                    "description": "Optional model name or provider/model (e.g. groq/llama-3.3-70b-versatile). With 'provider' set, the model is used exactly as given on that provider. Default: auto.",
-                },
-                "provider": {
-                    "type": "string",
-                    "description": "Optional provider id to restrict to (e.g. groq, cerebras).",
-                },
-                "routing": {
-                    "type": "string",
-                    "enum": list(PUBLIC_ROUTING_ALIASES),
-                    "description": "How to pick the model: agent (strongest healthy tier with quota spreading), quality (capability matched to prompt), spread (whole-pool breadth), fast (lowest latency), fair (provider balance), or auto (server default).",
-                },
-                "task": {
-                    "type": "string",
-                    "enum": list(TASK_HINTS),
-                    "description": "Optional task hint for quality routing; auto classifies locally.",
-                },
-                "max_tokens": {
-                    "type": "integer",
-                    "description": "Max output tokens (default 1024).",
-                },
-            },
+            "properties": _ASK_PROPERTIES,
             "required": ["prompt"],
         },
     },
@@ -165,7 +175,7 @@ TOOLS = [
                 "routing": {
                     "type": "string",
                     "enum": list(PUBLIC_ROUTING_ALIASES),
-                    "description": "How to rank candidate panel models (default: quality).",
+                    "description": "How to rank panel models (default: quality; auto uses the server default).",
                 },
                 "max_tokens": {
                     "type": "integer",
@@ -203,7 +213,7 @@ TOOLS = [
                 "routing": {
                     "type": "string",
                     "enum": list(PUBLIC_ROUTING_ALIASES),
-                    "description": "How to rank candidate panel models (default: quality).",
+                    "description": "How to rank panel models (default: quality; auto uses the server default).",
                 },
                 "max_tokens": {
                     "type": "integer",
@@ -240,7 +250,7 @@ TOOLS = [
                 "routing": {
                     "type": "string",
                     "enum": list(PUBLIC_ROUTING_ALIASES),
-                    "description": "How to rank candidate panel models (default: quality).",
+                    "description": "How to rank panel models (default: quality; auto uses the server default).",
                 },
                 "max_tokens": {
                     "type": "integer",
@@ -295,6 +305,7 @@ TOOLS = [
                 },
                 "max_tokens": {
                     "type": "integer",
+                    "minimum": 1,
                     "description": "Max output tokens (default 1024 for text recipes; panel recipes honor recipe defaults).",
                 },
             },
@@ -393,19 +404,7 @@ TOOLS = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "prompt": {"type": "string", "description": "The prompt to analyze."},
-                "routing": {
-                    "type": "string",
-                    "enum": list(PUBLIC_ROUTING_ALIASES),
-                    "description": "Routing mode to explain (default: the server's mode).",
-                },
-                "task": {
-                    "type": "string",
-                    "enum": list(TASK_HINTS),
-                    "description": "Optional task hint to explain.",
-                },
-            },
+            "properties": _ASK_PROPERTIES,
             "required": ["prompt"],
         },
     },
@@ -478,6 +477,8 @@ def _call_tool(pool: Pool, params: dict[str, Any], notify: Any = None) -> dict[s
     for key in ("model", "provider", "routing"):
         if args.get(key) is not None and not isinstance(args[key], str):
             return _text(f"'{key}' must be a string", is_error=True)
+    if not isinstance(args.get("synthesize", False), bool):
+        return _text("'synthesize' must be a boolean", is_error=True)
     if name == "free_llm_ask":
         return _tool_ask(pool, args)
     if name in ("free_llm_panel", "free_llm_second_opinion"):  # second opinion = the panel
@@ -506,19 +507,26 @@ def _call_tool(pool: Pool, params: dict[str, Any], notify: Any = None) -> dict[s
     return _text(f"unknown tool: {name}", is_error=True)
 
 
-def _tool_ask(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
-    prompt = args.get("prompt")
-    if not isinstance(prompt, str) or not prompt.strip():
-        return _text("'prompt' is required", is_error=True)
+def _ask_selection(
+    pool: Pool, args: dict[str, Any],
+) -> tuple[list[str] | None, str | None]:
+    """Resolve the same provider/model filters for previews and live requests."""
     provider = args.get("provider")
     model = args.get("model")
-    providers, model = resolve_model_selection(
+    return resolve_model_selection(
         model if isinstance(model, str) else None,
         [provider] if provider else None,
         {p.id for p in pool.providers},
         pool.env,
         catalog=pool.providers,
     )
+
+
+def _tool_ask(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
+    prompt = args.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        return _text("'prompt' is required", is_error=True)
+    providers, model = _ask_selection(pool, args)
     routing = _routing_arg(args.get("routing"))
     started = time.monotonic()
     try:
@@ -533,6 +541,8 @@ def _tool_ask(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 — surface as a tool error
         return _text(f"{type(exc).__name__}: {exc}", is_error=True)
     ms = round((time.monotonic() - started) * 1000)
+    if problem := text_output_error(reply):
+        return _text(problem, is_error=True)
     tag = "cache" if reply.cached else f"{ms}ms"
     text = f"{reply.text}\n\n— via {reply.provider_id}/{reply.model} ({tag})"
     if reply.finish_reason:
@@ -547,7 +557,7 @@ def _tool_panel(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
     prompt = args.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return _text("'prompt' is required", is_error=True)
-    routing = _routing_arg(args.get("routing")) or "quality"
+    routing = _routing_arg(args.get("routing", "quality")) or pool.routing
     result = run_panel(
         pool,
         prompt=prompt.strip(),
@@ -555,7 +565,7 @@ def _tool_panel(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
         n=clamp_panel_count(args.get("n")),
         routing=routing,
         max_tokens=clamp_max_tokens(args.get("max_tokens")),
-        synthesize=bool(args.get("synthesize")),
+        synthesize=args.get("synthesize", False),
     )
     if not result.answers:
         return _text("no providers configured", is_error=True)
@@ -567,14 +577,14 @@ def _tool_battle(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
     prompt = args.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return _text("'prompt' is required", is_error=True)
-    routing = _routing_arg(args.get("routing")) or "quality"
+    routing = _routing_arg(args.get("routing", "quality")) or pool.routing
     result = run_battle(
         pool,
         prompt=prompt.strip(),
         n=clamp_panel_count(args.get("n")),
         routing=routing,
         max_tokens=clamp_max_tokens(args.get("max_tokens")),
-        synthesize=bool(args.get("synthesize")),
+        synthesize=args.get("synthesize", False),
     )
     if not result.answers:
         return _text("no providers configured", is_error=True)
@@ -622,11 +632,13 @@ def _tool_recipe(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
     from .recipes import run_recipe
 
     opinions = clamp_panel_count(args.get("opinions")) if args.get("opinions") is not None else 3
-    max_tokens_arg = args.get("max_tokens")
-    if isinstance(max_tokens_arg, int) and max_tokens_arg > 0:
-        max_tokens = max_tokens_arg
-    else:
-        max_tokens = 1024
+    # Leave the panel budget unset so run_recipe uses its normal default.
+    # Reserving 1024 unconditionally can exclude a perfectly fitting route.
+    max_tokens = args.get("max_tokens", None if recipe.output_mode == "panel" else 1024)
+    if "max_tokens" in args and (
+        isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1
+    ):
+        return _text("'max_tokens' must be a positive integer", is_error=True)
 
     # run_recipe renders the prompt first, so a missing variable is reported here
     # before any provider is asked.
@@ -638,7 +650,7 @@ def _tool_recipe(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
             path=path_used,
             validation_output=validation_output,
             opinions=opinions,
-            synthesize=bool(args.get("synthesize")),
+            synthesize=args.get("synthesize", False),
             max_tokens=max_tokens,
         )
     except Exception as exc:  # noqa: BLE001 - surface as a tool error, not a traceback
@@ -650,7 +662,10 @@ def _tool_recipe(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
         if run.provider_id is None
         else f"\n\n— via {run.provider_id}/{run.model}"
     )
-    return _text(header + "\n\n" + run.output + footer)
+    text = header + "\n\n" + run.output + footer
+    if note := incomplete_output_note(run.finish_reason):
+        return _text(f"{text}\n\nThe recipe answer is {note}.", is_error=True)
+    return _text(text)
 
 
 def _tool_roles(args: dict[str, Any]) -> dict[str, Any]:
@@ -671,6 +686,8 @@ def _tool_roles(args: dict[str, Any]) -> dict[str, Any]:
             extras.append(f"max_tokens={role.max_tokens}")
         if role.temperature is not None:
             extras.append(f"temperature={role.temperature}")
+        if role.task is not None:
+            extras.append(f"task={role.task}")
         return _text(
             f"{role.name} — {role.description} ({', '.join(extras)})"
             + (f"\n  system_prefix: {role.system_prefix}" if role.system_prefix else "")
@@ -725,7 +742,7 @@ def _tool_tailnet_info(args: dict[str, Any]) -> dict[str, Any]:
 
 def _tool_quota_wise(pool: Pool) -> dict[str, Any]:
     snapshot = pool.quota.snapshot()
-    active = current_mode(pool.env) == "wise"
+    active = current_mode(pool.env, settings=pool._mode_settings) == "wise"
     body = render_quota_wise_status(pool.providers, snapshot, active=active)
 
     # Refuse to surface any wording that hints at account rotation / bypass /
@@ -753,7 +770,7 @@ def _tool_tokenmax(pool: Pool, args: dict[str, Any], notify: Any = None) -> dict
     max_tokens = _max_tokens(args.get("max_tokens"), 350)
     msgs = _messages(args.get("system"), prompt)
     try:
-        picks, n_providers = select_targets(pool, msgs, max_models_field(args))
+        picks, n_providers = select_targets(pool, msgs, max_models_field(args), max_tokens=max_tokens)
     except ValueError as exc:
         return _text(str(exc), is_error=True)
     if not picks:
@@ -768,7 +785,10 @@ def _tool_tokenmax(pool: Pool, args: dict[str, Any], notify: Any = None) -> dict
         if notify is not None:
             notify(done, total, f"🌈 TOKENMAXXING ▸ {done}/{total} models")
 
-    answered, failed = fan_out(pool, msgs, picks, max_tokens=max_tokens, progress=progress)
+    finishes: dict[int, str] = {}
+    answered, failed = fan_out(
+        pool, msgs, picks, max_tokens=max_tokens, progress=progress, finish_reasons=finishes
+    )
 
     head = [
         f"{RAINBOW_BANNER} TOKENMAX — sent your prompt to {len(picks)} models selected across "
@@ -781,7 +801,10 @@ def _tool_tokenmax(pool: Pool, args: dict[str, Any], notify: Any = None) -> dict
             "(weigh agreement, discard outliers):",
             "",
         ]
-    body = [f"### {lbl}\n{txt}\n" for lbl, txt in answered]
+    body = [
+        f"### {answer_label(lbl, finishes.get(i))}\n{txt}\n"
+        for i, (lbl, txt) in enumerate(answered)
+    ]
     if failed:
         shown = ", ".join(failed[:30]) + ("…" if len(failed) > 30 else "")
         body.append(f"_{len(failed)} unavailable (rate-limited / errored): {shown}_")
@@ -795,16 +818,21 @@ def _tool_route(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(prompt, str) or not prompt.strip():
         return _text("'prompt' is required", is_error=True)
     routing = _routing_arg(args.get("routing")) or pool.routing
-    msgs = _messages(None, prompt)
-    difficulty = prompt_difficulty(msgs)
+    providers, model = _ask_selection(pool, args)
+    msgs = _messages(args.get("system"), prompt)
+    max_tokens = _max_tokens(args.get("max_tokens"), 1024)
+    difficulty = prompt_difficulty(msgs, max_tokens)
     try:
         resolution = task_resolution(msgs, args.get("task"))
-        targets = pool.rank_targets(msgs, routing=routing, task=resolution.task)
+        targets = pool.rank_targets(
+            msgs, routing=routing, task=resolution.task,
+            providers=providers, model=model, max_tokens=max_tokens,
+        )
     except ValueError as exc:
         return _text(str(exc), is_error=True)
-    table = capability_table()
+    table = capability_table(pool.env)
     task_table = (
-        task_evidence_table(resolution.task)
+        task_evidence_table(resolution.task, pool.env)
         if resolution.task != TASK_GENERAL
         else {}
     )
@@ -830,8 +858,8 @@ def _tool_route(pool: Pool, args: dict[str, Any]) -> dict[str, Any]:
             f"(capability {cap:.2f}{task_text})"
         )
     if not targets:
-        lines.append("  (no configured candidates)")
-    return _text("\n".join(lines))
+        lines.append("  (no configured candidates match the provider, model and context budget)")
+    return _text("\n".join(lines), is_error=not targets)
 
 
 def _quota_summary(pool: Pool) -> str:
@@ -847,7 +875,10 @@ def _quota_summary(pool: Pool) -> str:
     lines.append(f"{'provider':<13}{'used':>6}  {'daily limit':<18}remaining")
     for p in pool.providers:
         row = rows[p.id]
-        if row.remaining is None:
+        if row.status == "disabled":
+            hint = f"~{row.limit}" if row.limit > 0 else "-"
+            lines.append(f"{p.id:<13}{row.used:>6}  {hint:<18}disabled")
+        elif row.remaining is None:
             lines.append(f"{p.id:<13}{row.used:>6}  {'unmetered':<18}-")
         else:
             lines.append(f"{p.id:<13}{row.used:>6}  ~{row.limit:<17}{row.remaining}")
@@ -968,7 +999,11 @@ def handle_message(
 
 def serve_stdio(pool: Pool, version: str = "0.0.0") -> None:
     """Run the MCP server over stdio until stdin closes."""
+    # The MCP wire format is UTF-8, not the platform's redirected-pipe
+    # encoding. Leave any text-only streams supplied by embedders intact.
+    source = getattr(sys.stdin, "buffer", sys.stdin)
     out = sys.stdout
+    binary_out = getattr(out, "buffer", None)
     # A lock guards every write so progress notifications emitted from tokenmax's
     # worker threads can't interleave mid-line with the final response.
     #
@@ -982,8 +1017,13 @@ def serve_stdio(pool: Pool, version: str = "0.0.0") -> None:
 
     def write_obj(obj: Any) -> None:
         with write_lock:
-            out.write(json.dumps(obj) + "\n")
-            out.flush()
+            line = json.dumps(obj) + "\n"
+            if binary_out is not None:
+                binary_out.write(line.encode("utf-8"))
+                binary_out.flush()
+            else:
+                out.write(line)
+                out.flush()
 
     def emit(resp: Any) -> None:
         if resp is not None:
@@ -996,7 +1036,7 @@ def serve_stdio(pool: Pool, version: str = "0.0.0") -> None:
             pass
 
     try:
-        for line in sys.stdin:
+        for line in source:
             line = line.strip()
             if not line:
                 continue

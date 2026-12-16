@@ -111,3 +111,45 @@ def test_config_diagnostics_report_wrong_table_types_without_values(tmp_path):
     assert {item["code"] for item in diagnostics} == {"table_type"}
     assert "super-secret" not in repr(diagnostics)
     assert "private-model" not in repr(diagnostics)
+
+
+def test_malformed_models_section_does_not_disable_other_catalog_rows(tmp_path):
+    source = tmp_path / "providers.toml"
+    source.write_text(
+        '[[provider]]\nid="typo"\nbase_url="https://typo.test/v1"\nmodels=1\n'
+        '[[provider]]\nid="valid"\nbase_url="https://valid.test/v1"\n'
+        'models=[{name="small"}]\n',
+    )
+    assert [p.id for p in load_catalog(source)] == ["valid"]
+
+
+def test_nonfinite_optional_model_integers_fall_back_to_unknown(tmp_path):
+    source = tmp_path / "providers.toml"
+    source.write_text(
+        '[[provider]]\nid="example"\nbase_url="https://example.test/v1"\n'
+        'models=[{name="small", rpd=inf, context=+inf}, {name="large", context=4096}]\n',
+    )
+    provider, = load_catalog(source)
+    assert provider.model("small").rpd == 0
+    assert provider.model("small").context is None
+    assert provider.model("large").context == 4096
+
+
+def test_quoted_false_catalog_flags_do_not_enable_automatic_routes(tmp_path):
+    from freellmpool.router import Pool
+
+    source = tmp_path / "providers.toml"
+    source.write_text(
+        '[[provider]]\nid="example"\nbase_url="https://example.test/v1"\n'
+        'key_env="EXAMPLE_KEY"\nkey_optional="false"\n'
+        'models=[{name="paused", enabled="false"}, {name="only", auto="false"}, '
+        '{name="normal", enabled="true"}, {name="typo", auto="maybe"}]\n',
+    )
+    provider, = load_catalog(source)
+    assert not provider.key_optional
+    assert not provider.model("paused").enabled
+    assert not provider.model("only").auto
+    pool = Pool([provider], env={"EXAMPLE_KEY": "local-fixture"})
+    messages = [{"role": "user", "content": "Hello"}]
+    assert [t.model for t in pool.rank_targets(messages)] == ["normal"]
+    assert [t.model for t in pool.rank_targets(messages, model="only")] == ["only"]

@@ -15,14 +15,15 @@ Nothing here imports the MCP or proxy layers, so it stays dependency-light.
 
 from __future__ import annotations
 
-import concurrent.futures as _cf
 import itertools
 import sys
 import threading
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import Any, TextIO
 
-from .router import Pool
+from ._parallel import ordered_calls
+from .models import incomplete_output_note, text_output_error
+from .router import Pool, Target
 
 # Even the default eligible-target path is bounded — a pathological catalog should
 # never spawn thousands of in-flight requests. ``max_models`` can only lower this.
@@ -50,15 +51,37 @@ class RainbowThrob:
         self.label = label
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._tty = bool(getattr(sys.stderr, "isatty", lambda: False)())
+        self._output: TextIO | None = sys.stderr
+        try:
+            self._tty = bool(getattr(self._output, "isatty", lambda: False)())
+        except (OSError, ValueError):
+            self._output = None
+            self._tty = False
+
+    def _write(self, text: str) -> bool:
+        # A closed console or lost diagnostic pipe must not discard completed answers.
+        stream = self._output
+        if stream is None:
+            return False
+        try:
+            stream.write(text)
+            stream.flush()
+        except (OSError, ValueError):
+            self._output = None
+            return False
+        return True
 
     def __enter__(self) -> RainbowThrob:
         if self._tty:
             self._thread = threading.Thread(target=self._run, daemon=True)
-            self._thread.start()
-        else:
-            sys.stderr.write(f"🌈 {self.label} …\n")
-            sys.stderr.flush()
+            try:
+                self._thread.start()
+            except (RuntimeError, OSError):
+                # Animation is optional, even on a real terminal.
+                self._thread = None
+                self._tty = False
+        if not self._tty:
+            self._write(f"🌈 {self.label} …\n")
         return self
 
     def _run(self) -> None:
@@ -67,18 +90,16 @@ class RainbowThrob:
                 break
             c = _ANSI_COLORS[i % len(_ANSI_COLORS)]
             p = _PULSE[i % len(_PULSE)]
-            sys.stderr.write(f"\r\033[38;5;{c}m{p} 🌈 {self.label} {p}\033[0m\033[K")
-            sys.stderr.flush()
+            if not self._write(f"\r\033[38;5;{c}m{p} 🌈 {self.label} {p}\033[0m\033[K"):
+                break
 
     def __exit__(self, *exc: Any) -> None:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
-            sys.stderr.write("\r\033[K")  # clear the animated line
-            sys.stderr.flush()
+            self._write("\r\033[K")  # clear the animated line
         elif not self._tty:
-            sys.stderr.write(f"🌈 {self.label} — done\n")
-            sys.stderr.flush()
+            self._write(f"🌈 {self.label} — done\n")
 
 
 def parse_max_models(value: Any) -> int | None:
@@ -116,6 +137,8 @@ def select_targets(
     max_models: Any = None,
     *,
     routing: str | None = None,
+    max_tokens: int | None = None,
+    quota_snapshot: Mapping[str, int] | None = None,
 ) -> tuple[list[Any], int]:
     """Pick automatically eligible ranked targets across configured providers.
 
@@ -130,7 +153,12 @@ def select_targets(
     """
     requested = parse_max_models(max_models)
     by_provider: dict[str, list[Any]] = {}
-    for t in pool.rank_targets(messages, routing=routing):
+    # Filter before interleaving and truncating: a short-window model
+    # must not consume the sole slot if another eligible model fits.
+    for t in pool.rank_targets(
+        messages, routing=routing, max_tokens=max_tokens,
+        quota_snapshot=quota_snapshot, keep_unfit=True,
+    ):
         by_provider.setdefault(t.provider.id, []).append(t)
     interleaved = [t for tier in itertools.zip_longest(*by_provider.values()) for t in tier if t]
     limit = min(len(interleaved), HARD_CAP) if requested is None else requested
@@ -139,26 +167,36 @@ def select_targets(
     return picks, n_providers
 
 
+def answer_label(label: str, reason: str | None) -> str:
+    """Display early stops without changing the model ID or the answer text."""
+    note = incomplete_output_note(reason)
+    return f"{label} · {note}" if note else label
+
+
 def fan_out(
     pool: Pool,
     messages: list[dict[str, Any]],
-    picks: list[Any],
+    picks: list[Target],
     *,
     max_tokens: int,
     timeout: float = 90.0,
     progress: Callable[[int, int, str], None] | None = None,
+    finish_reasons: dict[int, str] | None = None,
 ) -> tuple[list[tuple[str, str | None]], list[str]]:
     """Blast ``messages`` to every target in ``picks`` concurrently.
 
-    Calls ``progress(done, total, label)`` after each model returns (thread-safe).
+    Calls ``progress(done, total, label)`` serially as models finish.
+    A closed progress output does not invalidate the collected answers.
     Returns ``(answered, failed)`` where ``answered`` is ``[(label, text)]`` and
     ``failed`` is ``[label]``.
     """
     total = len(picks)
-    counter = itertools.count(1)
-    lock = threading.Lock()
+    # Fill the optional output mapping by index in answered, not by
+    # completion order: two catalog entries can share the same label.
+    if finish_reasons is not None:
+        finish_reasons.clear()
 
-    def ask_one(t: Any) -> Any:
+    def ask_one(t: Target) -> tuple[str, str | None, str | None, str | None]:
         try:
             r = pool.chat(
                 messages,
@@ -167,19 +205,33 @@ def fan_out(
                 max_tokens=max_tokens,
                 timeout=timeout,
             )
-            out: tuple[str, str | None, str | None] = (f"{r.provider_id}/{r.model}", r.text, None)
+            return (
+                f"{r.provider_id}/{r.model}", r.text, text_output_error(r),
+                getattr(r, "finish_reason", None),
+            )
         except Exception as exc:  # noqa: BLE001 — one model failing must not abort the swarm
-            out = (f"{t.provider.id}/{t.model}", None, f"{type(exc).__name__}: {exc}")
-        if progress is not None:
-            with lock:
-                done = next(counter)
-            progress(done, total, out[0])
-        return out
+            return f"{t.provider.id}/{t.model}", None, f"{type(exc).__name__}: {exc}", None
 
-    if total == 0:
-        return [], []
-    with _cf.ThreadPoolExecutor(max_workers=min(WORKERS, total)) as ex:
-        results = list(ex.map(ask_one, picks))
-    answered = [(lbl, txt) for lbl, txt, err in results if not err]
-    failed = [lbl for lbl, _txt, err in results if err]
+    def notify(done: int, label: str) -> bool:
+        if progress is not None:
+            try:
+                progress(done, total, label)
+            except (OSError, ValueError):
+                # A closed diagnostic stream must not discard completed answers.
+                return False
+        return True
+
+    results = ordered_calls(
+        ask_one, picks, WORKERS,
+        notify=(lambda done, result: notify(done, result[0])) if progress is not None else None,
+    )
+    answered: list[tuple[str, str | None]] = []
+    failed = []
+    for label, text, error, reason in results:
+        if error:
+            failed.append(label)
+            continue
+        if finish_reasons is not None and reason and incomplete_output_note(reason):
+            finish_reasons[len(answered)] = reason
+        answered.append((label, text))
     return answered, failed

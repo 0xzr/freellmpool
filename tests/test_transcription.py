@@ -322,3 +322,85 @@ def test_an_error_problem_report_keeps_its_structured_message(monkeypatch):
     assert exc_info.value.status == 402
     assert message in str(exc_info.value)
     assert exc_info.value.error_type == "insufficient_quota"
+
+
+@pytest.mark.parametrize(("usage", "expected"), [
+    ({"type": "tokens", "input_tokens": 17, "output_tokens": 5, "total_tokens": 22}, (17, 5)),
+    ({"type": "tokens", "input_tokens": 0, "output_tokens": 0, "total_tokens": 0}, (0, 0)),
+    ({"type": "duration", "seconds": 12.5}, (None, None)),
+    ({"prompt_tokens": "7", "completion_tokens": 1}, (7, 1)),
+    ({"type": "tokens", "input_tokens": -1, "output_tokens": True}, (None, None)),
+])
+def test_transcription_token_usage_reaches_reply_and_stats(tmp_path, usage, expected):
+    from freellmpool.quota import QuotaStore
+    from freellmpool.stats import StatsStore
+
+    def post(*args):
+        return C.HTTPResult(200, {"text": "hello", "usage": usage}, "")
+
+    path = tmp_path / "lifetime.json"
+    pool = Pool(
+        [],
+        env={"A_KEY": "a"},
+        transcribers=[_transcriber("alpha", "A_KEY")],
+        transcribe_post=post,
+        quota=QuotaStore(tmp_path / "daily.json"),
+        stats_store=StatsStore(path),
+    )
+    reply = pool.transcribe(b"sample", "audio.wav")
+    assert reply.text == "hello"
+    for snap in (pool.stats_snapshot(), StatsStore(path).snapshot()):
+        assert snap["requests"] == 1
+        assert snap["prompt_tokens"] == (expected[0] or 0)
+        assert snap["completion_tokens"] == (expected[1] or 0)
+    assert (reply.prompt_tokens, reply.completion_tokens) == expected
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+@pytest.mark.parametrize("seconds", [0, 0.75])
+def test_transcription_reports_measured_duration_without_provider_extras(verbose, seconds):
+    from freellmpool.models import TranscribeReply
+    from freellmpool.proxy import _to_transcription_response
+
+    usage = {"type": "duration", "seconds": seconds, "extra": "ignored"}
+    reply = TranscribeReply("hello", "audio", "small", {"usage": usage})
+    assert _to_transcription_response(reply, verbose=verbose)["usage"] == {
+        "type": "duration", "seconds": seconds,
+    }
+
+
+def test_transcription_reports_only_the_documented_token_details():
+    from freellmpool.models import TranscribeReply
+    from freellmpool.proxy import _to_transcription_response
+
+    usage = {
+        "type": "tokens", "input_tokens": 17, "output_tokens": 5, "total_tokens": 22,
+        "input_token_details": {"audio_tokens": 16, "text_tokens": 1},
+    }
+    raw = {**usage, "extra": "ignored", "input_token_details": {
+        **usage["input_token_details"], "other_count": 3,
+    }}
+    reply = TranscribeReply("hello", "audio", "small", {"usage": raw})
+    assert _to_transcription_response(reply)["usage"] == usage
+    # The verbose schema supports duration usage only.
+    assert "usage" not in _to_transcription_response(reply, verbose=True)
+    assert reply.raw["usage"] == raw
+
+
+@pytest.mark.parametrize("usage", [
+    None,
+    {"type": "other"},
+    {"type": "duration", "seconds": -1},
+    {"type": "duration", "seconds": float("inf")},
+    {"type": "duration", "seconds": True},
+    {"type": "tokens", "input_tokens": 1},
+    {"type": "tokens", "input_tokens": 1, "output_tokens": False, "total_tokens": 1},
+])
+def test_transcription_omits_invalid_optional_usage(usage):
+    from freellmpool.models import TranscribeReply
+    from freellmpool.proxy import _to_transcription_response
+
+    reply = TranscribeReply("hello", "audio", "small", {"usage": usage})
+    payload = _to_transcription_response(reply)
+    assert payload["text"] == "hello"
+    assert "usage" not in payload

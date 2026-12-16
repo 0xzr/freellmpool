@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from .panel import (
@@ -23,6 +24,8 @@ def run_battle(
     timeout: float = 90.0,
     routing: str | None = "quality",
     synthesize: bool = False,
+    quota_snapshot: Mapping[str, int] | None = None,
+    before_dispatch: Callable[[int], None] | None = None,
 ) -> PanelResult:
     return run_panel(
         pool,
@@ -32,6 +35,8 @@ def run_battle(
         timeout=timeout,
         routing=routing or "quality",
         synthesize=synthesize,
+        quota_snapshot=quota_snapshot,
+        before_dispatch=before_dispatch,
     )
 
 
@@ -56,13 +61,13 @@ def render_battle_markdown(result: PanelResult) -> str:
         ]
     )
     for answer in result.answers:
-        lines.append(f"| `{_escape_cell(answer.label)}` | {_answer_cell(answer)} |")
+        lines.append(f"| `{_escape_cell(answer.display_label)}` | {_answer_cell(answer)} |")
     if result.synthesis is not None:
         lines.extend(["", "## synthesis"])
         if result.synthesis.error:
             lines.append(f"failed: `{result.synthesis.error}`")
         else:
-            label = f"{result.synthesis.provider_id}/{result.synthesis.model}"
+            label = result.synthesis.display_label
             lines.append(f"via `{label}`")
             lines.append("")
             lines.append(result.synthesis.text or "")
@@ -86,6 +91,7 @@ def battle_to_dict(result: PanelResult) -> dict[str, Any]:
                 "latency_ms": answer.latency_ms,
                 "error": answer.error,
                 "cached": answer.cached,
+                **({"finish_reason": answer.finish_reason} if answer.finish_reason else {}),
             }
             for answer in result.answers
         ],
@@ -96,6 +102,7 @@ def battle_to_dict(result: PanelResult) -> dict[str, Any]:
             "model": result.synthesis.model,
             "text": result.synthesis.text,
             "error": result.synthesis.error,
+            **({"finish_reason": result.synthesis.finish_reason} if result.synthesis.finish_reason else {}),
         },
         "markdown": render_battle_markdown(result),
     }
@@ -112,11 +119,13 @@ def write_battle_record(result: PanelResult, *, store: Any = None) -> Any:
         prompt=result.prompt,
         output=payload["markdown"],
         items=payload["answers"],
+        usage=result.usage,
         metadata={
             "requested_count": result.requested_count,
             "selected_count": result.selected_count,
             "max_tokens": result.max_tokens,
             "truncated": result.truncated,
+            "panel_targets": [list(pair) for pair in result.targets],
         },
     )
 

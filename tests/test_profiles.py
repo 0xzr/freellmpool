@@ -127,6 +127,24 @@ def test_hermes_profile_uses_supported_custom_endpoint(capsys):
     assert "hermes model" in out
 
 
+@pytest.mark.parametrize("origin", ["http://localhost:8080", "https://proxy.example.test"])
+def test_codex_config_offers_a_named_responses_provider_without_replacing_defaults(origin, capsys):
+    import tomllib
+
+    profile = profile_with_base_url(PROFILES["codex"], origin)
+    snippet = profile.config_snippets["~/.codex/config.toml"]
+    assert main(["profile", "install", "codex", "--base-url", origin]) == 0
+    assert snippet in capsys.readouterr().out
+    config = tomllib.loads(snippet)
+    # The top-level "model" option is a string, not a table. This fragment
+    # registers the provider without changing the user's selected model.
+    assert "model" not in config and "model_provider" not in config
+    assert config["model_providers"]["freellmpool"] == {
+        "name": "freellmpool", "base_url": f"{origin}/v1", "wire_api": "responses",
+    }
+    assert "codex --model auto --config model_provider=freellmpool" in snippet
+
+
 def test_profile_doctor_hermes_dry_run(capsys):
     assert main(["profile", "doctor", "hermes", "--dry-run"]) == 0
     out = capsys.readouterr().out
@@ -529,3 +547,69 @@ def test_metaswarm_tailnet_snippet_keeps_https(capsys):
     assert "tailnet connect" not in snippet
     assert "export OPENAI_BASE_URL=https://agents.example.test/v1" in snippet
     assert "http://" not in snippet
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [{"explicit_profile": "ORCHID"}, {"explicit_model": "orchid/iris"}],
+)
+def test_explicit_profile_selection_uses_the_supplied_catalog(selection):
+    custom = _profile("orchid", "free")
+    assert resolve_profile_for_role("critic", profiles=iter([custom]), **selection) is custom
+    assert resolve_profile_for_role("critic", profiles=(), explicit_profile="codex") is None
+
+
+def test_explicit_selection_prefers_the_supplied_profile_over_a_builtin():
+    custom = _profile("codex", "free")
+    selected = resolve_profile_for_role(
+        "critic", profiles=[custom], explicit_profile="codex", explicit_model="other/name",
+    )
+    assert selected is custom
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_retargeting_a_profile_matches_a_fresh_override(name):
+    profile = PROFILES[name]
+    interim = profile_with_base_url(profile, "http://first.example.test:9090/v1")
+    target = "https://second.example.test"
+    changed = profile_with_base_url(interim, target + "/v1")
+    assert changed == profile_with_base_url(profile, target)
+    assert all("first.example.test" not in text for text in changed.config_snippets.values())
+
+
+@pytest.mark.parametrize("base_url", [
+    "https://agent.example.test", "http://agent.example.test:9102", "https://localhost:9110",
+])
+def test_profile_install_for_existing_proxy_omits_local_server(base_url, capsys):
+    assert main(["profile", "install", "opencode", "--base-url", base_url]) == 0
+    text = capsys.readouterr().out
+    assert base_url + "/v1" in text
+    assert "freellmpool proxy --port" not in text
+
+
+def test_profile_install_explicit_local_http_port(capsys):
+    args = ["profile", "install", "opencode", "--base-url", "http://localhost:9191/v1"]
+    assert main(args) == 0
+    text = capsys.readouterr().out
+    assert "http://localhost:9191/v1" in text
+    assert "freellmpool proxy --port 9191" in text
+
+
+@pytest.mark.parametrize("args", [["install", "aider"], ["doctor", "aider", "--dry-run"]])
+def test_explicit_empty_profile_base_url_is_not_the_default_proxy(args, capsys):
+    assert main(["profile", *args, "--base-url", ""]) == 3
+    captured = capsys.readouterr()
+    assert "invalid --base-url" in captured.err
+    assert not captured.out
+
+
+def test_profile_quickstart_for_a_custom_client_without_snippets():
+    from dataclasses import replace
+
+    from freellmpool.profiles import render_profile_quickstart
+
+    profile = replace(_profile("custom client", "free"), config_snippets={}, model_family="coding")
+    profile = profile_with_base_url(profile, "http://127.0.0.1:9124")
+    quickstart = render_profile_quickstart(profile)
+    assert profile.base_url in quickstart and profile.model_family in quickstart
+    assert "freellmpool proxy --port 9124" in quickstart

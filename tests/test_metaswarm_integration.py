@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -731,3 +732,78 @@ def test_metaswarm_health_only_trusts_complete_provider_check(
     assert payload["strong_provider_count"] == (1 if ready else 0)
     assert payload["configured_strong_providers"] == ("mistral" if ready else "")
     assert ("could not run the provider check" in result.stderr) is not ready
+
+
+@pytest.mark.parametrize("mode", ["ask", "tokenmax"])
+def test_metaswarm_adapter_pipes_large_reviews(tmp_path: Path, mode: str) -> None:
+    # A generated Markdown reference can exceed Linux's per-argument limit,
+    # even though both commands accept the whole review over stdin.
+    env = _base_env(tmp_path)
+    env["FREELLMPOOL_REVIEW_MODE"] = mode
+    env["FREELLMPOOL_STRONG_PROVIDERS"] = "ovh"
+    env["FREELLMPOOL_CMD"] = str(
+        _fake_freellmpool(
+            tmp_path,
+            """
+printf '%s' "$1" > "$HOME/command"
+cat > "$HOME/prompt"
+printf '%s\\n' '{"text":"ok"}'
+""",
+        )
+    )
+    repo = _dirty_repo(tmp_path)
+    spec = tmp_path / "inventory.md"
+    inventory = "".join(f"| Item {n:04} | In stock |\n" for n in range(7000))
+    spec.write_text(inventory, encoding="utf-8")
+    rubric = tmp_path / "rubric.md"
+    rubric.write_text("Verify the inventory rows.", encoding="utf-8")
+
+    result = subprocess.run(
+        [
+            str(ADAPTER), "review", "--worktree", str(repo),
+            "--rubric-file", str(rubric), "--spec-file", str(spec),
+        ],
+        text=True, capture_output=True, env=env, timeout=15, check=False,
+    )
+
+    assert result.returncode == 0, result.stderr or result.stdout
+    home = Path(env["HOME"])
+    assert (home / "command").read_text(encoding="utf-8") == mode
+    prompt = (home / "prompt").read_text(encoding="utf-8")
+    assert inventory in prompt
+    assert "Verify the inventory rows." in prompt
+    assert "diff --git a/example.txt b/example.txt" in prompt
+    assert "-before\n+after" in prompt
+
+
+def test_metaswarm_adapter_forwards_panel_stdin_without_gnu_timeout(tmp_path: Path) -> None:
+    env = _base_env(tmp_path)
+    # Simulate a host with the usual shell utilities but no GNU timeout.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in "bash cat chmod date env git mkdir mktemp python3 rm sed sleep".split():
+        binary = shutil.which(name)
+        assert binary
+        (tools / name).symlink_to(binary)
+    env["PATH"] = str(tools)
+    env["FREELLMPOOL_REVIEW_MODE"] = "strong"
+    env["FREELLMPOOL_STRONG_PROVIDERS"] = "ovh"
+    env["FREELLMPOOL_STRONG_MODELS"] = "ovh/example"
+    env["FREELLMPOOL_PROVIDER_TIMEOUT_SECONDS"] = "5"
+    env["FREELLMPOOL_SYNTHESIS_TIMEOUT_SECONDS"] = "5"
+    env["FREELLMPOOL_CMD"] = str(
+        _fake_freellmpool(
+            tmp_path,
+            """
+cat >> "$HOME/prompts"
+printf '%s\\n' '{"text":"review of inventory row count"}'
+""",
+        )
+    )
+
+    result = _run_review(env, tmp_path)
+
+    assert result.returncode == 0, result.stderr or result.stdout
+    prompts = (Path(env["HOME"]) / "prompts").read_text(encoding="utf-8")
+    assert "diff --git a/example.txt b/example.txt" in prompts
+    assert "review of inventory row count" in prompts

@@ -174,6 +174,7 @@ def test_read_scores_clamps_and_rejects_bad_values(tmp_path):
                     "inf": float("inf"),
                     "str": "abc",
                     "none": {"score": None},
+                    "flag": True,
                 }
             }
         ),
@@ -182,7 +183,7 @@ def test_read_scores_clamps_and_rejects_bad_values(tmp_path):
     out = c._read_scores(f)
     assert out["hi"] == 1.0 and out["lo"] == 0.0 and out["ok"] == 0.4
     assert all(0.0 <= v <= 1.0 for v in out.values())
-    for bad in ("nan", "inf", "str", "none"):  # non-finite / unparseable dropped
+    for bad in ("nan", "inf", "str", "none", "flag"):  # non-finite / unparseable dropped
         assert bad not in out
 
 
@@ -211,3 +212,242 @@ def test_fetch_aa_scores_refuses_unsafe_url_without_calling_network(monkeypatch)
         with pytest.raises(ValueError):
             cap.fetch_aa_scores(api_key="secret", url=bad, timeout=1)
     assert called["n"] == 0  # key never sent
+
+
+@pytest.mark.parametrize("chunk_size", [1, 20, 50, 100])
+def test_arena_sync_advances_by_actual_page_size(monkeypatch, chunk_size):
+    from urllib.parse import parse_qs, urlparse
+
+    rows = [{"row": {"Model": f"model-{i}", "Arena Score": 1000 + i}} for i in range(125)]
+
+    def page(url, **kwargs):
+        start = int(parse_qs(urlparse(url).query)["offset"][0])
+        return {"rows": rows[start:start + chunk_size], "num_rows_total": len(rows)}
+
+    monkeypatch.setattr(c, "_get_json", page)
+    assert c.fetch_arena_scores() == {f"model-{i}": 1000 + i for i in range(125)}
+
+
+def test_aider_sync_accepts_list_first_model_and_keeps_best_score(monkeypatch):
+    report = """
+- model: orchid
+  pass_rate_2: 85.0
+- model: iris
+  pass_rate_2: 72.0
+- name: additional run
+  model: orchid
+  pass_rate_2: 90.5
+"""
+    monkeypatch.setattr(c, "_get_text", lambda *args, **kwargs: report)
+    assert c.fetch_aider_scores() == {"orchid": 90.5, "iris": 72.0}
+
+
+def test_aider_sync_never_picks_a_rate_from_the_next_record(monkeypatch):
+    report = """
+- name: first
+  model: orchid
+- name: missing model
+  pass_rate_2: 90
+- name: third
+  model: iris
+  pass_rate_2: 85
+"""
+    monkeypatch.setattr(c, "_get_text", lambda *args, **kwargs: report)
+    assert c.fetch_aider_scores() == {"iris": 85.0}
+
+
+def test_aider_sync_accepts_score_first_without_crossing_record_boundaries(monkeypatch):
+    report = """
+- pass_rate_2: 89.5
+  model: 'orchid'
+- pass_rate_2: 60.25
+  model: iris
+- pass_rate_2: 99.0
+- model: daisy
+"""
+    monkeypatch.setattr(c, "_get_text", lambda *args, **kwargs: report)
+    assert c.fetch_aider_scores() == {"orchid": 89.5, "iris": 60.25}
+
+
+def test_arena_sync_skips_unscored_rows_and_keeps_finite_numbers(monkeypatch):
+    entries = [
+        {"row": None},
+        {"row": {"Model": "orchid", "Arena Score": True}},
+        {"row": {"Model": "iris", "Arena Score": float("nan")}},
+        {"row": {"Model": "daisy", "Arena Score": 1250}},
+    ]
+    monkeypatch.setattr(
+        c, "_get_json", lambda *args, **kwargs: {"rows": entries, "num_rows_total": len(entries)},
+    )
+    assert c.fetch_arena_scores() == {"daisy": 1250.0}
+
+
+def test_percentile_ignores_missing_and_nonfinite_benchmark_values():
+    baseline = {"orchid": 1000, "iris": 1200}
+    incomplete = {**baseline, "daisy": float("nan"), "tulip": float("inf"), "lily": False}
+    assert c.normalize_scores(incomplete) == c.normalize_scores(baseline)
+
+
+@pytest.mark.parametrize("case", ["empty", "offline", "partial", "interrupted", "ok"])
+def test_cli_capability_sync_preserves_the_last_complete_snapshot(
+    tmp_path, monkeypatch, capsys, case,
+):
+    from pathlib import Path
+
+    from freellmpool.cli import main
+
+    path = tmp_path / "scores.json"
+    previous = '{"scores":{"orchid":0.4}}'
+    path.write_text(previous, encoding="utf-8")
+    monkeypatch.setenv("FREELLMPOOL_CAPABILITY_FILE", str(path))
+    monkeypatch.delenv("FREELLMPOOL_AA_API_KEY", raising=False)
+
+    def arena(**kwargs):
+        if case == "offline":
+            raise TimeoutError("temporarily offline")
+        return {} if case == "empty" else {"orchid": 1250.0}
+
+    if case == "partial":
+        pages = iter([
+            {"rows": [{"row": {"Model": "orchid", "Arena Score": 1200}}], "num_rows_total": 2},
+            {"rows": [], "num_rows_total": 2},
+        ])
+        monkeypatch.setattr(c, "_get_json", lambda *args, **kw: next(pages))
+    else:
+        monkeypatch.setattr(c, "fetch_arena_scores", arena)
+    monkeypatch.setattr(c, "fetch_aider_scores", lambda **_: {})
+    monkeypatch.setattr(
+        c, "build_capability_table",
+        lambda **kw: {"orchid": {"source": "arena", "score": 0.8}} if kw["arena_scores"] else {},
+    )
+    if case == "interrupted":
+        def interrupted(self, target):
+            assert target == path
+            assert path.read_text(encoding="utf-8") == previous
+            raise OSError("update interrupted")
+
+        monkeypatch.setattr(Path, "replace", interrupted)
+
+    result = main(["capability", "sync"])
+    printed = capsys.readouterr()
+    if case == "ok":
+        assert result == 0
+        assert c.model_capability("orchid") == 0.8
+        assert "Synced" in printed.out
+    else:
+        assert result != 0
+        assert path.read_text(encoding="utf-8") == previous
+        assert "capability sync" in printed.err
+        assert "Synced" not in printed.out
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_score_sources_merge_duplicate_raw_models_by_best_value(monkeypatch, reverse):
+    raw = [("iris", 22), ("daisy", 12), ("iris", 3)]
+    if reverse:
+        raw.reverse()
+    entries = [{"row": {"Model": name, "Arena Score": value}} for name, value in raw]
+    monkeypatch.setattr(
+        c, "_get_json", lambda *args, **kwargs: {"rows": entries, "num_rows_total": len(entries)},
+    )
+    expected = {"iris": 22.0, "daisy": 12.0}
+    assert c.fetch_arena_scores() == expected
+    rows = [
+        {"slug": name, "evaluations": {"artificial_analysis_intelligence_index": value}}
+        for name, value in raw
+    ]
+    monkeypatch.setattr(c, "_get_json", lambda *args, **kwargs: {"data": rows})
+    assert c.fetch_aa_scores(api_key="unused") == expected
+
+
+def test_aa_ingestion_rejects_flags_before_benchmark_precedence(monkeypatch):
+    field = "artificial_analysis_intelligence_index"
+    rows = [
+        {"slug": "iris", "evaluations": {field: False}},
+        {"name": "daisy", "evaluations": {field: "12.5"}},
+        {"name": "lily", "evaluations": {field: float("nan")}},
+        {"name": "  ", "evaluations": {field: 23}},
+        {"slug": "tulip", "evaluations": {field: 0}},
+    ]
+    monkeypatch.setattr(c, "_get_json", lambda *args, **kwargs: rows)
+    scores = c.fetch_aa_scores(api_key="unused")
+    assert scores == {"daisy": 12.5, "tulip": 0.0}
+    table = c.build_capability_table(
+        aa_scores=scores, arena_scores={"iris": 1250}, catalog_names=["iris", "daisy", "tulip"],
+    )
+    assert table["iris"]["source"] == "arena"
+
+
+def test_locked_bundle_keeps_user_scores_without_poisoning_the_cache(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    bundled = tmp_path / "bundled.json"
+    bundled.write_text('{"scores": {"first": 0.3, "second": 0.5}}', encoding="utf-8")
+    user = tmp_path / "user.json"
+    user.write_text('{"scores": {"second": 0.8}}', encoding="utf-8")
+    monkeypatch.setattr(c, "_BUNDLED_SCORES", bundled)
+    env = {"FREELLMPOOL_CAPABILITY_FILE": str(user)}
+    read = Path.read_text
+
+    def locked(path, *args, **kwargs):
+        if path == bundled:
+            raise OSError("temporarily unavailable")
+        return read(path, *args, **kwargs)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(Path, "read_text", locked)
+        assert c.capability_table(env) == {"second": 0.8}
+
+    scores = c.capability_table(env)
+    assert scores == {"first": 0.3, "second": 0.8}
+    assert c.capability_table(env) is scores
+    with pytest.raises(TypeError):
+        scores["third"] = 0.5
+
+
+def test_score_paths_default_to_the_same_config_as_routing(monkeypatch, tmp_path):
+    from freellmpool import task_quality
+
+    config = tmp_path / "settings.toml"
+    cap, evidence = tmp_path / "scores.json", tmp_path / "evidence.json"
+    config.write_text(
+        f"[keys]\nFREELLMPOOL_CAPABILITY_FILE = {json.dumps(str(cap))}\n"
+        f"FREELLMPOOL_TASK_EVIDENCE_FILE = {json.dumps(str(evidence))}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(config))
+    monkeypatch.delenv("FREELLMPOOL_CAPABILITY_FILE", raising=False)
+    monkeypatch.delenv("FREELLMPOOL_TASK_EVIDENCE_FILE", raising=False)
+    assert c.user_capability_path() == cap
+    assert task_quality.user_task_evidence_path() == evidence
+    other = tmp_path / "override.json"
+    monkeypatch.setenv("FREELLMPOOL_CAPABILITY_FILE", str(other))
+    assert c.user_capability_path() == other
+    assert c.user_capability_path({"FREELLMPOOL_CAPABILITY_FILE": str(cap)}) == cap
+
+
+def test_capability_commands_use_the_routing_overlay(tmp_path, monkeypatch, capsys):
+    from freellmpool import cli
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("FREELLMPOOL_CAPABILITY_FILE", raising=False)
+    monkeypatch.delenv("FREELLMPOOL_AA_API_KEY", raising=False)
+    config, scores = tmp_path / "settings.toml", tmp_path / "scores.json"
+    config.write_text(
+        f"[keys]\nFREELLMPOOL_CAPABILITY_FILE = {json.dumps(str(scores))}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FREELLMPOOL_CONFIG_FILE", str(config))
+    monkeypatch.setattr(c, "fetch_arena_scores", lambda **_: {"orchid": 1250})
+    monkeypatch.setattr(c, "fetch_aider_scores", lambda **_: {})
+    monkeypatch.setattr(
+        c, "build_capability_table",
+        lambda **_: {"orchid": {"source": "arena", "score": 0.9}},
+    )
+    assert cli.main(["capability", "sync"]) == 0
+    assert scores.is_file()
+    assert c.model_capability("orchid") == 0.9
+    capsys.readouterr()
+    assert cli.main(["capability", "status"]) == 0
+    assert str(scores) in capsys.readouterr().out

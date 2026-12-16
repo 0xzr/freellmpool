@@ -9,7 +9,7 @@ import asyncio
 import threading
 
 import pytest
-from helpers import gemini_body, make_post
+from helpers import gemini_body, make_post, openai_body
 
 from freellmpool import client as sync_client
 from freellmpool.aio import AsyncPool
@@ -675,3 +675,856 @@ def test_async_required_tool_choice_rejects_prose(providers, env, quota):
     )
     assert any("alpha.test" in c["url"] for c in apost.calls)
     assert reply.provider_id == "beta"
+
+
+@pytest.mark.parametrize("surface", ["chat", "async", "stream"])
+@pytest.mark.parametrize("planning_time", [0.25, 1.25])
+def test_local_planning_counts_against_overall_timeout(
+    providers, env, quota, surface, planning_time, monkeypatch,
+):
+    from helpers import make_stream_post
+
+    now = [100.0]
+    snapshot = quota.snapshot
+    calls = []
+    post = make_post({})
+    stream = make_stream_post()
+
+    def slow_snapshot():
+        result = snapshot()
+        now[0] += planning_time
+        return result
+
+    def send(url, headers, body, timeout):
+        calls.append(timeout)
+        dispatch = stream if surface == "stream" else post
+        return dispatch(url, headers, body, timeout)
+
+    async def apost(*args):
+        return send(*args)
+
+    monkeypatch.setattr(quota, "snapshot", slow_snapshot)
+    pool = Pool(
+        providers[:2], env=env, quota=quota, clock=lambda: now[0], post=send, stream_post=send,
+    )
+
+    def complete():
+        messages = [{"role": "user", "content": "Hello."}]
+        if surface == "chat":
+            return pool.chat(messages, timeout=1)
+        if surface == "stream":
+            return list(pool.stream_chat(messages, timeout=1))
+        return asyncio.run(AsyncPool(pool, apost=apost).achat(messages, timeout=1))
+
+    if planning_time > 1:
+        with pytest.raises(AllProvidersExhausted, match="timeout"):
+            complete()
+        assert not calls
+    else:
+        complete()
+        assert calls == [pytest.approx(1 - planning_time)]
+
+
+def test_async_gemini_keeps_only_visible_parts_and_usage(providers, env, quota):
+    body = gemini_body("unused")
+    body["candidates"][0]["content"]["parts"] = [
+        {"thought": True, "text": "draft"},
+        {"text": "hello"},
+        {"inlineData": {"mimeType": "image/png"}},
+        {"text": " world", "thought": False},
+    ]
+    body["usageMetadata"] = {"promptTokenCount": 18, "candidatesTokenCount": 3}
+    apost = _async_post({"gee.test": (200, body)})
+    pool = AsyncPool(Pool(providers, quota=quota, env=env), apost=apost)
+    reply = asyncio.run(pool.aask("hi", providers=["gee"]))
+    assert (reply.text, reply.prompt_tokens, reply.completion_tokens) == ("hello world", 18, 3)
+    assert len(apost.calls) == 1
+
+
+@pytest.mark.parametrize("surface", ["sync", "async", "stream"])
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+def test_known_incomplete_terminal_is_not_an_empty_transport_failure(
+    providers, env, quota, surface, reason,
+):
+    import json
+
+    usage = {"prompt_tokens": 8, "completion_tokens": 4}
+    body = {
+        "choices": [{
+            "message": {"role": "assistant", "content": None},
+            "finish_reason": reason,
+        }],
+        "usage": usage,
+    }
+    script = {"alpha.test": (200, body)}
+    post = make_post(script)
+    calls = post.calls
+
+    def stream_post(url, headers, body, timeout):
+        calls.append({"url": url})
+        terminal = {"choices": [{"delta": {}, "finish_reason": reason}], "usage": usage}
+        return 200, iter(["data: " + json.dumps(terminal), "data: [DONE]"])
+
+    pool = Pool(providers[:2], env=env, quota=quota, post=post, stream_post=stream_post)
+    messages = [{"role": "user", "content": "Hello"}]
+    if surface == "stream":
+        stream = pool.stream_chat(messages, include_usage=True)
+        meta = next(stream)
+        assert list(stream) == []
+        assert meta["provider"] == "alpha" and meta["finish_reason"] == reason
+        assert meta["usage"] == usage
+    else:
+        if surface == "sync":
+            reply = pool.chat(messages)
+        else:
+            adapter = _async_post(script)
+            calls = adapter.calls
+            reply = asyncio.run(AsyncPool(pool, apost=adapter).achat(messages))
+        assert reply.provider_id == "alpha" and reply.finish_reason == reason
+        assert reply.text == ""
+        assert (reply.prompt_tokens, reply.completion_tokens) == (8, 4)
+    assert len(calls) == 1
+    stat = pool.metrics.get("alpha/alpha-small")
+    assert (stat.ok, stat.fail) == (1, 0)
+
+
+@pytest.mark.parametrize("surface", ["sync", "async", "stream"])
+def test_explicit_assistant_refusal_is_not_retried_as_empty(providers, env, quota, surface):
+    import json
+
+    text = "That edition is unavailable."
+    message = {"role": "assistant", "content": None, "refusal": text}
+    script = {"alpha.test": (200, {"choices": [{"message": message, "finish_reason": "stop"}]})}
+    post = make_post(script)
+    calls = post.calls
+
+    def stream_post(url, headers, body, timeout):
+        calls.append({"url": url})
+        lines = [
+            "data: " + json.dumps({"choices": [{"delta": {"refusal": part}}]})
+            for part in ("That edition ", "is unavailable.")
+        ]
+        end = 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}'
+        return 200, iter([*lines, end, "data: [DONE]"])
+
+    pool = Pool(providers[:2], env=env, quota=quota, post=post, stream_post=stream_post)
+    messages = [{"role": "user", "content": "Which editions are available?"}]
+    if surface == "stream":
+        stream = pool.stream_chat(messages)
+        meta = next(stream)
+        assert meta["provider"] == "alpha" and meta["refusal"] is True
+        assert "".join(stream) == text
+        assert meta.get("finish_reason") is None  # only early finishes set this field
+    else:
+        if surface == "sync":
+            reply = pool.chat(messages)
+        else:
+            adapter = _async_post(script)
+            calls = adapter.calls
+            reply = asyncio.run(AsyncPool(pool, apost=adapter).achat(messages))
+        assert reply.provider_id == "alpha" and reply.text == text
+        assert reply.message["refusal"] == text
+    assert len(calls) == 1
+
+
+def test_keyless_text_adapter_uses_the_same_request_for_async_and_sync(quota):
+    provider = Provider(
+        id="gee", label="Example", adapter="gemini", base_url="https://gee.test/v1beta",
+        auth="none", models=(Model("test"),),
+    )
+    script = {"gee.test": (200, gemini_body("sample"))}
+    sync = make_post(script)
+    async_post = _async_post(script)
+    pool = Pool([provider], env={}, quota=quota, post=sync)
+    messages = [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]
+
+    assert pool.chat(messages).text == "sample"
+    assert asyncio.run(AsyncPool(pool, apost=async_post).achat(messages)).text == "sample"
+    assert sync.calls[0]["body"]["contents"] == [{"role": "user", "parts": [{"text": "Hello"}]}]
+    assert async_post.calls == sync.calls
+
+
+@pytest.mark.parametrize("surface", ["sync", "async"])
+def test_explicit_plain_text_is_supported_by_the_text_adapter(providers, env, quota, surface):
+    post = (_async_post if surface == "async" else make_post)(
+        {"gee.test": (200, gemini_body("ok"))}
+    )
+    pool = Pool([providers[2]], env=env, quota=quota, post=post if surface == "sync" else make_post({}))
+    messages = [{"role": "user", "content": "Hello"}]
+    if surface == "sync":
+        reply = pool.chat(messages, response_format={"type": "text"})
+    else:
+        reply = asyncio.run(
+            AsyncPool(pool, apost=post).achat(messages, response_format={"type": "text"})
+        )
+    assert reply.text == "ok"
+    assert "response_format" not in post.calls[0]["body"]
+
+
+@pytest.mark.parametrize("surface", ["sync", "async"])
+@pytest.mark.parametrize("kind", ["tools", "response_format"])
+def test_pinned_gemini_adapter_reports_unsupported_features_as_a_request_error(
+    providers, env, quota, surface, kind,
+):
+    post = (_async_post if surface == "async" else make_post)({})
+    pool = Pool([providers[2]], env=env, quota=quota, post=post if surface == "sync" else make_post({}))
+    kwargs = {"model": "gee-flash", "providers": ["gee"]}
+    messages = [{"role": "user", "content": "Hello"}]
+    if kind == "tools":
+        kwargs["tools"] = [{"type": "function", "function": {"name": "size"}}]
+    elif kind == "response_format":
+        kwargs["response_format"] = {"type": "json_object"}
+    with pytest.raises(AllProvidersExhausted) as exc_info:
+        if surface == "sync":
+            pool.chat(messages, **kwargs)
+        else:
+            asyncio.run(AsyncPool(pool, apost=post).achat(messages, **kwargs))
+    assert exc_info.value.client_status == 400
+    assert "gemini adapter" in exc_info.value.client_message
+    assert not post.calls
+    assert pool.metrics.get("gee/gee-flash") is None
+
+
+def test_preview_reports_no_compatible_route_but_dispatch_preserves_precise_error(
+    providers, env, quota,
+):
+    post = make_post({})
+    pool = Pool([providers[2]], env=env, quota=quota, post=post)
+    messages = [{"role": "tool", "tool_call_id": "sample", "content": "4"}]
+    assert not pool.rank_targets(messages)
+    assert pool.rank_targets(messages, providers=["gee"], model="gee-flash")
+    with pytest.raises(AllProvidersExhausted) as exc_info:
+        pool.chat(messages)
+    assert exc_info.value.client_status == 400
+    assert "tool history" in exc_info.value.client_message
+    assert not post.calls
+
+
+@pytest.mark.parametrize("surface", ["sync", "async"])
+def test_plain_gemini_never_flattens_tool_history_to_a_user_prompt(providers, env, quota, surface):
+    call = {"id": "sample", "type": "function", "function": {"name": "size", "arguments": "{}"}}
+    messages = [
+        {"role": "user", "content": "How large?"},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "content": "4", "tool_call_id": "sample"},
+    ]
+    transport = _async_post if surface == "async" else make_post
+    post = transport({"gee.test": (200, gemini_body("missing context"))})
+    pool = Pool(
+        [providers[2], providers[1]], env=env, quota=quota,
+        post=post if surface == "sync" else make_post({}),
+    )
+    if surface == "sync":
+        reply = pool.chat(messages)
+    else:
+        reply = asyncio.run(AsyncPool(pool, apost=post).achat(messages))
+
+    assert reply.provider_id == "beta"
+    assert [t.provider.id for t in pool.rank_targets(messages)] == ["beta"]
+    assert len(post.calls) == 1 and post.calls[0]["body"]["messages"] == messages
+    assert pool.metrics.get("gee/gee-flash") is None
+
+
+def test_replacing_native_gemini_can_support_tool_history(providers, env, quota):
+    from freellmpool import plugins
+    from freellmpool.models import Reply
+
+    seen = []
+
+    def adapter(provider, model, messages, **kwargs):
+        seen.append(messages)
+        return Reply(text="ok", provider_id=provider.id, model=model, raw={})
+
+    plugins._reset_for_tests()
+    try:
+        plugins.register_adapter("gemini", adapter)
+        pool = Pool([providers[2]], env=env, quota=quota, post=make_post({}))
+        messages = [{"role": "tool", "tool_call_id": "sample", "content": "4"}]
+        assert [target.provider.id for target in pool.rank_targets(messages)] == ["gee"]
+        assert pool.chat(messages).text == "ok"
+        assert asyncio.run(AsyncPool(pool, apost=_async_post({})).achat(messages)).text == "ok"
+        assert seen == [messages, messages]
+    finally:
+        plugins._reset_for_tests()
+
+
+def test_sole_quality_candidate_needs_no_comparison_but_keeps_validation_and_counts(
+    providers, env, quota, monkeypatch,
+):
+    from helpers import make_stream_post
+
+    from freellmpool import router, task_quality
+
+    post = make_post({})
+    stream = make_stream_post({"beta.test": (200, ["ok"])})
+    pool = Pool(providers[:2], env=env, quota=quota, post=post, stream_post=stream)
+    params = {"routing": "quality", "model": "beta-1", "providers": ["beta"]}
+    messages = [{"role": "user", "content": "Hello"}]
+
+    def unnecessary(*args, **kwargs):
+        raise AssertionError("no other candidate to compare against")
+
+    monkeypatch.setattr(router, "prompt_difficulty", unnecessary)
+    monkeypatch.setattr(task_quality, "classify_task", unnecessary)
+    monkeypatch.setattr(pool.metrics, "snapshot", unnecessary)
+    assert [t.name for t in pool.rank_targets(messages, **params)] == ["beta/beta-1"]
+    assert pool.chat(messages, **params).text == "ok"
+    gen = pool.stream_chat(messages, **params)
+    assert next(gen)["model"] == "beta-1"
+    assert "".join(gen) == "ok"
+    ap = AsyncPool(pool, apost=_async_post({}))
+    assert asyncio.run(ap.achat(messages, **params)).text == "ok"
+    assert quota.snapshot()["beta::beta-1"] == 3
+    assert pool.metrics.get("beta/beta-1").ok == 3
+    for call in (pool.rank_targets, pool.chat, lambda *a, **kw: next(pool.stream_chat(*a, **kw))):
+        with pytest.raises(ValueError, match="unknown task"):
+            call(messages, **params, task="unknown")
+    with pytest.raises(ValueError, match="unknown task"):
+        asyncio.run(ap.achat(messages, **params, task="unknown"))
+    assert quota.snapshot()["beta::beta-1"] == 3
+
+
+@pytest.mark.parametrize("surface", ["rank", "chat", "stream", "async"])
+def test_quality_estimates_input_once_per_plan(providers, env, quota, surface, monkeypatch):
+    from helpers import make_stream_post
+
+    from freellmpool import capability, router
+
+    calls = []
+    original = router.estimate_input_tokens
+
+    def estimate(messages, tools=None):
+        calls.append(messages)
+        return original(messages, tools)
+
+    monkeypatch.setattr(router, "estimate_input_tokens", estimate)
+    monkeypatch.setattr(capability, "estimate_input_tokens", estimate)
+    pool = Pool(
+        providers[:2], env=env, quota=quota, post=make_post({}), stream_post=make_stream_post(),
+    )
+    messages = [{"role": "user", "content": "Help me compare these."}]
+    options = {"routing": "quality", "max_tokens": 128}
+    if surface == "rank":
+        assert pool.rank_targets(messages, routing="quality")
+    elif surface == "chat":
+        assert pool.chat(messages, **options).text
+    elif surface == "stream":
+        assert list(pool.stream_chat(messages, **options))[1:] == ["ok"]
+    else:
+        assert asyncio.run(AsyncPool(pool, apost=_async_post({})).achat(messages, **options)).text
+    assert calls == [messages]
+
+
+@pytest.mark.parametrize("surface", ["chat", "stream", "async"])
+def test_planning_work_stays_inside_the_request_deadline(providers, env, quota, surface, monkeypatch):
+    from helpers import make_stream_post
+
+    from freellmpool import router
+
+    now = [0.0]
+    sync, stream, apost = make_post({}), make_stream_post(), _async_post({})
+    pool = Pool(
+        providers[:2], env=env, quota=quota, post=sync, stream_post=stream, clock=lambda: now[0],
+    )
+
+    def estimate(messages, tools=None):
+        now[0] += 2.0
+        return 8
+
+    monkeypatch.setattr(router, "estimate_input_tokens", estimate)
+    messages = [{"role": "user", "content": "Help me compare these."}]
+    options = {"routing": "quality", "max_tokens": 128, "timeout": 1.0}
+    with pytest.raises(AllProvidersExhausted, match="timeout"):
+        if surface == "chat":
+            pool.chat(messages, **options)
+        elif surface == "stream":
+            list(pool.stream_chat(messages, **options))
+        else:
+            asyncio.run(AsyncPool(pool, apost=apost).achat(messages, **options))
+    assert not sync.calls and not stream.calls and not apost.calls
+
+
+def test_single_quality_candidate_still_distinguishes_cached_task_intent(
+    providers, env, quota, tmp_path,
+):
+    from freellmpool.cache import Cache
+
+    post = make_post({})
+    apost = _async_post({})
+    pool = Pool(
+        providers[1:2], env=env, quota=quota, post=post, routing="quality",
+        cache=Cache(ttl=60, path=tmp_path / "one-route.sqlite"),
+    )
+    messages = [{"role": "user", "content": "Summarize this."}]
+    assert not pool.chat(messages, task="general").cached
+
+    async def ask():
+        ap = AsyncPool(pool, apost=apost)
+        assert not (await ap.achat(messages, task="grounded-reading")).cached
+        assert (await ap.achat(messages, task="general")).cached
+
+    asyncio.run(ask())
+    assert pool.chat(messages, task="grounded-reading").cached
+    assert len(post.calls) == len(apost.calls) == 1
+
+
+@pytest.mark.parametrize("adapter", ["openai", "gemini"])
+def test_async_embedded_error_keeps_retry_after_and_provider_status(adapter, providers, env, quota):
+    from dataclasses import replace
+
+    async def apost(*_args, **_kwargs):
+        return sync_client.HTTPResult(
+            200, {"error": {"code": 503, "message": "not ready"}}, "",
+            {"Retry-After": "42"},
+        )
+
+    provider = replace(providers[0], adapter=adapter)
+    pool = AsyncPool(Pool([provider], env=env, quota=quota), apost=apost)
+    with pytest.raises(ProviderHTTPError) as caught:
+        asyncio.run(pool._acall(
+            provider, "m", [{"role": "user", "content": "hi"}], max_tokens=128,
+            temperature=0, timeout=10, tools=None, tool_choice=None, response_format=None,
+        ))
+    assert caught.value.status == 503 and caught.value.retry_after == 42
+
+
+@pytest.mark.parametrize("surface", ["sync", "async", "stream", "embed", "transcribe"])
+@pytest.mark.parametrize("setup", [0.25, 1.25])
+def test_http_client_acquisition_uses_the_remaining_budget(
+    providers, env, quota, monkeypatch, surface, setup,
+):
+    """A cold client or a wait for the shared lock must not restart the timeout."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    now = 10.0
+    observed = []
+
+    def clock():
+        return now
+
+    def respond(request):
+        observed.append(request.extensions["timeout"]["read"])
+        if surface == "stream":
+            chunk = b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
+            return httpx.Response(200, content=chunk, headers={"Content-Type": "text/event-stream"})
+        if surface == "embed":
+            return httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.25]}]})
+        if surface == "transcribe":
+            return httpx.Response(200, json={"text": "ok"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(sync_client, "time", SimpleNamespace(monotonic=clock))
+    pool = Pool(
+        providers[:1], quota=quota, env=env, clock=clock, embedders=providers[:1],
+        transcribers=providers[:1],
+    )
+    messages = [{"role": "user", "content": "hello"}]
+
+    async def achat():
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", clock)
+        client = AsyncPool(pool)
+
+        async with httpx.AsyncClient(transport=transport) as http:
+            async def acquire():
+                nonlocal now
+                now += setup
+                return http
+
+            monkeypatch.setattr(client, "_client_obj", acquire)
+            return await client.achat(messages, timeout=1.0)
+
+    def execute():
+        if surface == "async":
+            return asyncio.run(achat())
+        with httpx.Client(transport=transport) as http:
+            def acquire():
+                nonlocal now
+                now += setup
+                return http
+
+            monkeypatch.setattr(sync_client, "_client", acquire)
+            if surface == "stream":
+                return list(pool.stream_chat(messages, timeout=1.0))
+            if surface == "embed":
+                return pool.embed("hello", timeout=1.0)
+            if surface == "transcribe":
+                return pool.transcribe(b"sample", "note.wav", timeout=1.0)
+            return pool.chat(messages, timeout=1.0)
+
+    if setup > 1:
+        def provider_failure(*args, **kwargs):
+            pytest.fail("client acquisition timeout counted against provider health")
+
+        monkeypatch.setattr(pool, "_record_route_failure", provider_failure)
+        with pytest.raises(AllProvidersExhausted):
+            execute()
+        assert not observed
+        assert not quota.snapshot()
+    else:
+        assert execute()
+        assert observed == [0.75]
+
+
+@pytest.mark.parametrize("failure", [OSError, asyncio.CancelledError])
+def test_interrupted_async_close_does_not_reuse_a_closed_transport(
+    providers, env, quota, monkeypatch, failure,
+):
+    import httpx
+
+    created = []
+    calls = []
+    original = httpx.AsyncClient
+
+    def respond(request):
+        calls.append(request.url.host)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    class Interrupted(httpx.MockTransport):
+        async def aclose(self):
+            raise failure("local close interrupted")
+
+    def factory(**kwargs):
+        transport = httpx.MockTransport(respond) if created else Interrupted(respond)
+        client = original(transport=transport, trust_env=False, **kwargs)
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
+    pool = AsyncPool(Pool(providers[:1], quota=quota, env=env))
+
+    async def exercise():
+        assert (await pool.aask("first")).text == "ok"
+        with pytest.raises(failure, match="local close interrupted"):
+            await pool.aclose()
+        assert created[0].is_closed
+        async with pool:
+            assert (await pool.aask("second")).text == "ok"
+
+    asyncio.run(exercise())
+    assert len(created) == 2 and all(client.is_closed for client in created)
+    assert calls == ["alpha.test", "alpha.test"]
+
+
+def test_repeated_event_loops_get_fresh_clients_after_old_loop_cleanup(
+    providers, env, quota, monkeypatch,
+):
+    import httpx
+
+    created = []
+    original = httpx.AsyncClient
+
+    def factory(**kwargs):
+        def respond(request):
+            return httpx.Response(200, json={"choices": [{"message": {"content": "answer"}}]})
+
+        client = original(transport=httpx.MockTransport(respond), trust_env=False, **kwargs)
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
+    pool = AsyncPool(Pool(providers[:1], quota=quota, env=env))
+
+    async def exercise():
+        assert (await pool.aask("one")).text == "answer"
+        assert (await pool.aask("two")).text == "answer"
+
+    for cycle in range(3):
+        asyncio.run(exercise())
+        assert len(created) == cycle + 1
+        assert all(client.is_closed for client in created[:-1])
+    asyncio.run(pool.aclose())
+    asyncio.run(pool.aclose())
+    assert all(client.is_closed for client in created)
+
+
+@pytest.mark.parametrize("chunks", [[], [b'{"text":"blue"}']])
+def test_apost_includes_wait_for_end_of_response_in_deadline(providers, env, quota, monkeypatch, chunks):
+    now = 0.0
+    closed = []
+
+    class Response(_AsyncResp):
+        async def aiter_bytes(self):
+            nonlocal now
+            for chunk in self._chunks:
+                yield chunk
+            now = 1.2
+
+    class Context(_AsyncCM):
+        async def __aexit__(self, *args):
+            closed.append(True)
+
+    class Client:
+        def stream(self, *args, **kwargs):
+            return Context(Response(chunks))
+
+    async def client_obj():
+        return Client()
+
+    async def run():
+        pool = AsyncPool(Pool(providers, quota=quota, env=env))
+        pool._client_obj = client_obj
+        with monkeypatch.context() as scoped:
+            scoped.setattr(asyncio.get_running_loop(), "time", lambda: now)
+            with pytest.raises(ProviderHTTPError, match="deadline") as exc:
+                await pool._apost("https://x.test/v1", {}, {}, 1.0)
+            assert exc.value.status == 504 and exc.value.retryable
+        assert closed == [True]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("phase", ["custom", "client", "headers", "body"])
+def test_async_transport_interrupts_an_idle_phase_at_the_overall_deadline(
+    providers, env, quota, phase, monkeypatch,
+):
+    import httpx
+
+    async def exercise():
+        events = []
+        budget = 5.0
+
+        async def stall(*_):
+            # A loaded worker can spend 50 ms setting up the response and
+            # correctly time out before reaching the phase under test. Move
+            # the loop past its deadline only after entering that phase.
+            loop = asyncio.get_running_loop()
+            clock = loop.time
+            monkeypatch.setattr(loop, "time", lambda: clock() + budget + 0.01)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                events.append("interrupted")
+
+        class DelayedBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'{"choices":[]}'
+                await stall()
+
+            async def aclose(self):
+                events.append("closed")
+
+        async def handle(request):
+            if phase == "headers":
+                await stall()
+            return httpx.Response(200, stream=DelayedBody())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            async def acquire():
+                if phase == "client":
+                    await stall()
+                return http
+
+            pool = AsyncPool(
+                Pool(providers, quota=quota, env=env), apost=stall if phase == "custom" else None
+            )
+            pool._client_obj = acquire
+            error = httpx.PoolTimeout if phase == "client" else ProviderHTTPError
+            with pytest.raises(error, match="deadline"):
+                # The outer watchdog still catches a missing inner timeout.
+                await asyncio.wait_for(pool._apost("https://x.test/v1", {}, {}, budget), budget + 2)
+            assert events == (["interrupted", "closed"] if phase == "body" else ["interrupted"])
+
+    asyncio.run(exercise())
+
+
+def test_async_transport_does_not_relabel_a_custom_timeout(providers, env, quota):
+    error = TimeoutError("adapter deadline")
+
+    async def custom(*args):
+        raise error
+
+    pool = AsyncPool(Pool(providers, quota=quota, env=env), apost=custom)
+    with pytest.raises(TimeoutError) as exc:
+        asyncio.run(pool._apost("https://x.test/v1", {}, {}, 1.0))
+    assert exc.value is error
+
+
+def test_async_request_cancellation_is_not_a_timeout(providers, env, quota):
+    async def exercise():
+        entered = asyncio.Event()
+
+        async def custom(*args):
+            entered.set()
+            await asyncio.Event().wait()
+
+        pool = AsyncPool(Pool(providers[:1], quota=quota, env=env), apost=custom)
+        task = asyncio.create_task(pool.aask("hello", timeout=10.0))
+        await asyncio.wait_for(entered.wait(), 2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not quota.snapshot()
+
+    asyncio.run(exercise())
+
+
+def test_contended_client_lock_survives_event_loop_replacement(providers, env, quota, monkeypatch):
+    import httpx
+
+    original = httpx.AsyncClient
+    clients = []
+
+    class YieldingClose(httpx.MockTransport):
+        async def aclose(self):
+            # Let the sibling callers queue behind client replacement.
+            await asyncio.sleep(0)
+            await super().aclose()
+
+    def create(**kwargs):
+        transport = YieldingClose(lambda req: httpx.Response(200, json=openai_body("ok")))
+        client = original(transport=transport, trust_env=False, **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(httpx, "AsyncClient", create)
+    pool = AsyncPool(Pool(providers[:1], env=env, quota=quota))
+
+    async def cycle():
+        shared = await asyncio.gather(*(pool._client_obj() for _ in range(4)))
+        assert all(c is clients[-1] for c in shared)
+        assert (await pool.aask("hello")).text == "ok"
+
+    for index in range(4):
+        asyncio.run(cycle())
+        assert len(clients) == index + 1
+        assert all(c.is_closed for c in clients[:-1])
+    asyncio.run(pool.aclose())
+    assert all(c.is_closed for c in clients)
+
+
+@pytest.mark.parametrize("stage", ["queued", "health", "quota", "stats", "close", "close_twice"])
+def test_cancellation_after_upstream_success_keeps_accounting_consistent(
+    providers, env, quota, tmp_path, monkeypatch, stage
+):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from freellmpool.route_health import RouteHealthStore
+    from freellmpool.stats import StatsStore
+
+    pool = Pool(
+        providers,
+        quota=quota,
+        env=env,
+        route_health=RouteHealthStore(path=tmp_path / "health.json"),
+        stats_store=StatsStore(tmp_path / "stats.json", flush_every=100, flush_interval=3600),
+    )
+    calls = []
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        entered = asyncio.Event()
+        release = threading.Event()
+
+        def pause():
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(timeout=5)
+
+        if stage != "queued":
+            obj, name = {
+                "health": (pool, "_record_route_success"),
+                "quota": (pool.quota, "record"),
+                "stats": (pool, "_bump_stats"),
+                "close": (pool.quota, "record"),
+                "close_twice": (pool.quota, "record"),
+            }[stage]
+            original = getattr(obj, name)
+
+            def paused(*args, **kwargs):
+                pause()
+                return original(*args, **kwargs)
+
+            monkeypatch.setattr(obj, name, paused)
+
+        async def post(*_args):
+            calls.append("sent")
+            if stage == "queued":
+                loop.run_in_executor(None, pause)
+                await entered.wait()
+                loop.call_soon(attempt.cancel)
+            return sync_client.HTTPResult(
+                200,
+                {
+                    "choices": [{"message": {"content": "done"}}],
+                    "usage": {"prompt_tokens": 7, "completion_tokens": 4},
+                },
+                "",
+            )
+
+        async_pool = AsyncPool(pool, apost=post)
+        attempt = asyncio.create_task(async_pool.aask("hi", providers=["alpha"]))
+        try:
+            if stage != "queued":
+                await asyncio.wait_for(entered.wait(), timeout=3)
+                attempt.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(attempt, timeout=1)
+            if stage in {"close", "close_twice"}:
+                closing = asyncio.create_task(async_pool.aclose())
+                await asyncio.sleep(0)  # enter close while the worker is still busy
+                closing.cancel()
+                if stage == "close_twice":
+                    # E.g. the enclosing timeout and task group both cancel
+                    # during shutdown, while the accounting job still runs.
+                    await asyncio.sleep(0)
+                    closing.cancel()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(closing, timeout=2)
+        finally:
+            release.set()
+
+    asyncio.run(exercise())
+    if stage in {"close", "close_twice"}:
+        assert StatsStore(tmp_path / "stats.json").snapshot()["requests"] == 1
+    pool.flush()
+    assert calls == ["sent"]
+    assert sum(quota.snapshot().values()) == 1
+    assert pool.stats["requests"] == 1
+    assert pool.stats["prompt_tokens"] == 7
+    assert pool.stats["completion_tokens"] == 4
+
+
+@pytest.mark.parametrize("construction", ["factory", "wrapped"])
+@pytest.mark.parametrize("transport", ["post", "apost", "both"])
+def test_async_pool_honors_transport_injection(
+    providers, env, quota, monkeypatch, construction, transport
+):
+    from freellmpool import router
+
+    monkeypatch.setattr(router, "load_pool_catalogs", lambda env: (providers[:1], [], []))
+    calls = []
+    owner = threading.get_ident()
+
+    async def unexpected_client(self):
+        pytest.fail("a supplied transport must not fall through to the default HTTP client")
+
+    monkeypatch.setattr(AsyncPool, "_client_obj", unexpected_client)
+
+    def post(*args):
+        calls.append(("post", threading.get_ident() == owner))
+        return sync_client.HTTPResult(200, openai_body("sync"), "")
+
+    async def apost(*args):
+        calls.append(("apost", threading.get_ident() == owner))
+        return sync_client.HTTPResult(200, openai_body("async"), "")
+
+    async def run():
+        options = {"post": post} if transport != "apost" else {}
+        async_options = {"apost": apost} if transport != "post" else {}
+        if construction == "factory":
+            ap = AsyncPool.from_default_config(env=env, quota=quota, **options, **async_options)
+        else:
+            ap = AsyncPool(Pool(providers[:1], env=env, quota=quota, **options), **async_options)
+        async with ap:
+            return await ap.aask("hello")
+
+    reply = asyncio.run(run())
+    assert calls == ([("post", False)] if transport == "post" else [("apost", True)])
+    assert reply.text == ("sync" if transport == "post" else "async")
+    assert quota.used(reply.provider_id, reply.model) == 1

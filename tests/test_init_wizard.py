@@ -32,7 +32,7 @@ def _catalog():
 def _patch_init(monkeypatch, *, tailnet=True, which=True):
     from freellmpool import init_wizard
 
-    monkeypatch.setattr(init_wizard, "load_catalog", lambda: _catalog())
+    monkeypatch.setattr(init_wizard, "load_catalog", lambda *, env=None: _catalog())
     monkeypatch.setattr(
         init_wizard,
         "detect_tailnet",
@@ -324,3 +324,95 @@ def test_init_local_plan_keeps_a_placeholder_key_without_proxy_auth(monkeypatch,
     assert main(["init", "--yes", "--agent", "opencode"]) == 0
 
     assert "export OPENAI_API_KEY=anything" in capsys.readouterr().out
+
+
+def test_init_uses_the_provider_catalog_named_in_the_explicit_environment(monkeypatch, tmp_path):
+    from freellmpool import init_wizard
+
+    config, ambient = _isolated_env(monkeypatch, tmp_path)
+    custom = tmp_path / "custom.toml"
+    for path, name in ((ambient, "demo-ambient"), (custom, "demo-custom")):
+        path.write_text(
+            f'[[provider]]\nid="{name}"\nauth="none"\n'
+            'base_url="https://example.test/v1"\nmodels=[{name="m"}]\n',
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(init_wizard.shutil, "which", lambda _: None)
+    report = init_wizard.detect_environment({
+        "FREELLMPOOL_CONFIG": str(custom), "FREELLMPOOL_CONFIG_FILE": str(config),
+    })
+    assert report.proxy_config.provider_catalog == str(custom)
+    assert [p.id for p in report.providers if p.id.startswith("demo-")] == ["demo-custom"]
+
+
+@pytest.mark.parametrize("value", ["inf", "true", "2.5", "0", "65536", '"bad"'])
+def test_init_ignores_invalid_configured_ports(value, monkeypatch, tmp_path, capsys):
+    from freellmpool.cli import main
+
+    config, _ = _isolated_env(monkeypatch, tmp_path)
+    config.write_text(f"[settings]\nport={value}\n", encoding="utf-8")
+    _patch_init(monkeypatch)
+    assert main(["init", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["proxy_config"]["port"] == 8080
+
+
+@pytest.mark.parametrize("args,expected", [([], 9192), (["--port", "9193"], 9193)])
+def test_interactive_intro_and_plan_use_same_port(args, expected, monkeypatch, tmp_path, capsys):
+    from freellmpool.cli import main
+
+    config, _ = _isolated_env(monkeypatch, tmp_path)
+    config.write_text('[settings]\nport = "9192"\n', encoding="utf-8")
+    _patch_init(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda _: "opencode")
+    assert main(["init", *args]) == 0
+    output = capsys.readouterr().out
+    assert output.count(f"--port {expected}") == 3
+    assert f"http://127.0.0.1:{expected}" in output and "8080" not in output
+
+
+@pytest.mark.parametrize("port", ["0", "-1", "65536"])
+def test_init_rejects_unusable_explicit_ports(port, capsys):
+    from freellmpool.cli import main
+
+    with pytest.raises(SystemExit) as exc:
+        main(["init", "--yes", "--port", port])
+    assert exc.value.code == 2
+    assert "expected a port" in capsys.readouterr().err
+
+
+def test_init_uses_the_catalog_default_from_the_settings_file(monkeypatch, tmp_path, capsys):
+    from freellmpool import cli, init_wizard, plugins
+
+    config, custom = _isolated_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("FREELLMPOOL_CONFIG")
+    config.write_text(
+        f"[keys]\nFREELLMPOOL_CONFIG = {json.dumps(str(custom))}\n", encoding="utf-8"
+    )
+    custom.write_text(
+        '[[provider]]\nid="demo-overlay"\nauth="none"\n'
+        'base_url="https://example.test/v1"\nmodels=[{name="m"}]\n',
+        encoding="utf-8",
+    )
+    load = init_wizard.load_catalog
+    _patch_init(monkeypatch, tailnet=False, which=False)
+    monkeypatch.setattr(init_wizard, "load_catalog", load)
+    monkeypatch.setattr(plugins, "registered_providers", lambda: [])
+    assert cli.main(["init", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["proxy_config"]["provider_catalog"] == str(custom)
+    assert any(p["id"] == "demo-overlay" and p["configured"] for p in report["providers"])
+
+
+def test_init_reports_registered_additions_and_replacements(monkeypatch, tmp_path):
+    from dataclasses import replace
+
+    from freellmpool import init_wizard, plugins
+
+    _isolated_env(monkeypatch, tmp_path)
+    _patch_init(monkeypatch, tailnet=False, which=False)
+    _, free = _catalog()
+    custom = [replace(free, id="added"), replace(free, id="alpha", label="Replacement")]
+    monkeypatch.setattr(plugins, "registered_providers", lambda: custom)
+    report = init_wizard.detect_environment()
+    assert {p.id for p in report.configured_providers} == {"free", "alpha", "added"}
+    assert [p.label for p in report.providers if p.id == "alpha"] == ["Replacement"]

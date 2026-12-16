@@ -60,10 +60,13 @@ function explicitAuthorization(headers) {
 
 // GET or POST <path> on `proxy` as JSON. Never throws — returns {ok, data?, error?} so a
 // down proxy surfaces as a friendly message instead of crashing the tool/hook.
-async function requestJSON(proxy, path, { body, timeoutMs = TIMEOUT_MS } = {}) {
+async function requestJSON(proxy, path, { body, timeoutMs = TIMEOUT_MS, signal } = {}) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
+  const cancel = () => { clearTimeout(timer); ac.abort(); };
+  signal?.addEventListener("abort", cancel, { once: true });
   try {
+    if (signal?.aborted) return { ok: false, error: "cancelled" };
     const res = await fetch(`${proxy.url}${path}`, {
       method: body === undefined ? "GET" : "POST",
       headers: {
@@ -89,6 +92,7 @@ async function requestJSON(proxy, path, { body, timeoutMs = TIMEOUT_MS } = {}) {
       : err?.message || String(err);
     return { ok: false, error: `cannot reach freellmpool proxy at ${proxy.url} (${why})` };
   } finally {
+    signal?.removeEventListener("abort", cancel);
     clearTimeout(timer);
   }
 }
@@ -335,11 +339,21 @@ export default Plugin.define({
           const lines = [
             `🌈 TOKENMAX — ${answers.length}/${num(data.total) || answers.length} models answered ` +
               `across ${num(data.n_providers) || "?"} providers (rainbow throbbing live in the freellmpool panel).`,
-            "Synthesize the single best, correct answer from all returned responses below " +
-              "(weigh agreement, discard outliers):",
-            "",
           ];
-          for (const a of answers) lines.push(`### ${a.model}\n${a.text}\n`);
+          if (answers.length) {
+            lines.push(
+              "Synthesize the single best, correct answer from all returned responses below " +
+                "(weigh agreement, discard outliers):",
+              "",
+            );
+          } else {
+            lines.push("No usable answers were returned.");
+          }
+          for (const a of answers) {
+            const reason = a.finish_reason;
+            const note = reason === "length" || reason === "content_filter" ? ` · incomplete (${reason})` : "";
+            lines.push(`### ${a.model}${note}\n${a.text}\n`);
+          }
           const failed = Array.isArray(data.failed) ? data.failed : [];
           if (failed.length) {
             const shown = failed.slice(0, 30).join(", ") + (failed.length > 30 ? "…" : "");
@@ -358,8 +372,14 @@ export default Plugin.define({
     const abort = new AbortController();
     const sleep = (ms) =>
       new Promise((resolve) => {
-        const timer = setTimeout(resolve, ms);
-        abort.signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+        if (abort.signal.aborted) return resolve();
+        const done = () => {
+          abort.signal.removeEventListener("abort", done);
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(done, ms);
+        abort.signal.addEventListener("abort", done, { once: true });
       });
 
     // The proxy stamps every `recent` entry with `ts` (epoch seconds, when the reply was
@@ -376,7 +396,7 @@ export default Plugin.define({
       const created = toMs(info.time?.created);
       const completed = toMs(info.time?.completed);
       for (let attempt = 0; attempt < 4 && !abort.signal.aborted; attempt++) {
-        const { ok, data } = await requestJSON(proxy, "/status");
+        const { ok, data } = await requestJSON(proxy, "/status", { signal: abort.signal });
         if (ok) {
           const recent = Array.isArray(data.recent) ? data.recent : [];
           if (recent.some((r) => typeof r?.ts === "number")) {
@@ -393,7 +413,7 @@ export default Plugin.define({
             return recent[0]; // legacy proxy without `ts`: best effort
           }
         }
-        await sleep(250 * (attempt + 1));
+        if (attempt < 3) await sleep(250 * (attempt + 1));
       }
       return undefined;
     }
@@ -413,7 +433,7 @@ export default Plugin.define({
       if (seen.size > 200) seen.delete(seen.values().next().value);
 
       const r = await servedFor(info);
-      if (!r) return;
+      if (!r || abort.signal.aborted) return;
       const message =
         `served by ${r.provider}/${r.model}` +
         (num(r.attempts) > 1 ? ` (${r.attempts} attempts)` : "");

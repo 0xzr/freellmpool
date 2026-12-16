@@ -186,3 +186,138 @@ def test_an_uncapped_model_without_a_shared_cap_keeps_the_provider_unmetered():
     assert row.status == "unknown"
     assert row.remaining is None
     assert row.used == 2
+
+
+def test_shared_counts_scan_history_once_per_provider_and_snapshot(quota, monkeypatch):
+    from freellmpool.mode import shared_allowance
+
+    class Counts(dict):
+        scans = 0
+
+        def items(self):
+            self.scans += 1
+            return super().items()
+
+    # Usage on a retired model still counts. Another provider with a
+    # similar name must not be charged against this account.
+    history = Counts({"shared::retired": 48, "shared-extra::m1": 5})
+    pool = Pool([SHARED, OTHER], quota=quota, env=ENV)
+    monkeypatch.setattr(quota, "snapshot", lambda: history)
+    ranked = pool.rank_targets([{"role": "user", "content": "hi"}])
+    assert ranked[0].provider.id == "shared"
+    assert history.scans == 1
+
+    targets = [t for t in ranked if t.provider == SHARED]
+    assert targets_with_declared_headroom(targets, history) == targets
+    assert history.scans == 2
+    take = shared_allowance(history)
+    assert [take(t) for t in targets] == [True, True, False]
+    assert history.scans == 3
+    history["shared::m1"] = 2
+    assert declared_quota_exhausted(targets, history)
+    assert history.scans == 4
+    assert pool.rank_targets([{"role": "user", "content": "hi"}])[0].provider == OTHER
+    assert history.scans == 5
+
+
+def test_reports_scan_history_once_per_snapshot(quota, monkeypatch):
+    from freellmpool.capacity import build_capacity_report
+    from freellmpool.readiness import readiness_snapshot
+
+    class Counts(dict):
+        scans = 0
+
+        def items(self):
+            self.scans += 1
+            return super().items()
+
+    history = Counts({"shared::m1": 1, "shared::retired": 47, "other::o1": 3, "else::x": 9})
+    monkeypatch.setattr(quota, "snapshot", lambda: history)
+    providers = [OTHER, SHARED]
+    pool = Pool(providers, quota=quota, env=ENV)
+    rows = provider_headroom_rows(providers, history)
+    assert {row.provider_id: row.used for row in rows} == {"shared": 48, "other": 3}
+    assert history.scans == 1
+    report = build_capacity_report(env=ENV, catalog=providers, quota=quota)
+    assert {p.provider_id: p.used_today for p in report.providers} == {"shared": 48, "other": 3}
+    assert history.scans == 2
+    ready = readiness_snapshot(providers, quota=history, env=ENV, cooldowns={})
+    assert [row.used_today for row in ready.providers] == [3, 48]
+    assert history.scans == 3
+    history["shared::m2"] = 2
+    assert [p["used_today"] for p in _status_payload(pool, [])["providers"]] == [3, 50]
+    assert history.scans == 4
+
+
+def test_headroom_counts_match_provider_prefixes_for_names_containing_colons():
+    from dataclasses import replace
+
+    from freellmpool.mode import provider_usage_lookup, provider_used
+
+    providers = [replace(OTHER, id=pid) for pid in ("team", "team:", "team::a", "team:a")]
+    history = {"team::m": 3, "team:::m": 2, "team::a::m": 5, "team:a::m": 7, "unknown": 9}
+    usage = provider_usage_lookup(history)
+    for row in provider_headroom_rows(providers, history):
+        assert usage(row.provider_id) == row.used == provider_used(history, row.provider_id)
+
+
+def test_many_shared_caps_do_not_rescan_every_history_row_per_account(quota, monkeypatch):
+    from dataclasses import replace
+
+    from freellmpool.mode import shared_allowance
+
+    class History(dict):
+        scans = 0
+
+        def items(self):
+            self.scans += 1
+            return super().items()
+
+    providers = [replace(SHARED, id=f"team-{n}") for n in range(24)]
+    history = History({f"{p.id}::retired": 49 for p in providers})
+    history["team-2::retired"] = 50
+    monkeypatch.setattr(quota, "snapshot", lambda: history)
+    pool = Pool(providers, quota=quota, env=ENV)
+    ranked = pool.rank_targets([{"role": "user", "content": "hi"}])
+    assert len(ranked) == 24 * len(SHARED.models)
+    eligible = targets_with_declared_headroom(ranked, history)
+    assert {t.provider.id for t in eligible} == {p.id for p in providers} - {"team-2"}
+    take = shared_allowance(history)
+    assert len([t for t in eligible if take(t)]) == 23
+    # Each operation can directly count the first account and index once
+    # if a second account needs the same snapshot.
+    assert history.scans <= 6
+
+
+def test_disabled_catalog_never_advertises_shared_room_or_triggers_low_quota():
+    from dataclasses import replace
+
+    from freellmpool.mode import recommended_mode
+    from freellmpool.readiness import readiness_snapshot
+
+    disabled = replace(SHARED, models=(Model("off", enabled=False),))
+    usage = {"shared::retired": 12}
+    [row] = provider_headroom_rows([disabled], usage)
+    assert (row.used, row.limit) == (12, 50)
+    assert (row.remaining, row.status) == (None, "disabled")
+    [entry] = readiness_snapshot([disabled], env=ENV, quota=usage, cooldowns={}).providers
+    assert entry.status == "no_enabled_models" and entry.remaining is None
+    rows = provider_headroom_rows([disabled], {"shared::retired": 50})
+    assert recommended_mode(rows) == "normal"
+
+
+def test_empty_catalog_quota_reports_are_not_unmetered_or_available(quota):
+    from dataclasses import replace
+
+    from freellmpool.mcp_server import handle_message
+
+    pool = Pool([replace(SHARED, models=()), replace(OTHER, models=())], env=ENV, quota=quota)
+    for name in ("free_llm_quota", "free_llm_quota_wise"):
+        response = handle_message(
+            pool,
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name}},
+        )
+        rows = response["result"]["content"][0]["text"].splitlines()
+        for provider in ("shared", "other"):
+            [row] = [line for line in rows if line.strip().startswith(provider + " ")]
+            assert "disabled" in row and "unmetered" not in row

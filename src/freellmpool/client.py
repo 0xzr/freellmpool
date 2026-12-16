@@ -22,18 +22,26 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from typing import Any, TypeGuard, cast
+from typing import Any, cast
 
 from ._version import __version__
 from .errors import ProviderHTTPError
-from .models import EmbedReply, Provider, Reply, TranscribeReply
+from .models import (
+    EmbedReply,
+    Provider,
+    Reply,
+    TranscribeReply,
+    chat_usage_details,
+    is_tool_message,
+    message_refusal,
+)
+from .models import token_count as _token_count
 
 Message = dict[str, str]
 
-_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 # Reasoning models burn output budget on hidden reasoning; give them headroom
 # if the caller left max_tokens at a small default.
 _THINKING_HINTS = (
@@ -66,23 +74,52 @@ def effective_max_tokens(model: str, max_tokens: int, *, thinking_floor: bool = 
     return max_tokens
 
 
+class _VisibleText:
+    """Remove thought blocks incrementally; retain at most a partial delimiter."""
+
+    def __init__(self) -> None:
+        self.hidden = False
+        self.pending = ""
+
+    def feed(self, text: str) -> str:
+        if not self.pending and "<" not in text:
+            return "" if self.hidden else text
+        chunk = self.pending + text
+        self.pending = ""
+        pieces = []
+        start = 0
+        while True:
+            marker = "</think>" if self.hidden else "<think>"
+            position = chunk.find(marker, start)
+            if position < 0:
+                break
+            if not self.hidden:
+                pieces.append(chunk[start:position])
+            self.hidden = not self.hidden
+            start = position + len(marker)
+        # A delimiter can span arbitrary SSE fragments. Emit ordinary text
+        # promptly, holding only a suffix that can still become this marker.
+        end = len(chunk)
+        partial = chunk.rfind("<", max(start, end - len(marker) + 1))
+        if partial >= 0 and marker.startswith(chunk[partial:]):
+            end = partial
+            self.pending = chunk[partial:]
+        if not self.hidden:
+            pieces.append(chunk[start:end])
+        return "".join(pieces)
+
+    def finish(self) -> str:
+        # An unfinished thought block can occur at an output token limit.
+        return "" if self.hidden else self.pending
+
+
 def _strip_think(text: str) -> str:
-    return _THINK_RE.sub("", text).strip()
-
-
-def _token_count(value: object) -> int | None:
-    """A provider usage counter as a non-negative int, or None if absent/malformed."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, str):
-        text = value.strip()
-        # ASCII digits only ("²" passes isdigit), and short enough for int().
-        return int(text) if text.isascii() and text.isdigit() and len(text) <= 18 else None
-    if isinstance(value, int):
-        return value if value >= 0 else None
-    if isinstance(value, float) and value == value and 0 <= value < float("inf"):
-        return int(value)
-    return None
+    if "<think>" in text:
+        visible = _VisibleText()
+        text = visible.feed(text) + visible.finish()
+    # Match live output: blank-only answers still fail over, but leading
+    # indentation and trailing delimiters can be part of generated code or tabular data.
+    return "" if text.isspace() else text
 
 
 # Provider stop reasons that mean "the answer is not complete", normalized to the
@@ -100,18 +137,38 @@ _EARLY_FINISH = {
 }
 
 
-def _stream_error(event: dict[str, Any], choice: object) -> str | None:
-    """The failure a stream event or completion body reports, or None: a
-    top-level or choice-level ``error`` (any non-null value, even ``{}``) or
-    ``finish_reason: "error"``."""
-    choice = choice if isinstance(choice, dict) else {}
-    for error in (event.get("error"), choice.get("error")):
-        if error is not None and error is not False:
-            message = error.get("message") if isinstance(error, dict) else error
-            return str(message or "error event")
-    if choice.get("finish_reason") == "error":
-        return "finish_reason error"
-    return None
+def _check_embedded_error(
+    event: dict[str, Any],
+    choice: object,
+    headers: dict[str, Any] | None,
+    *,
+    streaming: bool = False,
+) -> None:
+    """An explicit upstream failure takes precedence over a partial result.
+
+    Some adapters deliver an error inside a 200 response. Retain its HTTP
+    code and the server's backoff guidance, just as for a failed request.
+    """
+    item = choice if isinstance(choice, dict) else {}
+    error = event.get("error")
+    if error is None or error is False:
+        error = item.get("error")
+    if error is not None and error is not False:
+        message = error.get("message") if isinstance(error, dict) else error
+    elif event.get("type") == "error":
+        message = event.get("message")
+    elif item.get("finish_reason") == "error":
+        message = "finish_reason error"
+    else:
+        return
+    details = error if isinstance(error, dict) else {}
+    code = details.get("code")
+    status = code if isinstance(code, int) and 400 <= code < 600 else 502
+    prefix = "upstream stream error" if streaming else "upstream error"
+    summary = f"{prefix}: {str(message or 'error event')[:200]}"
+    raise _provider_http_error(HTTPResult(
+        status, {"error": {"message": summary, "type": details.get("type")}}, "", headers,
+    ))
 
 
 def _early_finish(value: object) -> str | None:
@@ -123,7 +180,20 @@ def _usage_of(body: dict[str, Any], key: str = "usage") -> dict[str, Any]:
     return usage if isinstance(usage, dict) else {}
 
 
-def _valid_tool_calls(raw: object) -> list[dict[str, Any]]:
+def _prior_tool_ids(history: Iterable[Mapping[str, Any]]) -> Iterator[str]:
+    for message in history:
+        if isinstance(result_id := message.get("tool_call_id"), str):
+            yield result_id
+        calls = message.get("tool_calls")
+        if isinstance(calls, list):
+            for call in calls:
+                if isinstance(call, dict) and isinstance(call_id := call.get("id"), str):
+                    yield call_id
+
+
+def _valid_tool_calls(
+    raw: object, *, history: Iterable[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
     """Normalize tool calls to named functions with ids and text arguments.
 
     Entries that are not a named function (e.g. ``[null]``, or an explicit
@@ -131,7 +201,7 @@ def _valid_tool_calls(raw: object) -> list[dict[str, Any]]:
     missing ones become ``{}``; anything else is kept as sent, so the router can
     reject a reply whose arguments are not a JSON object instead of the client
     inventing them. Ids are unique: a missing or repeated id gets a fresh one
-    that no other call in the reply uses.
+    that no other call in the reply or earlier conversation uses.
     """
     valid: list[tuple[dict[str, Any], str, Any]] = []
     for call in raw if isinstance(raw, list) else []:
@@ -145,12 +215,15 @@ def _valid_tool_calls(raw: object) -> list[dict[str, Any]]:
             continue
         arguments = function.get("arguments")
         if isinstance(arguments, dict):
-            arguments = json.dumps(arguments)
+            arguments = json.dumps(arguments, ensure_ascii=False)
         elif arguments is None or arguments == "":
             arguments = "{}"
         valid.append((call, name, arguments))
     supplied = {c.get("id") for c, _, _ in valid if isinstance(c.get("id"), str) and c.get("id")}
-    used: set[str] = set()
+    # Some providers number each batch from zero. An explicit ID is only
+    # safe to preserve when it wasn't already used earlier in this dialogue.
+    used = set(_prior_tool_ids(history)) if valid else set()
+    supplied.update(used)
     calls: list[dict[str, Any]] = []
     for index, (call, name, arguments) in enumerate(valid):
         call_id = call.get("id")
@@ -171,56 +244,92 @@ def _valid_tool_calls(raw: object) -> list[dict[str, Any]]:
     return calls
 
 
-def _openai_reply(provider: Any, model: str, body: dict[str, Any]) -> Reply:
+def _modern_tool_message(message: dict[str, Any]) -> dict[str, Any]:
+    """Put a single legacy function request through normal batch validation."""
+    if message.get("function_call") is None:
+        return message
+    if message.get("tool_calls") not in (None, []):
+        raise ProviderHTTPError(502, "ambiguous tool call formats", retryable=True)
+    converted = dict(message)
+    converted["tool_calls"] = [{"function": converted.pop("function_call")}]
+    return converted
+
+
+def _openai_reply(
+    provider: Any, model: str, body: dict[str, Any], headers: dict[str, Any] | None = None,
+    *, history: Iterable[Mapping[str, Any]] = (),
+) -> Reply:
     """Decode an OpenAI-style chat completion body (shared by sync and async)."""
     choices = body.get("choices")
+    first = choices[0] if isinstance(choices, list) and choices else None
+    _check_embedded_error(body, first, headers)
     if not isinstance(choices, list) or not choices:
         raise ProviderHTTPError(502, "no choices in response", retryable=True)
     if not isinstance(choices[0], dict):
         raise ProviderHTTPError(502, "malformed choice in response", retryable=True)
-    error = _stream_error(body, choices[0])
-    if error is not None:
-        # Same rule as streams: an explicit error means the content is partial.
-        raise ProviderHTTPError(502, f"upstream error: {error[:200]}", retryable=True)
     message = choices[0].get("message") or {}
     if not isinstance(message, dict):
         raise ProviderHTTPError(502, "malformed message in response", retryable=True)
+    message = _modern_tool_message(message)
     if "tool_calls" in message:
         message = dict(message)
-        tool_calls = _valid_tool_calls(message.pop("tool_calls"))
+        raw_calls = message.pop("tool_calls")
+        tool_calls = _valid_tool_calls(raw_calls, history=history)
+        # Never return just the usable subset of a partially decoded batch.
+        # A regular text answer can still explicitly carry null or [].
+        malformed = raw_calls is not None and (
+            not isinstance(raw_calls, list) or len(tool_calls) != len(raw_calls)
+        )
+        # Preserve the low-level decoder's empty reply for an empty placeholder.
+        # The router already rejects it as an empty completion.
+        if malformed and (tool_calls or message.get("content") or choices[0].get("finish_reason")):
+            raise ProviderHTTPError(502, "malformed tool call batch", retryable=True)
         if tool_calls:
             message["tool_calls"] = tool_calls
+    if choices[0].get("finish_reason") in ("tool_calls", "function_call") and not message.get("tool_calls"):
+        raise ProviderHTTPError(502, "missing tool calls", retryable=True)
     usage = _usage_of(body)
     return Reply(
-        text=_strip_think(_content_text(message.get("content"))),
+        text=message_refusal(message) or _strip_think(_content_text(message.get("content"))),
         provider_id=provider.id,
         model=model,
         raw=body,
-        prompt_tokens=_token_count(usage.get("prompt_tokens")),
-        completion_tokens=_token_count(usage.get("completion_tokens")),
+        prompt_tokens=usage.get("prompt_tokens"),
+        completion_tokens=usage.get("completion_tokens"),
         message=message,
         finish_reason=_early_finish(choices[0].get("finish_reason")),
     )
 
 
-def _gemini_reply(provider: Any, model: str, body: dict[str, Any]) -> Reply:
+def _gemini_reply(
+    provider: Any, model: str, body: dict[str, Any], headers: dict[str, Any] | None = None,
+) -> Reply:
     """Decode a Gemini generateContent body (shared by sync and async)."""
     candidates = body.get("candidates")
+    first = candidates[0] if isinstance(candidates, list) and candidates else None
+    _check_embedded_error(body, first, headers)
     if not isinstance(candidates, list) or not candidates:
         raise ProviderHTTPError(502, "no candidates in response", retryable=True)
     if not isinstance(candidates[0], dict):
         raise ProviderHTTPError(502, "malformed candidate in response", retryable=True)
     content = candidates[0].get("content")
     parts = content.get("parts") if isinstance(content, dict) else None
-    texts = (part.get("text") for part in parts or [] if isinstance(part, dict))
+    if parts is not None and not isinstance(parts, list):
+        raise ProviderHTTPError(502, "malformed candidate parts", retryable=True)
+    # Reasoning summaries are separate from the user-facing answer.
+    texts = (
+        part.get("text")
+        for part in parts or []
+        if isinstance(part, dict) and part.get("thought") is not True
+    )
     usage = _usage_of(body, "usageMetadata")
     return Reply(
         text=_strip_think("".join(text for text in texts if isinstance(text, str))),
         provider_id=provider.id,
         model=model,
         raw=body,
-        prompt_tokens=_token_count(usage.get("promptTokenCount")),
-        completion_tokens=_token_count(usage.get("candidatesTokenCount")),
+        prompt_tokens=usage.get("promptTokenCount"),
+        completion_tokens=usage.get("candidatesTokenCount"),
         finish_reason=_early_finish(candidates[0].get("finishReason")),
     )
 
@@ -232,7 +341,10 @@ def _content_text(content: Any) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return "".join(p.get("text") or "" for p in content if isinstance(p, dict))
+        return "".join(
+            part["text"] for part in content
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        )
     return ""
 
 
@@ -247,8 +359,6 @@ class HTTPResult:
 PostFn = Callable[[str, dict[str, Any], dict[str, Any], float], HTTPResult]
 # A streaming transport returns (status, iterable-of-SSE-lines). The iterable
 # keeps the connection open until exhausted/closed.
-from collections.abc import Iterable, Iterator  # noqa: E402
-
 StreamPostFn = Callable[
     [str, dict[str, Any], dict[str, Any], float],
     "tuple[int, Iterable[str]] | tuple[int, dict[str, Any], Iterable[str]]",
@@ -396,6 +506,18 @@ def _timeout(timeout: float) -> Any:
     return httpx.Timeout(timeout, connect=min(_CONNECT_TIMEOUT, timeout))
 
 
+def _client_before(deadline: float) -> tuple[Any, Any]:
+    """Charge cold client creation and lock contention to this request."""
+    client = _client()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        import httpx
+
+        # No dispatch: release any probe without marking the provider down.
+        raise httpx.PoolTimeout("request deadline expired acquiring the HTTP client")
+    return client, _timeout(remaining)
+
+
 def default_post(
     url: str,
     headers: dict[str, Any],
@@ -453,13 +575,17 @@ def default_post(
 def _post_once(
     url: str, headers: dict[str, Any], json_body: dict[str, Any], timeout: float, deadline: float
 ) -> HTTPResult:
-    with _client().stream(
-        "POST", url, headers=headers, json=json_body, timeout=_timeout(timeout)
-    ) as resp:
+    client, budget = _client_before(deadline)
+    with client.stream("POST", url, headers=headers, json=json_body, timeout=budget) as resp:
         raw, text = _read_capped_response(resp.iter_bytes(), deadline, timeout)
         status = resp.status_code
         headers = dict(getattr(resp, "headers", {}) or {})
     return _json_result(status, raw, text, headers=headers)
+
+
+def _check_response_deadline(now: float, deadline: float, timeout: float) -> None:
+    if now > deadline:
+        raise ProviderHTTPError(504, f"upstream exceeded {timeout:.0f}s deadline", retryable=True)
 
 
 def _read_capped_response(chunks: Any, deadline: float, timeout: float) -> tuple[bytes, str]:
@@ -471,9 +597,10 @@ def _read_capped_response(chunks: Any, deadline: float, timeout: float) -> tuple
             raise ProviderHTTPError(
                 502, f"upstream response exceeded {_MAX_RESPONSE_BYTES} bytes", retryable=True
             )
-        if time.monotonic() > deadline:
-            raise ProviderHTTPError(504, f"upstream exceeded {timeout:.0f}s deadline", retryable=True)
+        _check_response_deadline(time.monotonic(), deadline, timeout)
         out.append(chunk)
+    # The transport may block waiting for EOF without yielding another chunk.
+    _check_response_deadline(time.monotonic(), deadline, timeout)
     raw = b"".join(out)
     return raw, raw.decode("utf-8", "replace")
 
@@ -501,38 +628,38 @@ def _header(headers: dict[str, Any] | None, name: str) -> str | None:
     return None
 
 
+def _wait_hint(raw: str | None) -> float | None:
+    """Malformed guidance is not permission to retry immediately."""
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+    except ValueError:
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
 def _retry_after_seconds(headers: dict[str, Any] | None) -> float | None:
     raw = _header(headers, "Retry-After")
     if raw:
-        raw = raw.strip()
+        delay = _wait_hint(raw)
+        if delay is not None:
+            return delay
         try:
-            return max(0.0, float(raw))
-        except ValueError:
-            pass
-        try:
-            return max(0.0, parsedate_to_datetime(raw).timestamp() - time.time())
-        except (TypeError, ValueError, OSError):
+            return max(0.0, parsedate_to_datetime(raw.strip()).timestamp() - time.time())
+        except (TypeError, ValueError, OSError, OverflowError):
             pass
 
     # RFC RateLimit-Reset is a delay in seconds. The widespread legacy
     # X-RateLimit-Reset convention is usually a Unix timestamp, though some
     # providers return a delay; distinguish epoch-shaped values conservatively.
-    reset = _header(headers, "RateLimit-Reset")
-    if reset:
-        try:
-            return max(0.0, float(reset.strip()))
-        except ValueError:
-            pass
-    legacy = _header(headers, "X-RateLimit-Reset")
-    if legacy:
-        try:
-            value = float(legacy.strip())
-        except ValueError:
-            return None
-        if value >= 1_000_000_000:
-            return max(0.0, value - time.time())
-        return max(0.0, value)
-    return None
+    reset = _wait_hint(_header(headers, "RateLimit-Reset"))
+    if reset is not None:
+        return reset
+    legacy = _wait_hint(_header(headers, "X-RateLimit-Reset"))
+    if legacy is not None and legacy >= 1_000_000_000:
+        return max(0.0, legacy - time.time())
+    return legacy
 
 
 def _retry_delay(result: HTTPResult | None, attempt: int, deadline: float) -> float | None:
@@ -593,6 +720,10 @@ class _StreamLines:
         self._deadline = deadline  # monotonic wall-clock cap on the whole stream
         self._max_line_chars = max_line_chars
 
+    def _check_deadline(self) -> None:
+        if self._deadline is not None and time.monotonic() > self._deadline:
+            raise ProviderHTTPError(504, "upstream exceeded stream deadline", retryable=True)
+
     def __iter__(self) -> Iterator[str]:
         # Iterate raw text chunks (not iter_lines) and split lines ourselves, so the
         # deadline is checked on EVERY chunk received — a slow-drip upstream that
@@ -601,14 +732,19 @@ class _StreamLines:
         # this total deadline bounds steady slow-drip that would pin a worker.
         parts: list[str] = []
         buffered_chars = 0
+        after_cr = False
         try:
             for chunk in self._resp.iter_text():
-                if self._deadline is not None and time.monotonic() > self._deadline:
-                    raise ProviderHTTPError(
-                        504, "upstream exceeded stream deadline", retryable=True
-                    )
+                self._check_deadline()
                 if not chunk:
                     continue
+                # CR, LF and CRLF all terminate SSE lines. A split CRLF counts
+                # once even if the HTTP decoder yields the bytes separately.
+                if after_cr:
+                    chunk = chunk.removeprefix("\n")
+                after_cr = chunk.endswith("\r")
+                if "\r" in chunk:
+                    chunk = chunk.replace("\r\n", "\n").replace("\r", "\n")
                 start = 0
                 while True:
                     newline = chunk.find("\n", start)
@@ -625,13 +761,14 @@ class _StreamLines:
                         buffered_chars += segment_chars
                     if newline < 0:
                         break
-                    line = "".join(parts).rstrip("\r")
+                    line = "".join(parts)
                     parts = []
                     buffered_chars = 0
                     start = newline + 1
                     yield line
+            self._check_deadline()  # EOF terminates a buffered final line.
             if parts:
-                yield "".join(parts).rstrip("\r")
+                yield "".join(parts)
         finally:
             self.close()
 
@@ -648,7 +785,8 @@ class _StreamLines:
 def default_stream_post(url: str, headers: dict[str, Any], json_body: dict[str, Any], timeout: float) -> Any:
     """Open a streaming POST and retain response headers for reset guidance."""
     deadline = time.monotonic() + timeout
-    cm = _client().stream("POST", url, headers=headers, json=json_body, timeout=_timeout(timeout))
+    client, budget = _client_before(deadline)
+    cm = client.stream("POST", url, headers=headers, json=json_body, timeout=budget)
     try:
         resp = cm.__enter__()
     except BaseException:  # opening the stream failed — release the connection
@@ -659,6 +797,85 @@ def default_stream_post(url: str, headers: dict[str, Any], json_body: dict[str, 
         dict(getattr(resp, "headers", {}) or {}),
         _StreamLines(cm, resp, deadline=deadline),
     )
+
+
+def _stream_objects(
+    lines: Iterable[str], *, json_response: bool = False, outcome: dict[str, Any] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Decode complete events promptly, joining multiline SSE data when needed."""
+    source = iter(lines)
+    named_error = False
+    first = True
+    for raw in source:
+        if first:
+            raw = raw.removeprefix("\ufeff")
+            first = False
+        line = raw.strip()
+        if line.startswith("event:"):
+            named_error = line[6:].strip() == "error"
+            continue
+        if not line:
+            named_error = False
+            continue
+        if line.startswith((":", "id:", "retry:")):
+            continue
+        data = line.removeprefix("data:").strip()
+        if data == "[DONE]":
+            return
+        if not data.startswith("{"):
+            if named_error:
+                yield {"type": "error"}
+            continue  # keep-alive
+        # Some providers ignore stream=True and return the whole completion.
+        # Only an initial bare JSON object can be that answer: SSE may carry
+        # a final full snapshot after deltas, even with the wrong media type.
+        standalone = json_response and line.startswith("{")
+        json_response = False
+        done = False
+        try:
+            obj = json.loads(data)
+        except (ValueError, RecursionError):
+            # Some transports omit blank separators between complete JSON
+            # records. Only wait for more data when the first line is incomplete.
+            parts = [data]
+            size = len(data)
+            for extra in source:
+                if not standalone:
+                    if not extra.strip():
+                        break
+                    if not extra.startswith("data:"):
+                        continue
+                part = extra.strip() if standalone else extra[5:].strip()
+                if part == "[DONE]":
+                    done = True
+                    break
+                size += 1 + len(part)
+                if size > _MAX_STREAM_LINE_CHARS:
+                    raise ProviderHTTPError(
+                        502, "stream event too large", retryable=True
+                    ) from None
+                parts.append(part)
+            try:
+                obj = json.loads("\n".join(parts))
+            except (ValueError, RecursionError):
+                raise ProviderHTTPError(502, "incomplete stream event", retryable=True) from None
+        if named_error:
+            obj = {"type": "error", "error": obj.get("error") or obj}
+            named_error = False
+        elif standalone:
+            choices = obj.get("choices")
+            choice = choices[0] if isinstance(choices, list) and choices else None
+            if isinstance(choice, dict) and "delta" not in choice and isinstance(choice.get("message"), dict):
+                # Use the normal streaming checks for errors, tools, refusals,
+                # usage and incomplete finishes. Plain JSON has no SSE marker.
+                if outcome is not None:
+                    outcome["buffered"] = True
+                choice["delta"] = choice["message"]
+                done = True
+        yield obj
+        if done:
+            return
+    raise ProviderHTTPError(502, "stream ended before [DONE]", retryable=True)
 
 
 def stream_call(
@@ -673,6 +890,7 @@ def stream_call(
     timeout: float = 90.0,
     stream_post: StreamPostFn = default_stream_post,
     outcome: dict[str, Any] | None = None,
+    include_usage: bool = False,
     enforce_thinking_floor: bool = True,
 ) -> Iterator[str]:
     """Stream content deltas from an OpenAI-shape provider.
@@ -693,6 +911,8 @@ def stream_call(
         temperature=temperature,
         stream=True,
     )
+    if include_usage:
+        body["stream_options"] = {"include_usage": True}
     opened = stream_post(url, headers, body, timeout)
     if len(opened) == 2:
         status, line_iter = opened
@@ -728,45 +948,60 @@ def stream_call(
                 headers=response_headers,
             )
         )
-    done = False
+    visible = _VisibleText()
+    # The router commits to a stream (and its answer type) on the first
+    # yielded fragment. A blank line is not an answer. Keep indentation
+    # until we know it belongs to ordinary output, not an empty terminal.
+    leading: list[str] | None = []
+    media_type = (_header(response_headers, "content-type") or "").partition(";")[0].strip().lower()
+    json_response = media_type == "application/json" or media_type.endswith("+json")
     try:
-        for line in line_iter:
-            if not line:
-                continue
-            if line.startswith("data:"):
-                line = line[len("data:") :]
-            line = line.strip()
-            if not line or line == "[DONE]":
-                if line == "[DONE]":
-                    done = True
-                    break
-                continue
-            try:
-                obj = json.loads(line)
-            except (json.JSONDecodeError, ValueError, RecursionError):
-                continue
-            if not isinstance(obj, dict):
-                continue  # keep-alive or non-object event
+        for obj in _stream_objects(line_iter, json_response=json_response, outcome=outcome):
             choices = obj.get("choices")
             choice = choices[0] if isinstance(choices, list) and choices else None
-            error = _stream_error(obj, choice)
-            if error is not None:
-                # Some gateways report a failure as a data event (then [DONE]);
-                # without this a truncated answer would be returned as complete.
-                raise ProviderHTTPError(502, f"upstream stream error: {error[:200]}", retryable=True)
+            _check_embedded_error(obj, choice, response_headers, streaming=True)
+            if outcome is not None and obj.get("usage"):
+                # Counts can arrive with content or on a final choices=[] event.
+                usage = _usage_of(obj)
+                for key in ("prompt_tokens", "completion_tokens"):
+                    count = _token_count(usage.get(key))
+                    if count is not None:
+                        outcome.setdefault("usage", {})[key] = count
+                # Partial events may split a breakdown across several chunks.
+                for group, values in chat_usage_details(usage).items():
+                    outcome.setdefault("usage_details", {}).setdefault(group, {}).update(values)
             delta = choice.get("delta") if isinstance(choice, dict) else None
-            content = delta.get("content") if isinstance(delta, dict) else None
-            if isinstance(content, str) and content:
-                yield content
-            early = _early_finish(choice.get("finish_reason")) if isinstance(choice, dict) else None
+            finish = choice.get("finish_reason") if isinstance(choice, dict) else None
+            # The native streaming path only asks for text. Never pass off a
+            # preamble as the answer when the model asked for a tool instead.
+            if finish in ("tool_calls", "function_call") or (
+                isinstance(delta, dict) and (delta.get("tool_calls") or delta.get("function_call"))
+            ):
+                raise ProviderHTTPError(502, "unexpected tool call in text stream", retryable=True)
+            early = _early_finish(finish)
             if early and outcome is not None:
                 outcome["finish_reason"] = early
-        if not done:
-            raise ProviderHTTPError(
-                502,
-                "stream ended before [DONE]",
-                retryable=True,
-            )
+            if refusal := message_refusal(delta):
+                leading = None
+                if outcome is not None:
+                    outcome["refusal"] = True
+                yield refusal
+                continue
+            content = delta.get("content") if isinstance(delta, dict) else None
+            text = visible.feed(_content_text(content))
+            if text:
+                if leading is not None:
+                    if text.isspace():
+                        leading.append(text)
+                        continue
+                    yield from leading
+                    leading = None
+                yield text
+        last = visible.finish()
+        if last:
+            if leading:
+                yield from leading
+            yield last
     finally:
         close()
 
@@ -793,22 +1028,32 @@ def _provider_http_error(result: HTTPResult) -> ProviderHTTPError:
     error_type = error.get("type") if isinstance(error, dict) else None
     if not isinstance(error_type, str) or len(error_type) > 128:
         error_type = None
+    error_code = error.get("code") if isinstance(error, dict) else None
+    if not isinstance(error_code, str) or len(error_code) > 128:
+        error_code = None
     return ProviderHTTPError(
         result.status,
         _err_message(result),
         retryable=_retryable(result.status),
         retry_after=_retry_after_seconds(result.headers),
         error_type=error_type,
+        error_code=error_code,
     )
 
 
-def _gemini_image_parts(content: Any) -> list[dict[str, Any]]:
-    """OpenAI image parts as Gemini inline data. Gemini cannot fetch arbitrary
-    URLs, so a remote image is refused rather than silently dropped; the router
-    then tries a provider that can see it."""
+def _gemini_parts(content: Any) -> list[dict[str, Any]]:
+    """Preserve the order of inline images and the text labels around them."""
+    if not isinstance(content, list):
+        return [{"text": _content_text(content)}]
     parts: list[dict[str, Any]] = []
-    for part in content if isinstance(content, list) else []:
-        if not isinstance(part, dict) or part.get("type") not in {"image_url", "input_image"}:
+    for part in content:
+        if not isinstance(part, dict):
+            raise ProviderHTTPError(400, "gemini adapter needs typed content", retryable=False)
+        if part.get("type") not in ("image_url", "input_image"):
+            text = part.get("refusal" if part.get("type") == "refusal" else "text")
+            if not isinstance(text, str):
+                raise ProviderHTTPError(400, "gemini adapter needs text or images", retryable=False)
+            parts.append({"text": text})
             continue
         image = part.get("image_url")
         url = image.get("url") if isinstance(image, dict) else image
@@ -830,15 +1075,20 @@ def _to_gemini_contents(messages: list[Message]) -> tuple[dict[str, Any] | None,
     system: str | None = None
     contents: list[dict[str, Any]] = []
     for msg in messages:
+        if is_tool_message(msg):
+            raise ProviderHTTPError(
+                400, "gemini adapter does not support tool history", retryable=False,
+            )
         role = msg.get("role", "user")
         content = msg.get("content")
-        text = _content_text(content)
-        if role == "system":
+        if role in ("system", "developer"):
+            text = _content_text(content)
             system = f"{system}\n{text}" if system else text
             continue
         gem_role = "model" if role == "assistant" else "user"
-        parts: list[dict[str, Any]] = [{"text": text}] if text or not isinstance(content, list) else []
-        parts.extend(_gemini_image_parts(content))
+        if role == "assistant":
+            content = message_refusal(msg) or content
+        parts = _gemini_parts(content)
         contents.append({"role": gem_role, "parts": parts or [{"text": ""}]})
     system_instruction = {"parts": [{"text": system}]} if system else None
     return system_instruction, contents
@@ -856,6 +1106,18 @@ def _gemini_generation_config(model: str, max_tokens: int, temperature: float) -
     return config
 
 
+def _check_gemini_options(tools: Any, response_format: Any) -> None:
+    """Local adapter limits are request errors, not transient provider failures."""
+    if tools:
+        raise ProviderHTTPError(400, "gemini adapter does not support tools", retryable=False)
+    if response_format is not None and response_format != {"type": "text"}:
+        raise ProviderHTTPError(
+            400,
+            "gemini adapter does not support OpenAI response_format",
+            retryable=False,
+        )
+
+
 def _adapter_gemini(
     provider: Any,
     model: Any,
@@ -871,16 +1133,7 @@ def _adapter_gemini(
     response_format: Any,
     post: Any,
 ) -> Reply:
-    # Gemini uses a different tool schema; skip tools for now (the router will
-    # fail over to an openai-shape provider that supports them).
-    if tools:
-        raise ProviderHTTPError(400, "gemini adapter does not support tools", retryable=True)
-    if response_format is not None:
-        raise ProviderHTTPError(
-            400,
-            "gemini adapter does not support OpenAI response_format",
-            retryable=True,
-        )
+    _check_gemini_options(tools, response_format)
     return _call_gemini(
         provider,
         model,
@@ -1027,7 +1280,7 @@ def _call_openai(
     result = post(url, headers, body, timeout)
     if result.status != 200:
         raise _provider_http_error(result)
-    return _openai_reply(provider, model, result.body)
+    return _openai_reply(provider, model, result.body, result.headers, history=messages)
 
 
 # Built-in request/response shapes. Plugins can register more via
@@ -1042,19 +1295,22 @@ _BUILTIN_ADAPTERS = {
 _FLOAT32_MAX = 3.4028234663852886e38
 
 
-def _is_embedding_vector(value: object) -> TypeGuard[list[float]]:
-    """A non-empty list of finite numbers that fit a float32 (the base64 wire form)."""
-    return (
-        isinstance(value, list)
-        and bool(value)
-        and all(
-            isinstance(x, int | float)
-            and not isinstance(x, bool)
-            and math.isfinite(x)
-            and abs(x) <= _FLOAT32_MAX
-            for x in value
-        )
-    )
+def _embedding_vector(value: object) -> list[float] | None:
+    """Validate and convert a nonempty vector in one pass, retaining float64 values."""
+    if not isinstance(value, list) or not value:
+        return None
+    vector: list[float] = []
+    for number in value:
+        if not isinstance(number, float) and (
+            not isinstance(number, int) or isinstance(number, bool)
+        ):
+            return None
+        # Ordered bounds reject NaN and infinity, and compare large integers
+        # before conversion. The proxy's base64 format requires float32 range.
+        if not -_FLOAT32_MAX <= number <= _FLOAT32_MAX:
+            return None
+        vector.append(float(number))
+    return vector
 
 
 def embed(
@@ -1081,6 +1337,7 @@ def embed(
     result = post(url, headers, body, timeout)
     if result.status != 200:
         raise _provider_http_error(result)
+    _check_embedded_error(result.body, None, result.headers)
     data = result.body.get("data")
     if not isinstance(data, list) or not data:
         raise ProviderHTTPError(502, "no embeddings in response", retryable=True)
@@ -1100,10 +1357,10 @@ def embed(
         rows.sort(key=lambda row: row["index"])
     vectors: list[list[float]] = []
     for row in rows:
-        vector = row.get("embedding")
-        if not _is_embedding_vector(vector):
+        vector = _embedding_vector(row.get("embedding"))
+        if vector is None:
             raise ProviderHTTPError(502, "empty or non-numeric embedding vector", retryable=True)
-        vectors.append([float(x) for x in vector])
+        vectors.append(vector)
     if len({len(vector) for vector in vectors}) != 1:
         raise ProviderHTTPError(502, "embedding vectors differ in length", retryable=True)
     return EmbedReply(
@@ -1166,9 +1423,8 @@ def default_multipart_post(
 def _multipart_once(
     url: str, headers: dict[str, Any], files: dict[str, Any], data: dict[str, Any], timeout: float, deadline: float
 ) -> HTTPResult:
-    with _client().stream(
-        "POST", url, headers=headers, files=files, data=data, timeout=_timeout(timeout)
-    ) as resp:
+    client, budget = _client_before(deadline)
+    with client.stream("POST", url, headers=headers, files=files, data=data, timeout=budget) as resp:
         raw, text = _read_capped_response(resp.iter_bytes(), deadline, timeout)
         status = resp.status_code
         response_headers = dict(getattr(resp, "headers", {}) or {})
@@ -1228,6 +1484,7 @@ def transcribe(
     if result.status != 200:
         raise _provider_http_error(result)
     body = result.body if isinstance(result.body, dict) else {}
+    _check_embedded_error(body, None, result.headers)
     raw_text = body.get("text")
     # `default_multipart_post` always lands the transcript under body["text"] (plain-text
     # responses too), so a missing/non-string text field means a malformed response — retry
@@ -1237,13 +1494,40 @@ def transcribe(
     # A present `text` field is a successful result — an empty string means the clip was silent,
     # NOT a failure. Returning "" avoids needless failover/exhaustion for legitimately silent audio.
     text = raw_text.strip()
+    usage = _usage_of(body)
+    # Audio APIs use input/output tokens or duration. Keep traditional
+    # prompt/completion counters from compatible providers as a fallback.
     return TranscribeReply(
         text=text,
         provider_id=provider.id,
         model=model,
         raw=body,
-        prompt_tokens=_token_count(_usage_of(body).get("prompt_tokens")),
+        prompt_tokens=_token_count(usage.get("input_tokens", usage.get("prompt_tokens"))),
+        completion_tokens=_token_count(usage.get("output_tokens", usage.get("completion_tokens"))),
     )
+
+
+def _gemini_request(
+    provider: Provider,
+    model: str,
+    messages: list[Message],
+    *,
+    api_key: str | None,
+    max_tokens: int,
+    temperature: float,
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    system_instruction, contents = _to_gemini_contents(messages)
+    url = f"{provider.base_url}/models/{model}:generateContent"
+    headers = {"Content-Type": "application/json"}
+    if api_key:  # keyless gemini-shape providers (if any) send no auth header
+        headers["x-goog-api-key"] = api_key
+    body: dict[str, Any] = {
+        "contents": contents,
+        "generationConfig": _gemini_generation_config(model, max_tokens, temperature),
+    }
+    if system_instruction:
+        body["systemInstruction"] = system_instruction
+    return url, headers, body
 
 
 def _call_gemini(
@@ -1257,19 +1541,10 @@ def _call_gemini(
     timeout: float,
     post: PostFn,
 ) -> Reply:
-    system_instruction, contents = _to_gemini_contents(messages)
-    url = f"{provider.base_url}/models/{model}:generateContent"
-    headers = {"Content-Type": "application/json"}
-    if api_key:  # keyless gemini-shape providers (if any) send no auth header
-        headers["x-goog-api-key"] = api_key
-    body: dict[str, Any] = {
-        "contents": contents,
-        "generationConfig": _gemini_generation_config(model, max_tokens, temperature),
-    }
-    if system_instruction:
-        body["systemInstruction"] = system_instruction
-
+    url, headers, body = _gemini_request(
+        provider, model, messages, api_key=api_key, max_tokens=max_tokens, temperature=temperature,
+    )
     result = post(url, headers, body, timeout)
     if result.status != 200:
         raise _provider_http_error(result)
-    return _gemini_reply(provider, model, result.body)
+    return _gemini_reply(provider, model, result.body, result.headers)

@@ -13,12 +13,13 @@ latency report.
 from __future__ import annotations
 
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
 from . import client as _client
+from ._parallel import ordered_calls
 from .catalog import discover_openai_models
+from .config import provider_selection
 from .errors import ProviderHTTPError
 from .router import Pool
 
@@ -52,7 +53,7 @@ def _pick_model_for_health(
         try:
             discovered = set(
                 discover_openai_models(
-                    provider.base_url,
+                    _client.effective_base_url(provider, pool.env),
                     api_key=provider.api_key(pool.env),
                     timeout=min(timeout, 10.0),
                 )
@@ -94,7 +95,8 @@ def benchmark(
     (health probes); a reply then cut off by that limit with no text still counts as
     a response.
     """
-    include = {p.strip() for p in providers} if providers else None
+    selected = provider_selection(providers)
+    include = set(selected) if selected is not None else None
     candidates = [p for p in pool.providers if include is None or p.id in include]
 
     def run(provider: Any) -> BenchRow:
@@ -134,10 +136,7 @@ def benchmark(
         pool.metrics.record_failure(key, "empty completion")
         return BenchRow(key, False, None, None, "empty completion")
 
-    if not candidates:
-        return []
-    with ThreadPoolExecutor(max_workers=min(workers, len(candidates))) as ex:
-        rows = list(ex.map(run, candidates))
+    rows = ordered_calls(run, candidates, workers)
     rows.sort(key=lambda r: (not r.ok, r.latency_ms if r.latency_ms is not None else 1e18))
     return rows
 

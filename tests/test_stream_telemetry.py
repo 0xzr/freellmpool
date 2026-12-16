@@ -226,3 +226,53 @@ def test_buffered_sse_replay_is_listed_only_when_delivered(
         httpd.shutdown()
         httpd.server_close()
     assert len(recent) == (1 if delivered else 0)
+
+
+@pytest.mark.parametrize("when", ["first", "late"])
+@pytest.mark.parametrize("form", ["tools", "function", "tools_terminal", "function_terminal"])
+def test_text_stream_must_not_report_a_function_request_as_an_answer(
+    providers, env, quota, form, when
+):
+    from dataclasses import replace
+
+    from freellmpool.errors import ProviderHTTPError
+
+    attempts = []
+
+    def streamed(url, headers, body, timeout):
+        attempts.append(url)
+
+        def event(delta, finish=None):
+            return "data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": finish}]})
+
+        if "beta.test" in url:
+            return 200, iter([event({"content": "blue"}, "stop"), "data: [DONE]"])
+        lines = [event({"content": "Checking."})] if when == "late" else []
+        delta = {} if lines else {"content": "Checking."}
+        function = {"name": "palette", "arguments": "{}"}
+        if form == "tools":
+            delta["tool_calls"] = [{"index": 0, "type": "function", "function": function}]
+        elif form == "function":
+            delta["function_call"] = function
+        finish = {"tools_terminal": "tool_calls", "function_terminal": "function_call"}.get(form)
+        return 200, iter([*lines, event(delta, finish), "data: [DONE]"])
+
+    targets = [replace(p, models=p.models[:1]) for p in providers[:2]]
+    events = []
+    pool = Pool(
+        targets, quota=quota, env=env, stream_post=streamed, on_event=lambda e: events.append(e["event"])
+    )
+    stream = pool.stream_chat([{"role": "user", "content": "Which shade?"}])
+    if when == "first":
+        assert next(stream)["provider"] == "beta"
+        assert list(stream) == ["blue"]
+        assert len(attempts) == 2
+    else:
+        assert next(stream)["provider"] == "alpha"
+        assert next(stream) == "Checking."
+        with pytest.raises(ProviderHTTPError, match="tool call"):
+            list(stream)
+        assert len(attempts) == 1
+    # The first delivered byte incurs quota even on interruption.
+    assert pool.stats_snapshot()["requests"] == 1
+    assert events.count("success") == (1 if when == "first" else 0)

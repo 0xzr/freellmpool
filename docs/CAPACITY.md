@@ -23,7 +23,10 @@ freellmpool doctor
 Statuses:
 
 - `healthy`: configured and usable according to local state.
-- `low_quota`: usage is above 80 percent of the daily request hint.
+- `low_quota`: at most 20 percent of a daily allowance remains. Shared
+  provider limits and the combined allowance of capped enabled models are
+  checked separately. A model without its own cap can use all of the
+  remaining shared allowance.
 - `exhausted`: usage reached the daily request hint.
 - `invalid_key`: local inventory says the key has expired.
 - `missing`: the provider exists in the catalog but is not configured.
@@ -136,8 +139,9 @@ to warm latency-aware routing. Run it before long agent sessions when you want
 
 `doctor` is a local diagnostic command. It does not call provider APIs; it checks
 version/config/quota/cache/catalog state and exits non-zero for malformed TOML,
-wrong config table types, or catalog validation failures. Config errors report a
-sanitized type or line/column and never print values. For LM Studio, Ollama, or
+wrong config table types, invalid cache TTL or cooldown durations, unavailable
+opt-in cache storage, or catalog validation failures. Config errors report the
+setting name, a sanitized type or a line/column and never print invalid values. For LM Studio, Ollama, or
 llama.cpp, use `freellmpool local discover` and the separate affirmative
 `local import`; those managed entries allow only canonical literal loopback URLs
 and remain pin-only. The broader `FREELLMPOOL_ALLOW_LOCAL_PROVIDERS=1` escape

@@ -30,17 +30,16 @@ import json
 import os
 import threading
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ._counter_file import load_for_update
+from ._locking import fcntl as fcntl
+from ._locking import storage_lock
+from .config import storage_flush_interval
 from .quota import _count  # a malformed stored counter reads as 0, never raises
-
-try:
-    import fcntl  # POSIX advisory file locks
-except ImportError:  # pragma: no cover - non-POSIX (Windows)
-    fcntl = None  # type: ignore[assignment]
 
 # The cumulative counters we persist. Anything else passed to add() is ignored,
 # so a new _bump_stats key can't silently corrupt the file.
@@ -75,11 +74,19 @@ def _flush_live_stores_at_exit() -> None:
 atexit.register(_flush_live_stores_at_exit)
 
 
-def default_stats_path() -> Path:
-    override = os.environ.get("FREELLMPOOL_STATS_PATH")
+def default_stats_path(env: dict[str, str] | None = None) -> Path:
+    override = (env or {}).get("FREELLMPOOL_STATS_PATH") or os.environ.get("FREELLMPOOL_STATS_PATH")
     if override:
         return Path(override).expanduser()
     return Path.home() / ".config" / "freellmpool" / "stats.json"
+
+
+def _first_seen(recorded: object, pending: str | None) -> str | None:
+    # Flushes can arrive out of order. Our fixed-width UTC timestamps
+    # compare chronologically without needing to parse them on every add.
+    if not isinstance(recorded, str) or not recorded:
+        return pending
+    return min(recorded, pending) if pending else recorded
 
 
 class StatsStore:
@@ -100,21 +107,16 @@ class StatsStore:
                 flush_every = int(os.environ.get("FREELLMPOOL_STATS_FLUSH_EVERY", "1"))
             except ValueError:
                 flush_every = 1
-        if flush_interval is None:
-            try:
-                flush_interval = float(
-                    os.environ.get("FREELLMPOOL_STATS_FLUSH_INTERVAL", "1.0")
-                )
-            except ValueError:
-                flush_interval = 1.0
         self.flush_every = max(1, int(flush_every))
-        self.flush_interval = max(0.001, float(flush_interval))
+        self.flush_interval = storage_flush_interval(
+            os.environ.get("FREELLMPOOL_STATS_FLUSH_INTERVAL") if flush_interval is None else flush_interval
+        )
         self._pending: dict[str, int] = {}
         self._pending_ops = 0
         self._pending_first_seen: str | None = None
         self._flush_timer: threading.Timer | None = None
         self._reload_after_fork = False
-        self._data: dict[str, Any] = self._load()
+        self._data: dict[str, Any] = self._load(initial=True)
         _LIVE_STORES.add(self)
 
     def _after_fork_child(self) -> None:
@@ -128,63 +130,27 @@ class StatsStore:
 
     def _prepare_after_fork_locked(self) -> None:
         if self._reload_after_fork:
-            self._data = self._load()
+            self._data = self._load(initial=True)
             self._reload_after_fork = False
 
-    def _load(self) -> dict[str, Any]:
-        """Parsed file as a dict, or {} if missing/unreadable/garbled. Pure: a read
+    def _load(self, *, initial: bool = False) -> dict[str, Any]:
+        """Parsed file as a dict, or {} if missing/garbled. Pure: a read
         never mutates the file (so a corrupt file read by snapshot() returns zeros
         without touching disk)."""
         try:
-            with self.path.open("r", encoding="utf-8") as fh:
+            with self.path.open("r", encoding="utf-8-sig") as fh:
                 data = json.load(fh)
             return data if isinstance(data, dict) else {}
-        except (FileNotFoundError, json.JSONDecodeError, OSError, ValueError):
+        except (FileNotFoundError, ValueError):
             return {}
-
-    def _load_for_write(self) -> dict[str, Any]:
-        """Like _load, but if the file EXISTS yet is corrupt/garbled, quarantine it
-        (rename to .corrupt) before returning {} — so the next add() can never
-        silently overwrite a present-but-unreadable file and zero the lifetime
-        total. A missing file just starts fresh; a recoverable file loads normally.
-        A failed read raises ``OSError`` rather than counting as corruption, so a
-        transient I/O error on a valid file never resets the lifetime total."""
-        try:
-            with self.path.open("r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict):
-                return data
-        except FileNotFoundError:
-            return {}
-        except ValueError:  # JSONDecodeError, UnicodeDecodeError, int-digit limit
-            pass
-        # Present but unparseable / not an object: preserve it loudly, don't clobber.
-        with contextlib.suppress(OSError):
-            if self.path.exists():
-                self.path.replace(self.path.with_suffix(self.path.suffix + ".corrupt"))
-        return {}
-
-    @contextlib.contextmanager
-    def _file_lock(self) -> Iterator[None]:
-        """Cross-process exclusive lock around a read-modify-write, so proxy + CLI +
-        MCP sharing one file can't clobber each other. No-op where flock is absent."""
-        if fcntl is None:
-            yield
-            return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = self.path.with_suffix(self.path.suffix + ".lock")
-        try:
-            fh = open(lock_path, "w")
         except OSError:
-            yield  # best-effort — fall back to in-process locking only
-            return
-        try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            yield
-        finally:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            fh.close()
+            # Only a cold store has no last-known counts to fall back to.
+            if initial:
+                return {}
+            raise
+
+    def _file_lock(self) -> contextlib.AbstractContextManager[None]:
+        return storage_lock(self.path, open)
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -193,8 +159,12 @@ class StatsStore:
             with tmp.open("w", encoding="utf-8") as fh:
                 json.dump(self._data, fh, indent=2, sort_keys=True)
             os.replace(tmp, self.path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        except BaseException:
+            # A successful replace consumes tmp. A later cleanup error
+            # must never cause the committed increments to be retried.
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            raise
 
     def add(self, **deltas: int) -> None:
         """Add positive integer deltas to the lifetime counters and persist.
@@ -210,9 +180,9 @@ class StatsStore:
                 self._data[key] = _count(self._data.get(key, 0)) + value
                 self._pending[key] = int(self._pending.get(key, 0)) + value
             if self._pending_first_seen is None:
-                self._pending_first_seen = str(
-                    self._data.get("first_seen") or self._iso_now()
-                )
+                self._pending_first_seen = _first_seen(
+                    self._data.get("first_seen"), None
+                ) or self._iso_now()
             self._data.setdefault("first_seen", self._pending_first_seen)
             self._data.setdefault("version", _SCHEMA)
             self._pending_ops += 1
@@ -233,14 +203,14 @@ class StatsStore:
     def _flush_locked(self) -> None:
         if not self._pending:
             return
-        with self._file_lock():
-            try:
-                merged = self._load_for_write()
-            except OSError:
-                return  # unreadable right now: keep the pending deltas, retry later
+        # A transient directory, lock or read error must leave pending deltas intact.
+        with contextlib.suppress(OSError), self._file_lock():
+            merged = load_for_update(self.path)
             for key, value in self._pending.items():
                 merged[key] = _count(merged.get(key, 0)) + value
-            merged.setdefault("first_seen", self._pending_first_seen or self._iso_now())
+            merged["first_seen"] = _first_seen(
+                merged.get("first_seen"), self._pending_first_seen
+            ) or self._iso_now()
             merged.setdefault("version", _SCHEMA)
             old_data = self._data
             self._data = merged
@@ -260,7 +230,13 @@ class StatsStore:
         timer = threading.Timer(self.flush_interval, self.flush)
         timer.daemon = True
         self._flush_timer = timer
-        timer.start()
+        try:
+            timer.start()
+        except RuntimeError:
+            # The interpreter may be shutting down, or no thread may be available.
+            # Try once inline; a later explicit flush can still retry pending work.
+            self._flush_timer = None
+            self._flush_locked()
 
     def _cancel_flush_timer_locked(self) -> None:
         timer = self._flush_timer
@@ -274,15 +250,16 @@ class StatsStore:
         overlaid in memory; a read never forces an fsync."""
         with self._lock:
             self._prepare_after_fork_locked()
-            loaded = self._load()
-            for key, value in self._pending.items():
-                loaded[key] = _count(loaded.get(key, 0)) + value
-            self._data = loaded
+            try:
+                loaded = self._load()
+            except OSError:
+                loaded = self._data  # Already includes our pending batch.
+            else:
+                for key, value in self._pending.items():
+                    loaded[key] = _count(loaded.get(key, 0)) + value
+                self._data = loaded
             out: dict[str, Any] = {k: _count(loaded.get(k, 0)) for k in _FIELDS}
-            first_seen = loaded.get("first_seen")
-            if not isinstance(first_seen, str) or not first_seen:
-                first_seen = self._pending_first_seen
-            out["first_seen"] = first_seen
+            out["first_seen"] = _first_seen(loaded.get("first_seen"), self._pending_first_seen)
             return out
 
     def _iso_now(self) -> str:

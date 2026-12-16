@@ -6,14 +6,17 @@ import glob
 import itertools
 import json
 import os
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 from string import Template
 from typing import Any
 
-from .panel import render_panel_markdown, run_panel
-from .roles import RoleSpec, get_role
+from .mode import WiseQuotaExhausted, declared_quota_exhausted, wise_prompt_target
+from .models import reply_usage, text_output_error
+from .panel import DEFAULT_MAX_TOKENS, messages_from_prompt, render_panel_markdown, run_panel
+from .roles import get_role
 from .router import Pool
 
 RECIPE_SCHEMA_VERSION = "1.0.0"
@@ -132,6 +135,9 @@ class RecipeRun:
     provider_id: str | None = None
     model: str | None = None
     prompt: str = ""
+    usage: dict[str, int] = field(default_factory=dict, hash=False)
+    finish_reason: str | None = None
+    panel_targets: tuple[tuple[str, str], ...] = ()
 
 
 def list_recipes() -> list[Recipe]:
@@ -204,7 +210,7 @@ def collect_recipe_input(
 
 
 def render_prompt(recipe: Recipe, variables: dict[str, str]) -> str:
-    missing = [name for name in recipe.variables if not variables.get(name)]
+    missing = [name for name in recipe.variables if not (variables.get(name) or "").strip()]
     if missing:
         raise MissingRecipeVariableError(missing)
     try:
@@ -224,6 +230,8 @@ def run_recipe(
     synthesize: bool = False,
     max_tokens: int | None = None,
     timeout: float = 90.0,
+    quota_snapshot: Mapping[str, int] | None = None,
+    before_dispatch: Callable[[int], None] | None = None,
 ) -> RecipeRun:
     variables = {
         "input": input_text,
@@ -232,17 +240,29 @@ def run_recipe(
     }
     prompt = render_prompt(recipe, variables)
     role = get_role(recipe.role)
+    panel = recipe.output_mode == "panel"
+    system = role.system_prefix if role is not None else None
+    if max_tokens is None:
+        max_tokens = role.max_tokens if role is not None else None
+    if max_tokens is None:
+        max_tokens = DEFAULT_MAX_TOKENS if panel else 1024
+    task = role.task if role is not None else None
+    temperature = role.temperature if role and role.temperature is not None else 0.0
 
-    if recipe.output_mode == "panel":
+    if panel:
         result = run_panel(
             pool,
             prompt=prompt,
             n=opinions,
-            system=role.system_prefix if role is not None else None,
+            system=system,
             routing=role.routing if role is not None else "quality",
-            max_tokens=max_tokens if max_tokens is not None else 512,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            task=task,
             timeout=timeout,
             synthesize=synthesize,
+            quota_snapshot=quota_snapshot,
+            before_dispatch=before_dispatch,
         )
         if not result.successful_answers:
             # A report headed "0 free models" is not a result; callers (MCP,
@@ -253,23 +273,43 @@ def run_recipe(
                 if answer.error
             )
             detail = reasons[:500] if reasons else "no eligible provider"
+            if not result.answers and quota_snapshot is not None:
+                messages = messages_from_prompt(prompt, system)
+                if declared_quota_exhausted(pool.rank_targets(messages), quota_snapshot):
+                    raise WiseQuotaExhausted
+                detail = "no eligible provider with local quota in wise mode"
             raise RecipeError(f"no free model answered ({detail})")
-        return RecipeRun(recipe=recipe, output=render_panel_markdown(result), prompt=prompt)
+        return RecipeRun(
+            recipe=recipe, output=render_panel_markdown(result), prompt=prompt, usage=result.usage,
+            panel_targets=result.targets,
+        )
 
+    routing = role.routing if role is not None else None
+    target = wise_prompt_target(
+        pool, prompt, system=system, routing=routing, task=task, max_tokens=max_tokens,
+        snapshot=quota_snapshot,
+    )
+    selection: dict[str, Any] = {"model": target.model, "providers": [target.provider.id]} if target else {}
     reply = pool.ask(
         prompt,
-        system=role.system_prefix if role is not None else None,
-        max_tokens=max_tokens if max_tokens is not None else _role_max_tokens(role),
-        temperature=role.temperature if role and role.temperature is not None else 0.0,
-        routing=role.routing if role is not None else None,
+        system=system,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        task=task,
+        routing=routing,
         timeout=timeout,
+        **selection,
     )
+    if problem := text_output_error(reply):
+        raise RecipeError(problem)
     return RecipeRun(
         recipe=recipe,
         output=reply.text,
         provider_id=reply.provider_id,
         model=reply.model,
         prompt=prompt,
+        usage=reply_usage(reply),
+        finish_reason=getattr(reply, "finish_reason", None),
     )
 
 
@@ -289,11 +329,14 @@ def write_recipe_record(
         model=run.model,
         recipe=run.recipe.name,
         role=run.recipe.role,
+        usage=run.usage,
         metadata={
             "recipe_version": run.recipe.version,
             "input_mode": run.recipe.input_mode,
             "output_mode": run.recipe.output_mode,
             **(metadata or {}),
+            **({"panel_targets": [list(pair) for pair in run.panel_targets]} if run.panel_targets else {}),
+            **({"finish_reason": run.finish_reason} if run.finish_reason else {}),
         },
     )
 
@@ -363,20 +406,26 @@ def read_input_file(name: str, *, cwd: str | Path | None = None) -> str:
     config_dirs = _config_locations()
     if _is_secret_path(path, config_dirs) or _is_secret_path(path.resolve(), config_dirs):
         raise RecipePathError(f"{name} is a credential file, which is never read")
-    return _read_capped(path, _MAX_PATH_TOTAL_BYTES)
+    return _read_capped(path, _MAX_PATH_TOTAL_BYTES, explicit=True)
 
 
-def _read_capped(path: Path, limit: int) -> str:
+def _read_capped(path: Path, limit: int, *, explicit: bool = False) -> str:
     with path.open("rb") as handle:
         data = handle.read(limit + 1)
     truncated = len(data) > limit
     try:
         text = data[:limit].decode("utf-8")
     except UnicodeDecodeError as exc:
-        if exc.start < limit - 4:  # not just a multi-byte character cut at the cap
+        if truncated and exc.reason == "unexpected end of data":
+            # Keep the complete characters before the byte cap.
+            text = data[: exc.start].decode("utf-8")
+        elif explicit:
+            # A placeholder can annotate a directory listing, but must not
+            # stand in for an entire prompt or the required validation output.
+            raise RecipePathError(f"{path} must contain UTF-8 text") from None
+        else:
             return "<binary file skipped>"
-        text = data[: exc.start].decode("utf-8")
-    return text + ("\n<truncated>" if truncated else "")
+    return text.removeprefix("\ufeff") + ("\n<truncated>" if truncated else "")
 
 
 def _path_payload(
@@ -428,7 +477,3 @@ def _path_payload(
             raise RecipePathError("--path matched only credential files, which are never read")
         raise MissingRecipeInputError(f"--path matched no readable files: {pattern}")
     return "\n\n".join(parts)
-
-
-def _role_max_tokens(role: RoleSpec | None) -> int:
-    return role.max_tokens if role is not None and role.max_tokens is not None else 1024

@@ -12,9 +12,13 @@ This is experimental — text + tool-use are covered; images/vision are not yet.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterator
 from typing import Any
 from uuid import uuid4
+
+from .context import estimate_input_tokens
+from .models import message_refusal
 
 
 def _flatten_text(blocks: Any) -> str:
@@ -32,15 +36,33 @@ def _flatten_text(blocks: Any) -> str:
 def _safe_int(value: Any, default: int) -> int:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _safe_float(value: Any, default: float) -> float:
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+        return number if math.isfinite(number) else default
+    except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _tool_failed(block: dict[str, Any]) -> bool:
+    """Accept either Messages outcome field; a chat tool reply always ends a call."""
+    if "status" in block:
+        if "is_error" in block:
+            raise ValueError("tool_result cannot specify both status and is_error")
+        status = block["status"]
+        if status == "running":
+            raise ValueError("a running tool_result is not supported by the chat bridge")
+        if not isinstance(status, str) or status not in ("completed", "failed"):
+            raise ValueError("tool_result status must be completed or failed")
+        return status == "failed"
+    failed = block.get("is_error", False)
+    if not isinstance(failed, bool):
+        raise ValueError("tool_result is_error must be a boolean")
+    return failed
 
 
 def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
@@ -62,8 +84,8 @@ def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
             continue
         if not isinstance(content, list):
             continue
-        text_parts: list[str] = []
-        image_parts: list[dict[str, Any]] = []
+        parts: list[dict[str, Any]] = []
+        tool_images: list[dict[str, Any]] = []
         tool_calls: list[dict[str, Any]] = []
         tool_results: list[dict[str, Any]] = []
         for b in content:
@@ -71,7 +93,7 @@ def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
                 continue
             t = b.get("type")
             if t == "text":
-                text_parts.append(str(b.get("text") or ""))
+                parts.append({"type": "text", "text": str(b.get("text") or "")})
             elif t == "tool_use":
                 tool_calls.append(
                     {
@@ -79,7 +101,7 @@ def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
                         "type": "function",
                         "function": {
                             "name": b.get("name"),
-                            "arguments": json.dumps(b.get("input") or {}),
+                            "arguments": json.dumps(b.get("input") or {}, ensure_ascii=False),
                         },
                     }
                 )
@@ -99,15 +121,19 @@ def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
                     # Chat tool messages carry text only, so the images ride in
                     # the user message that follows the tool results, each group
                     # labelled with the call it belongs to.
-                    image_parts.append(
+                    tool_images.append(
                         {"type": "text", "text": f"Images returned by tool call {call_id}:"}
                     )
-                    image_parts.extend(result_images)
+                    tool_images.extend(result_images)
                     note = (
                         f"[the tool returned {len(result_images)} image(s); they are "
                         f"attached to the next message under tool call {call_id}]"
                     )
                     result_text = f"{result_text}\n{note}" if result_text else note
+                if _tool_failed(b):
+                    # Chat has no failure flag. Mark this call's own result,
+                    # not a sibling result or the user's follow-up text.
+                    result_text = f"[tool error]\n{result_text}" if result_text else "[tool error]"
                 tool_results.append(
                     {
                         "role": "tool",
@@ -116,9 +142,10 @@ def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
                     }
                 )
             elif t == "image":
-                image_parts.append(_image_part(b.get("source")))
+                parts.append(_image_part(b.get("source")))
         if role == "assistant":
-            msg: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts) or None}
+            text = "".join(part["text"] for part in parts if part["type"] == "text")
+            msg: dict[str, Any] = {"role": "assistant", "content": text or None}
             if tool_calls:
                 msg["tool_calls"] = tool_calls
             messages.append(msg)
@@ -126,13 +153,14 @@ def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
             # Tool results answer the preceding assistant tool calls, so they
             # come first; any text in the same turn is the user's follow-up.
             messages.extend(tool_results)
-            if image_parts:
-                parts: list[dict[str, Any]] = []
-                if text_parts:
-                    parts.append({"type": "text", "text": "".join(text_parts)})
-                messages.append({"role": "user", "content": parts + image_parts})
-            elif text_parts:
-                messages.append({"role": "user", "content": "".join(text_parts)})
+            if tool_images or any(part["type"] == "image_url" for part in parts):
+                # Retain the single caption-first convention. With multiple
+                # blocks, preserve positions so each label stays by its image.
+                if len(parts) == 2 and parts[0]["type"] == "image_url" and parts[1]["type"] == "text":
+                    parts.reverse()
+                messages.append({"role": "user", "content": parts + tool_images})
+            elif parts:
+                messages.append({"role": "user", "content": "".join(p["text"] for p in parts)})
 
     return {
         "messages": messages,
@@ -202,8 +230,12 @@ def _image_part(source: Any) -> dict[str, Any]:
 
 
 def _tool_choice(choice: Any) -> Any:
-    if not isinstance(choice, dict):
+    if choice is None:
         return None
+    if not isinstance(choice, dict):
+        raise ValueError("'tool_choice' must be an object")
+    if "disable_parallel_tool_use" in choice and not isinstance(choice["disable_parallel_tool_use"], bool):
+        raise ValueError("'tool_choice.disable_parallel_tool_use' must be a boolean")
     t = choice.get("type")
     if t == "auto":
         return "auto"
@@ -216,7 +248,7 @@ def _tool_choice(choice: Any) -> Any:
         if not isinstance(name, str) or not name:
             raise ValueError("'tool_choice' of type 'tool' must name the tool to call")
         return {"type": "function", "function": {"name": name}}
-    return None
+    raise ValueError("unsupported 'tool_choice'; use auto, none, any or a named tool")
 
 
 _ANTHROPIC_EARLY_STOP = {"length": "max_tokens", "content_filter": "refusal"}
@@ -232,6 +264,8 @@ def anthropic_stop_reason(finish_reason: object, default: str = "end_turn") -> s
 def _content_blocks(reply: Any) -> tuple[list[dict[str, Any]], str]:
     """Build Anthropic content blocks + stop_reason from a pool Reply."""
     blocks: list[dict[str, Any]] = []
+    if refusal := message_refusal(reply.message):
+        return [{"type": "text", "text": refusal}], "refusal"
     tool_calls = (reply.message or {}).get("tool_calls") if reply.message else None
     if tool_calls:
         if reply.text:
@@ -353,5 +387,6 @@ def reply_to_sse(reply: Any, model: str, msg_id: str | None = None) -> Iterator[
 def estimate_tokens(body: dict[str, Any]) -> int:
     """Rough token estimate for /v1/messages/count_tokens (chars/4)."""
     chat = request_to_chat(body)
-    chars = sum(len(str(m.get("content") or "")) for m in chat["messages"])
-    return max(1, chars // 4)
+    # Use the same text, tool schemas and call history as the router's
+    # context check. Encoded image bytes aren't prompt text.
+    return max(1, estimate_input_tokens(chat["messages"], chat["tools"]))

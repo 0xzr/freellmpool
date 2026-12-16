@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import re
@@ -984,3 +985,75 @@ def test_failed_first_listing_does_not_become_the_discovery_baseline():
     assert record["new_models"] == []
     assert record["catalog_gaps"] == ["candidate-a"]
     assert second["drift"]["has_changes"] is False
+
+
+@pytest.mark.parametrize("stage", ["setup", "headers", "chunk", "decode", "pending"])
+def test_catalog_get_observes_budget_across_sync_and_async_operations(monkeypatch, stage):
+    # Client construction, ready chunks and JSON decoding do not necessarily
+    # yield control to the event loop. Advance a local clock without sleeping.
+    now = [0.0]
+    events = []
+
+    def note(name):
+        events.append(name)
+        if name == stage:
+            now[0] += 1.25
+
+    class Response:
+        status_code = 200
+
+        async def __aenter__(self):
+            note("headers")
+            if stage == "pending":
+                try:
+                    await asyncio.sleep(0.5)
+                except asyncio.CancelledError:
+                    note("cancelled")
+                    raise
+                raise AssertionError("expected cancellation while awaiting headers")
+            return self
+
+        async def __aexit__(self, *_args):
+            note("response closed")
+
+        async def aiter_bytes(self):
+            note("chunk")
+            yield b'{"data":'
+            note("more")
+            yield b'[]}'
+
+    class Client:
+        def __init__(self, **kwargs):
+            note("setup")
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            note("client closed")
+
+        def stream(self, *args):
+            note("stream")
+            return Response()
+
+    parse = json.loads
+
+    def decode(data):
+        note("decode")
+        return parse(data)
+
+    monkeypatch.setattr(SENTINEL, "monotonic", lambda: now[0])
+    monkeypatch.setattr(SENTINEL.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(SENTINEL.json, "loads", decode)
+    assert SENTINEL._bounded_json_get(
+        "https://example.test/models", timeout=0.025 if stage == "pending" else 1, max_bytes=1024,
+    ) == (None, None)
+    if stage == "pending":
+        assert events == ["setup", "stream", "headers", "cancelled", "client closed"]
+        return
+    steps = ["setup", "stream", "headers", "chunk", "more", "decode"]
+    assert events == [
+        *steps[: steps.index(stage) + 1],
+        *([] if stage == "setup" else ["response closed"]),
+        "client closed",
+    ]

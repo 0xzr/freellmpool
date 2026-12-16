@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
-from helpers import make_post
+import pytest
+from helpers import make_post, make_stream_post
 
+from freellmpool import observe
+from freellmpool.aio import AsyncPool
 from freellmpool.cache import Cache
 from freellmpool.observe import configure_logging_from_env, emit, logger
 from freellmpool.router import Pool
@@ -82,3 +86,114 @@ def test_configure_logging_from_env_attaches_one_handler():
     finally:
         logger.handlers = before
         logger.setLevel(logging.WARNING)
+
+
+@pytest.mark.parametrize("call", ["sync", "async", "stream"])
+@pytest.mark.parametrize("failure", ["attempt", "success", "event hook raised"])
+def test_failed_handler_does_not_change_completion(
+    providers, env, quota, monkeypatch, call, failure,
+):
+    records = []
+    events = []
+
+    class Handler(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+            if records[-1].startswith(failure):
+                raise OSError("diagnostic destination closed")
+
+    capture = logging.Logger("test-diagnostics", logging.DEBUG)
+    capture.addHandler(Handler())
+    monkeypatch.setattr(observe, "logger", capture)
+
+    def hook(event):
+        events.append(event["event"])
+        if failure == "event hook raised":
+            raise RuntimeError("hook is broken")
+
+    post = make_post({})
+    stream = make_stream_post()
+
+    async def apost(*args):
+        return post(*args)
+
+    pool = Pool(
+        providers[:1], quota=quota, env=env, post=post, stream_post=stream, on_event=hook,
+    )
+    if call == "sync":
+        assert pool.ask("hi").text == "ok"
+    elif call == "async":
+        assert asyncio.run(AsyncPool(pool, apost=apost).aask("hi")).text == "ok"
+    else:
+        assert list(pool.stream_chat([{"role": "user", "content": "hi"}]))[1:] == ["ok"]
+
+    assert any(msg.startswith(failure) for msg in records)
+    assert events.count("attempt") == events.count("success") == 1
+    assert len(post.calls) + len(stream.calls) == 1
+    assert pool.metrics.get("alpha/alpha-small").ok == 1
+
+
+def test_event_levels_and_handler_interrupt(monkeypatch):
+    records = []
+
+    class Handler(logging.Handler):
+        def emit(self, record):
+            records.append((record.levelname, record.getMessage()))
+            if record.getMessage().startswith("interrupted"):
+                raise KeyboardInterrupt
+
+    capture = logging.Logger("test-levels", logging.INFO)
+    capture.addHandler(Handler())
+    monkeypatch.setattr(observe, "logger", capture)
+    for name in ("attempt", "error", "cooldown", "exhausted", "success"):
+        emit(None, name, target="alpha")
+    debug = logging.Logger("test-levels-debug", logging.DEBUG)
+    debug.addHandler(Handler())
+    monkeypatch.setattr(observe, "logger", debug)
+    emit(None, "success", target="alpha")
+    assert records == [
+        ("INFO", "error target=alpha"),
+        ("INFO", "cooldown target=alpha"),
+        ("INFO", "exhausted target=alpha"),
+        ("DEBUG", "success target=alpha"),
+    ]
+    with pytest.raises(KeyboardInterrupt):
+        emit(None, "interrupted")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_read_only_cache_does_not_report_a_successful_write(
+    tmp_path, monkeypatch, providers, env, quota, asynchronous,
+):
+    cache = Cache(ttl=60, path=tmp_path / "cache.db")
+    original = cache._conn
+
+    def read_only():
+        connection = original()
+        connection.execute("PRAGMA query_only = ON")
+        return connection
+
+    events = []
+    post = make_post({})
+
+    async def apost(*args):
+        return post(*args)
+
+    pool = Pool(
+        providers[:1], quota=quota, env=env, cache=cache, post=post,
+        on_event=lambda event: events.append(event["event"]),
+    )
+    apool = AsyncPool(pool, apost=apost)
+
+    def ask():
+        return asyncio.run(apool.aask("hi")) if asynchronous else pool.ask("hi")
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(cache, "_conn", read_only)
+        assert ask().text == "ok"
+    assert "cache_store" not in events
+    assert events.count("cache_store_failed") == 1
+    assert not ask().cached
+    assert ask().cached
+    assert len(post.calls) == 2
+    assert events.count("cache_store") == events.count("cache_hit") == 1

@@ -175,3 +175,38 @@ def test_readiness_model_statuses_follow_provider_precedence() -> None:
     assert mixed.status == "ready"
     assert [model.status for model in mixed.models] == ["quota_exhausted", "ready"]
     assert mixed.ready_models == 1
+
+
+def test_provider_countdown_tracks_first_model_with_headroom():
+    provider = _provider(
+        models=(Model("first", rpd=2), Model("later", rpd=3), Model("last")),
+    )
+
+    def remaining(*, shared=0, spent=False, first=5):
+        [row] = readiness_snapshot(
+            [provider],
+            env={"ALPHA_KEY": "a"},
+            quota={"alpha::first": 2} if spent else {},
+            cooldowns={"alpha": shared},
+            route_cooldowns={"alpha/first": first, "alpha/later": 70, "alpha/last": 150},
+        ).providers
+        return row.status, row.cooldown_remaining_s
+
+    assert remaining() == ("cooldown", 5)
+    assert remaining(shared=30) == ("cooldown", 30)
+    assert remaining(spent=True) == ("cooldown", 70)
+    assert remaining(first=0) == ("ready", 0)
+    assert remaining(shared=180) == ("cooldown", 180)
+
+
+def test_countdown_with_no_headroom_keeps_cooldown_precedence():
+    [row] = readiness_snapshot(
+        [_provider(models=(Model("a", rpd=1), Model("b", rpd=1)))],
+        env={"ALPHA_KEY": "a"},
+        quota={"alpha::a": 1, "alpha::b": 1},
+        cooldowns={},
+        route_cooldowns={"alpha/a": 3, "alpha/b": 20},
+    ).providers
+    assert row.remaining == 0
+    assert row.status == "cooldown"
+    assert row.cooldown_remaining_s == 20

@@ -48,3 +48,20 @@ def test_render_table_has_header_and_rows(providers, env, quota):
     out = render_table(benchmark(pool, timeout=5.0))
     assert "provider/model" in out
     assert "providers responded" in out
+
+
+def test_serial_benchmark_does_not_need_a_worker(providers, env, quota, monkeypatch):
+    import threading
+
+    from freellmpool import benchmark as module
+
+    def no_threads(self):
+        raise RuntimeError("no worker threads available")
+
+    post = make_post({})
+    pool = Pool(providers[:2], quota=quota, env=env, post=post)
+    monkeypatch.setattr(module, "discover_openai_models", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(threading.Thread, "start", no_threads)
+    assert len(benchmark(pool, providers=["alpha"])) == 1
+    assert len(benchmark(pool, workers=1)) == 2
+    assert len(post.calls) == 3

@@ -5,6 +5,7 @@ import threading
 import urllib.error
 import urllib.request
 
+import pytest
 from helpers import make_post, openai_body
 
 from freellmpool.artifacts import RunRecordStore
@@ -290,3 +291,40 @@ def test_proxy_playground_route_serves_public_unified_shell_but_protects_data(
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+@pytest.mark.parametrize(
+    "surface", ["cli", "free_llm_panel", "free_llm_second_opinion", "free_llm_battle"]
+)
+def test_panel_auto_uses_pool_but_omitting_routing_keeps_quality(
+    surface, quota, monkeypatch, tmp_path
+):
+    from freellmpool.cli import main
+    from freellmpool.mcp_server import handle_message
+
+    pool = Pool([_provider("alpha", "a"), _provider("beta", "b")], quota=quota, post=make_post({}))
+    seen = []
+    rank = pool.rank_targets
+
+    def observe(messages, **kwargs):
+        seen.append(kwargs.get("routing") or pool.routing)
+        return rank(messages, **kwargs)
+
+    monkeypatch.setattr(pool, "rank_targets", observe)
+    monkeypatch.setattr(Pool, "from_default_config", classmethod(lambda cls: pool))
+    monkeypatch.setattr("freellmpool.cli._read_stdin", lambda: "")
+    monkeypatch.setenv("FREELLMPOOL_RUN_RECORDS_PATH", str(tmp_path / "runs.jsonl"))
+    for mode in [None, "auto", "fast"]:
+        if surface == "cli":
+            flags = ["--routing", mode] if mode else []
+            assert main(["battle", "Compare", "-n", "2", *flags]) == 0
+        else:
+            args = {"prompt": "Compare", "n": 2}
+            if mode:
+                args["routing"] = mode
+            request = {
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": surface, "arguments": args},
+            }
+            assert not handle_message(pool, request)["result"]["isError"]
+    assert seen == ["quality", "fair", "fast"]

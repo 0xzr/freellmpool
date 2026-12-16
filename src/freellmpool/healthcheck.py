@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -41,7 +42,10 @@ def run_healthcheck(
             if note.startswith("not probeable"):
                 status = "skipped"  # nothing was sent; the provider has no usable model
             else:
-                status = "rate_limited" if "429" in note else "fail"
+                # Accept the benchmark's "HTTP 429:" and plain "429 ..." forms.
+                # Request IDs and token counts in the message are not statuses.
+                limited = re.match(r"(?:HTTP )?429(?:[:\s]|$)", note)
+                status = "rate_limited" if limited else "fail"
             out.append(HealthRow(row.target, status, None, note))
     return out
 
