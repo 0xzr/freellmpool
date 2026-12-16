@@ -3,7 +3,7 @@
 freellmpool is a local gateway built around a packaged catalog,
 credential-aware configuration, an eligibility-aware router, bounded provider
 clients, and thin CLI/proxy/MCP interfaces. The current catalog contains 24
-provider groups, 469 chat models, and 119 enabled chat routes. Catalog presence
+provider groups, 470 chat models, and 120 enabled chat routes. Catalog presence
 is not routing eligibility: recurring free tiers, keyless endpoints, finite
 trials, pin-only routes, and disabled candidates remain distinct.
 

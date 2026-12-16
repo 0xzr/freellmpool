@@ -6,12 +6,12 @@
 
 ![demostración de freellmpool tokenmax en terminal](assets/demo.svg)
 
-![119 rutas de chat habilitadas, 24 proveedores catalogados, inicio sin clave cuando está disponible](assets/tokenmax-results.svg)
+![120 rutas de chat habilitadas, 24 proveedores catalogados, inicio sin clave cuando está disponible](assets/tokenmax-results.svg)
 
 freellmpool cataloga 24 proveedores de LLM como grupos distintos que abarcan
 niveles gratuitos recurrentes, endpoints sin clave, pruebas finitas, rutas solo
-por pin y candidatos deshabilitados. Expone 119 rutas de chat habilitadas y
-469 modelos de chat catalogados detrás de un endpoint compatible con OpenAI, y
+por pin y candidatos deshabilitados. Expone 120 rutas de chat habilitadas y
+470 modelos de chat catalogados detrás de un endpoint compatible con OpenAI, y
 agrupa automáticamente solo las rutas habilitadas a las que tienes acceso. Puede
 empezar sin credenciales cuando hay una ruta sin clave habilitada y disponible.
 
