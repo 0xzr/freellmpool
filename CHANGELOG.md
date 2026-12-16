@@ -12,6 +12,9 @@ All notable changes to this project are documented here. The format is based on
   "unavailable for free", only the paid slug is left), and both free listings
   dropped it. The catalog now has 117 enabled chat routes (132 capability
   routes).
+- The results card (`assets/tokenmax-results.svg`) shows 24 cataloged providers;
+  since Vaaya it still showed 23. The count gate and the card test only checked
+  the SVG description, so they now also check the visible metrics.
 
 ### Fixed
 - The release check `check_release_ready.py --check-pypi` no longer fails

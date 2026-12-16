@@ -46,6 +46,11 @@ REQUIRED_SURFACES = (
     ("assets/tokenmax-results.svg", "{providers} cataloged providers"),
     ("assets/tokenmax-results.svg", "{enabled_chat_models} enabled chat routes"),
     ("assets/tokenmax-results.svg", "{cataloged_chat_models} cataloged chat models"),
+    # The visible card metrics, not only the <desc> text.
+    ("assets/tokenmax-results.svg", ">{enabled_chat_models}</text>"),
+    ("assets/tokenmax-results.svg", ">{providers}</text>"),
+    ("assets/social-preview.svg", ">{providers} cataloged</text>"),
+    ("assets/social-preview.svg", ">{enabled_chat_models} chat routes</text>"),
     ("plugins/llm-freellmpool/README.md", "{providers} cataloged providers"),
     ("plugins/llm-freellmpool/pyproject.toml", "{providers} cataloged providers"),
 )
