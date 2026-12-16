@@ -291,3 +291,41 @@ def test_wheel_smoke_checks_the_installed_wheel_not_the_checkout(tmp_path, monke
     assert repr(str(venv.resolve())) in check_cmd[-1]
     for cwd in (check_cwd, cli_cwd):
         assert not cwd.resolve().is_relative_to(root.resolve())
+
+
+def _scripted_pypi_smoke(monkeypatch, release_ready, install_failures: int):
+    """Run pypi_smoke with ``install_failures`` failed installs before success."""
+    installs: list[list[str]] = []
+    sleeps: list[float] = []
+
+    def fake_run(command, *, cwd):
+        if "freellmpool==0.14.0" in command:
+            installs.append(command)
+            if len(installs) <= install_failures:
+                raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(release_ready, "_run", fake_run)
+    monkeypatch.setattr(release_ready, "_smoke_installed", lambda venv, version: None)
+    monkeypatch.setattr(release_ready.time, "sleep", sleeps.append)
+    return installs, sleeps
+
+
+def test_pypi_smoke_waits_for_the_simple_index_to_list_a_fresh_upload(monkeypatch):
+    release_ready = _load_script("check_release_ready")
+    installs, sleeps = _scripted_pypi_smoke(monkeypatch, release_ready, install_failures=2)
+
+    release_ready.pypi_smoke("0.14.0")
+
+    assert len(installs) == 3
+    assert sleeps == [release_ready.PYPI_RETRY_SECONDS] * 2
+
+
+def test_pypi_smoke_gives_up_after_its_last_attempt(monkeypatch):
+    release_ready = _load_script("check_release_ready")
+    installs, sleeps = _scripted_pypi_smoke(monkeypatch, release_ready, install_failures=99)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        release_ready.pypi_smoke("0.14.0")
+
+    assert len(installs) == release_ready.PYPI_INSTALL_ATTEMPTS
+    assert len(sleeps) == release_ready.PYPI_INSTALL_ATTEMPTS - 1

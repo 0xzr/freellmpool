@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 
@@ -284,6 +285,12 @@ def build_and_smoke(root: Path, *, version: str, dist_dir: Path | None = None) -
         smoke_tmp.cleanup()
 
 
+# PyPI's JSON API shows a fresh upload a little before pip's simple index
+# does, so the install right after an upload can briefly miss the version.
+PYPI_INSTALL_ATTEMPTS = 12
+PYPI_RETRY_SECONDS = 10.0
+
+
 def pypi_smoke(version: str) -> None:
     with tempfile.TemporaryDirectory(prefix="flp-pypi-smoke-") as td:
         root = Path(td)
@@ -291,7 +298,20 @@ def pypi_smoke(version: str) -> None:
         _run([sys.executable, "-m", "venv", str(venv)], cwd=root)
         py = venv / "bin" / "python"
         _run([str(py), "-m", "pip", "install", "--upgrade", "pip"], cwd=root)
-        _run([str(py), "-m", "pip", "install", "--no-cache-dir", f"freellmpool=={version}"], cwd=root)
+        install = [str(py), "-m", "pip", "install", "--no-cache-dir", f"freellmpool=={version}"]
+        for attempt in range(1, PYPI_INSTALL_ATTEMPTS + 1):
+            try:
+                _run(install, cwd=root)
+                break
+            except subprocess.CalledProcessError:
+                if attempt == PYPI_INSTALL_ATTEMPTS:
+                    raise
+                print(
+                    f"freellmpool=={version} is not installable from PyPI yet; "
+                    f"retrying in {PYPI_RETRY_SECONDS:g}s ({attempt}/{PYPI_INSTALL_ATTEMPTS})",
+                    file=sys.stderr,
+                )
+                time.sleep(PYPI_RETRY_SECONDS)
         _smoke_installed(venv, version)
 
 
