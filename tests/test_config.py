@@ -682,6 +682,7 @@ def test_packaged_catalog_adds_solar_mini_free_on_kilo():
     row = kilo.model("upstage/solar-mini-4-5-free")
     assert row is not None
     assert row.enabled and row.auto
+    assert row.context == 524288  # Kilo's listed context_length; oversized prompts skip it
     assert kilo.model("upstage/solar-mini-4-5") is None  # the paid twin stays out
 
 
