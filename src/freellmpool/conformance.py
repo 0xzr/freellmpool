@@ -71,6 +71,18 @@ _MAX_CLASSIFICATION = 64
 _SAFE_CLASSIFICATION = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _MAX_CANARY_FEATURES = len(FEATURES)
 _CANARY_MAX_TOKENS = 16
+# A reasoning model spends output tokens on hidden reasoning before it answers,
+# so 16 leaves it nothing to answer with: gpt-oss replies empty, and Groq turns
+# the forced tool call into 400 tool_use_failed, which reads as "unsupported"
+# and drops the route from tool requests. The tool canary measured about 100
+# tokens on gpt-oss-120b; 512 leaves room while staying far under the
+# 4,096-token floor routed requests get.
+_CANARY_REASONING_MAX_TOKENS = 512
+# Evidence a reasoning model got from a 16-token canary was a false failure, and
+# an `unsupported` row from then keeps the route out of tool requests. Salting a
+# reasoning model's evidence identity retires those rows, and any row an older
+# process still writes, without touching evidence for other models.
+_REASONING_EVIDENCE_SALT = "canary-budget-512"
 _OK_PROMPT = "Reply with exactly OK."
 _JSON_PROMPT = 'Return exactly this JSON object: {"ok":true}'
 _TOOL_PROMPT = "Call record_number exactly once with number 7. Do not answer in text."
@@ -122,6 +134,20 @@ def target_fingerprint(
         base_url = effective_base_url(provider, env)
     value = "\0".join((provider.id, provider.adapter, base_url, model))
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _evidence_fingerprint(
+    provider: Provider, model: str, *, env: dict[str, str] | None = None
+) -> str:
+    """The identity evidence is stored under: the target fingerprint, salted for
+    reasoning models so results from the old 16-token canary are never read."""
+    from .client import _is_thinking
+
+    fingerprint = target_fingerprint(provider, model, env=env)
+    if not _is_thinking(model):
+        return fingerprint
+    salted = f"{fingerprint}\0{_REASONING_EVIDENCE_SALT}"
+    return hashlib.sha256(salted.encode("utf-8")).hexdigest()
 
 
 def _empty_state() -> dict[str, Any]:
@@ -316,7 +342,7 @@ class ConformanceStore:
             state = self._load(for_write=True)
             targets = state["targets"]
             raw = targets.get(key)
-            fingerprint = target_fingerprint(provider, model, env=self.env)
+            fingerprint = _evidence_fingerprint(provider, model, env=self.env)
             if not isinstance(raw, dict) or raw.get("fingerprint") != fingerprint:
                 if key not in targets and len(targets) >= _MAX_TARGETS:
                     oldest = min(
@@ -357,7 +383,7 @@ class ConformanceStore:
         if not isinstance(raw_targets, Mapping):
             return {}
         raw = raw_targets.get(f"{provider.id}/{model}")
-        fingerprint = target_fingerprint(provider, model, env=self.env)
+        fingerprint = _evidence_fingerprint(provider, model, env=self.env)
         if not isinstance(raw, dict) or raw.get("fingerprint") != fingerprint:
             return {}
         return {name: dict(row) for name, row in raw.get("features", {}).items()}
@@ -481,6 +507,13 @@ def classify_canary_exception(exc: Exception) -> str:
     return "transport"
 
 
+def _canary_max_tokens(model: str) -> int:
+    """The output budget a canary sends: small, but enough for a reasoning model."""
+    from .client import _is_thinking
+
+    return _CANARY_REASONING_MAX_TOKENS if _is_thinking(model) else _CANARY_MAX_TOKENS
+
+
 def _normalized_ok(text: str) -> bool:
     return text.strip().rstrip(".").strip().casefold() == "ok"
 
@@ -556,7 +589,8 @@ def run_target_canaries(
     """Run a deterministic, quota-bounded feature matrix for one exact target.
 
     Each selected feature performs at most one provider call with at most 16 output
-    tokens. Inputs are module constants only. Returned rows contain no response,
+    tokens, or 512 for a reasoning model, which spends output tokens on hidden
+    reasoning before it answers. Inputs are module constants only. Returned rows contain no response,
     exception, credential, prompt, repository, or user content. Each answer is
     counted in ``quota`` as a routed request is, even one that fails validation,
     and the matrix stops (leaving the remaining features out of the result) once
@@ -582,6 +616,7 @@ def run_target_canaries(
         # stream; an injected stream callable keeps its own signature.
         stream_fn = stream_fn or functools.partial(client.stream_call, enforce_thinking_floor=False)
     api_key = provider.api_key(env)
+    budget = _canary_max_tokens(model)
     target = None
     if quota is not None:
         from .mode import target_remaining
@@ -607,7 +642,7 @@ def run_target_canaries(
                         [{"role": "user", "content": _OK_PROMPT}],
                         api_key=api_key,
                         env=env,
-                        max_tokens=_CANARY_MAX_TOKENS,
+                        max_tokens=budget,
                         temperature=0.0,
                         timeout=bounded_timeout,
                     )
@@ -640,7 +675,7 @@ def run_target_canaries(
                     translated = request_to_chat(
                         {
                             "model": model,
-                            "max_tokens": _CANARY_MAX_TOKENS,
+                            "max_tokens": budget,
                             "messages": [{"role": "user", "content": _OK_PROMPT}],
                         }
                     )
@@ -676,7 +711,7 @@ def run_target_canaries(
                     messages,
                     api_key=api_key,
                     env=env,
-                    max_tokens=_CANARY_MAX_TOKENS,
+                    max_tokens=budget,
                     temperature=0.0,
                     timeout=bounded_timeout,
                     enforce_thinking_floor=False,
