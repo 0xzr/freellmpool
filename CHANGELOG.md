@@ -16,7 +16,8 @@ All notable changes to this project are documented here. The format is based on
   by @ujjwalD16 while re-testing #155 (#158).
 - The release check `check_release_ready.py --check-pypi` waits up to two
   minutes for PyPI's install index to list a fresh upload, instead of failing
-  in the short window after the upload appears in PyPI's JSON API.
+  in the short window after the upload appears in PyPI's JSON API. It then
+  installs once, with a timeout, so a real install failure shows at once.
 
 ## [0.14.0] — 2026-12-15
 

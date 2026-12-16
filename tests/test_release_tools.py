@@ -272,7 +272,7 @@ def test_wheel_smoke_checks_the_installed_wheel_not_the_checkout(tmp_path, monke
     dist = tmp_path / "dist"
     calls: list[tuple[list[str], Path, dict[str, str]]] = []
 
-    def fake_run(cmd, *, cwd, check, env=None):
+    def fake_run(cmd, *, cwd, check, env=None, timeout=None):
         calls.append((cmd, Path(cwd), dict(os.environ if env is None else env)))
         if "--outdir" in cmd:
             (dist / "freellmpool-9.9.9-py3-none-any.whl").write_bytes(b"")
@@ -293,39 +293,63 @@ def test_wheel_smoke_checks_the_installed_wheel_not_the_checkout(tmp_path, monke
         assert not cwd.resolve().is_relative_to(root.resolve())
 
 
-def _scripted_pypi_smoke(monkeypatch, release_ready, install_failures: int):
-    """Run pypi_smoke with ``install_failures`` failed installs before success."""
-    installs: list[list[str]] = []
+
+def _scripted_pypi_smoke(monkeypatch, release_ready, *, missing_checks: int, install_fails=False):
+    """Run pypi_smoke with the index missing the version for ``missing_checks`` checks."""
+    checks: list[str] = []
+    installs: list[tuple[list[str], float | None]] = []
     sleeps: list[float] = []
 
-    def fake_run(command, *, cwd):
+    def fake_lists(version):
+        checks.append(version)
+        if len(checks) == 1 and missing_checks:
+            raise OSError("temporary network error")  # counts as "not listed yet"
+        return len(checks) > missing_checks
+
+    def fake_run(command, *, cwd, timeout=None):
         if "freellmpool==0.14.0" in command:
-            installs.append(command)
-            if len(installs) <= install_failures:
+            installs.append((command, timeout))
+            if install_fails:
                 raise subprocess.CalledProcessError(1, command)
 
+    monkeypatch.setattr(release_ready, "_simple_index_lists", fake_lists)
     monkeypatch.setattr(release_ready, "_run", fake_run)
     monkeypatch.setattr(release_ready, "_smoke_installed", lambda venv, version: None)
     monkeypatch.setattr(release_ready.time, "sleep", sleeps.append)
-    return installs, sleeps
+    return checks, installs, sleeps
 
 
 def test_pypi_smoke_waits_for_the_simple_index_to_list_a_fresh_upload(monkeypatch):
     release_ready = _load_script("check_release_ready")
-    installs, sleeps = _scripted_pypi_smoke(monkeypatch, release_ready, install_failures=2)
+    checks, installs, sleeps = _scripted_pypi_smoke(monkeypatch, release_ready, missing_checks=2)
 
     release_ready.pypi_smoke("0.14.0")
 
-    assert len(installs) == 3
+    assert checks == ["0.14.0"] * 3
     assert sleeps == [release_ready.PYPI_RETRY_SECONDS] * 2
+    assert [timeout for _, timeout in installs] == [release_ready.PYPI_INSTALL_TIMEOUT_SECONDS]
 
 
-def test_pypi_smoke_gives_up_after_its_last_attempt(monkeypatch):
+def test_pypi_smoke_reports_an_install_failure_at_once(monkeypatch):
     release_ready = _load_script("check_release_ready")
-    installs, sleeps = _scripted_pypi_smoke(monkeypatch, release_ready, install_failures=99)
+    _, installs, sleeps = _scripted_pypi_smoke(
+        monkeypatch, release_ready, missing_checks=0, install_fails=True
+    )
 
     with pytest.raises(subprocess.CalledProcessError):
         release_ready.pypi_smoke("0.14.0")
 
-    assert len(installs) == release_ready.PYPI_INSTALL_ATTEMPTS
-    assert len(sleeps) == release_ready.PYPI_INSTALL_ATTEMPTS - 1
+    assert len(installs) == 1
+    assert sleeps == []
+
+
+def test_pypi_smoke_gives_up_when_the_index_never_lists_the_version(monkeypatch):
+    release_ready = _load_script("check_release_ready")
+    checks, installs, sleeps = _scripted_pypi_smoke(monkeypatch, release_ready, missing_checks=99)
+
+    with pytest.raises(RuntimeError, match="still missing"):
+        release_ready.pypi_smoke("0.14.0")
+
+    assert len(checks) == release_ready.PYPI_INDEX_ATTEMPTS
+    assert len(sleeps) == release_ready.PYPI_INDEX_ATTEMPTS - 1
+    assert installs == []

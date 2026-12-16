@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import urllib.request
 from pathlib import Path
 
 _SRC = Path(__file__).resolve().parent.parent / "src"
@@ -178,11 +179,11 @@ def _public_command_errors(root: Path) -> list[str]:
     return []
 
 
-def _run(cmd: list[str], *, cwd: Path) -> None:
+def _run(cmd: list[str], *, cwd: Path, timeout: float | None = None) -> None:
     # Artifact checks must exercise what they built or installed, never the
     # checkout that a caller's ``PYTHONPATH=src`` points at.
     env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
-    subprocess.run(cmd, cwd=cwd, check=True, env=env)
+    subprocess.run(cmd, cwd=cwd, check=True, env=env, timeout=timeout)
 
 
 def _smoke_installed(venv: Path, version: str) -> None:
@@ -285,33 +286,58 @@ def build_and_smoke(root: Path, *, version: str, dist_dir: Path | None = None) -
         smoke_tmp.cleanup()
 
 
-# PyPI's JSON API shows a fresh upload a little before pip's simple index
-# does, so the install right after an upload can briefly miss the version.
-PYPI_INSTALL_ATTEMPTS = 12
+# PyPI's JSON API shows a fresh upload a little before the simple index that
+# pip reads does, so the smoke first waits for the simple index to list it.
+PYPI_INDEX_ATTEMPTS = 12
 PYPI_RETRY_SECONDS = 10.0
+PYPI_INSTALL_TIMEOUT_SECONDS = 600.0
+PYPI_SIMPLE_URL = "https://pypi.org/simple/freellmpool/"
+
+
+def _simple_index_lists(version: str) -> bool:
+    request = urllib.request.Request(
+        PYPI_SIMPLE_URL,
+        headers={"Accept": "application/vnd.pypi.simple.v1+json", "Cache-Control": "max-age=0"},
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return version in json.load(response).get("versions", [])
+
+
+def wait_for_simple_index(version: str) -> None:
+    """Wait until pip's simple index lists ``version``; network errors count as not yet."""
+    for attempt in range(1, PYPI_INDEX_ATTEMPTS + 1):
+        try:
+            if _simple_index_lists(version):
+                return
+        except (OSError, ValueError):
+            pass
+        if attempt < PYPI_INDEX_ATTEMPTS:
+            print(
+                f"freellmpool {version} is not on PyPI's simple index yet; "
+                f"checking again in {PYPI_RETRY_SECONDS:g}s ({attempt}/{PYPI_INDEX_ATTEMPTS})",
+                file=sys.stderr,
+            )
+            time.sleep(PYPI_RETRY_SECONDS)
+    raise RuntimeError(
+        f"freellmpool {version} is still missing from {PYPI_SIMPLE_URL} "
+        f"after {PYPI_INDEX_ATTEMPTS} checks"
+    )
 
 
 def pypi_smoke(version: str) -> None:
+    wait_for_simple_index(version)
     with tempfile.TemporaryDirectory(prefix="flp-pypi-smoke-") as td:
         root = Path(td)
         venv = root / "venv"
         _run([sys.executable, "-m", "venv", str(venv)], cwd=root)
         py = venv / "bin" / "python"
         _run([str(py), "-m", "pip", "install", "--upgrade", "pip"], cwd=root)
-        install = [str(py), "-m", "pip", "install", "--no-cache-dir", f"freellmpool=={version}"]
-        for attempt in range(1, PYPI_INSTALL_ATTEMPTS + 1):
-            try:
-                _run(install, cwd=root)
-                break
-            except subprocess.CalledProcessError:
-                if attempt == PYPI_INSTALL_ATTEMPTS:
-                    raise
-                print(
-                    f"freellmpool=={version} is not installable from PyPI yet; "
-                    f"retrying in {PYPI_RETRY_SECONDS:g}s ({attempt}/{PYPI_INSTALL_ATTEMPTS})",
-                    file=sys.stderr,
-                )
-                time.sleep(PYPI_RETRY_SECONDS)
+        # One install: once the index lists the version, any failure is real.
+        _run(
+            [str(py), "-m", "pip", "install", "--no-cache-dir", f"freellmpool=={version}"],
+            cwd=root,
+            timeout=PYPI_INSTALL_TIMEOUT_SECONDS,
+        )
         _smoke_installed(venv, version)
 
 
