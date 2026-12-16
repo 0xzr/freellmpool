@@ -31,7 +31,7 @@ def test_release_ready_metadata_is_clean():
     # The exact provider count is a release-copy tripwire: adding/removing a provider
     # should force a deliberate README/docs/server metadata update.
     assert counts.providers == 24
-    assert counts.enabled_chat_models == 119
+    assert counts.enabled_chat_models == 117
     assert counts.cataloged_chat_models == 467
     assert release_ready.metadata_errors(ROOT) == []
 

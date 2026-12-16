@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+- `meta/muse-ember-1.1:free` is disabled on Kilo and OpenRouter. Both answered
+  404 in two passes on 2026-12-16 (Kilo: "does not exist"; OpenRouter:
+  "unavailable for free", only the paid slug is left), and both free listings
+  dropped it. The catalog now has 117 enabled chat routes (132 capability
+  routes).
+
 ### Fixed
 - The release check `check_release_ready.py --check-pypi` no longer fails
   right after an upload when pip is served an older index page. Waiting for

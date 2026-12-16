@@ -69,10 +69,10 @@ def test_demo_assets_are_well_formed_and_current():
     assert "TOKENMAXXING" in demo
     assert "--animation-duration: 8500ms" in demo
     assert "installed from current checkout" in demo.lower()
-    assert "24 cataloged providers, 119 enabled chat routes" in demo
+    assert "24 cataloged providers, 117 enabled chat routes" in demo
     assert "current checkout catalog" in demo.lower()
     assert "keyless start when available" in demo
-    assert "119" in results
+    assert "117" in results
     assert "467 cataloged" in results
     assert "cataloged providers" in results
     assert "$0" in results
