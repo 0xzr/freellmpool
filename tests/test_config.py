@@ -233,7 +233,8 @@ def test_packaged_catalog_lists_only_vaaya_free_routes():
 
     assert vaaya.base_url == "https://vaaya.ai/api/llm/v1"
     assert vaaya.key_env == "VAAYA_API_KEY"
-    assert vaaya.rpd == 100
+    assert vaaya.rpd == 0
+    assert all(model.rpd == 0 for model in vaaya.models)
     assert [model.name for model in vaaya.models if model.enabled and model.auto] == [
         "openai/gpt-oss-120b:free",
         "deepseek/deepseek-v4-flash:free",

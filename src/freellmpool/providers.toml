@@ -548,8 +548,9 @@ models = [
 # needs a GitHub account at least 90 days old, one allowance per GitHub account. The
 # same key also reaches paid models, so only `:free` ids are cataloged; `vaaya/free`
 # is an alias of gpt-oss-120b and is left out so failover never retries one backend
-# twice. rpd is a request hint for a token cap: 100 assumes about 2,000 tokens a
-# request, so long agent prompts can reach Vaaya's own limit first. All four returned
+# twice. RPD stays 0, as for Requesty: the cap counts tokens, not requests, so no
+# request count fits both short and long prompts, and Whisper has its own separate
+# allowance. Vaaya's own limit reply cools the provider down. All four returned
 # non-empty keyed completions, streamed replies and tool calls on 2026-12-16.
 [[provider]]
 id = "vaaya"
@@ -557,12 +558,11 @@ label = "Vaaya (free models)"
 adapter = "openai"
 base_url = "https://vaaya.ai/api/llm/v1"
 key_env = "VAAYA_API_KEY"
-rpd = 100
 models = [
-    { name = "openai/gpt-oss-120b:free", rpd = 100, context = 131072 },
-    { name = "deepseek/deepseek-v4-flash:free", rpd = 100, context = 1048576 },
-    { name = "google/gemma-4-26b-a4b-it:free", rpd = 100, context = 262144 },
-    { name = "openai/gpt-oss-20b:free", rpd = 100, context = 131072 },
+    { name = "openai/gpt-oss-120b:free", rpd = 0, context = 131072 },
+    { name = "deepseek/deepseek-v4-flash:free", rpd = 0, context = 1048576 },
+    { name = "google/gemma-4-26b-a4b-it:free", rpd = 0, context = 262144 },
+    { name = "openai/gpt-oss-20b:free", rpd = 0, context = 131072 },
 ]
 
 [[provider]]
