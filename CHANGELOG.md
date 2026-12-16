@@ -7,10 +7,11 @@ All notable changes to this project are documented here. The format is based on
 ## [Unreleased]
 
 ### Changed
-- A test now keeps the documented GitHub About description, its
-  `gh repo edit --description` command, and the PyPI summary on one string. The
-  live About text had stayed on 0.12-era counts (22 providers, 178 routes) while
-  the docs said the refresh was applied; it now matches the docs again.
+- The release checklist now applies the documented GitHub About description,
+  and a test keeps that description, its `gh repo edit --description` command,
+  and the PyPI summary on one string. The live About text had stayed on 0.12-era
+  counts (22 providers, 178 routes) while the docs said the refresh was applied;
+  it now matches the docs again.
 
 ### Added
 - `z-ai/glm-5.3:free` on Kilo and OpenRouter joins automatic routing. On

@@ -70,17 +70,28 @@ def test_github_discovery_description_stays_within_about_limit():
 
 
 def test_about_description_command_and_package_summary_agree():
-    """The release publish step applies the documented `gh repo edit --description`
+    """The release checklist applies the documented `gh repo edit --description`
     line, so it must carry the same text as the quoted About description and the
     PyPI summary; the live About text once sat on 0.12 counts for months."""
     doc = (ROOT / "docs/GITHUB_DISCOVERY.md").read_text(encoding="utf-8")
+    checklist = (ROOT / "docs/RELEASE_CHECKLIST.md").read_text(encoding="utf-8")
     quoted = re.search(r"Current About description \(\d+ chars\):\n\n> (.+)", doc)
-    commands = re.findall(r'^  --description "(.+)"$', doc, flags=re.MULTILINE)
+    # The option must be the continuation line of the gh repo edit command itself.
+    commands = re.findall(
+        r'^gh repo edit 0xzr/freellmpool \\\n  --description "(.+)"$',
+        doc,
+        flags=re.MULTILINE,
+    )
+    detached = re.findall(r'^  --description "(.+)"$', doc, flags=re.MULTILINE)
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
     assert quoted is not None
     assert commands == [quoted.group(1)]
+    assert detached == commands  # no second, unattached --description line
     assert pyproject["project"]["description"] == quoted.group(1)
+    # The release checklist reads that exact line and applies it to GitHub.
+    assert "docs/GITHUB_DISCOVERY.md" in checklist
+    assert '"$release_gh" repo edit 0xzr/freellmpool --description "$about"' in checklist
 
 
 def test_github_discovery_includes_operator_only_actions():

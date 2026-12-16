@@ -392,6 +392,19 @@ normalized equality with the official registry. If the bundled
 same immutable release source SHA only after its required root dependency is on PyPI, then require its digest
 and fresh-install verification jobs to pass.
 
+Apply the GitHub About description documented in `docs/GITHUB_DISCOVERY.md`, so
+the repository page carries the same counts as the docs and the PyPI summary:
+
+```bash
+set -euo pipefail
+about=$(sed -n 's/^  --description "\(.*\)"$/\1/p' docs/GITHUB_DISCOVERY.md)
+test -n "$about"
+test "${#about}" -le 120
+"$release_gh" repo edit 0xzr/freellmpool --description "$about"
+test "$("$release_gh" repo view 0xzr/freellmpool --json description \
+  --jq .description)" = "$about"
+```
+
 Finally, verify the immutable tag and GitHub release, PyPI wheel/sdist digests,
 MCP registry record, plugin package (when published), versioned and `latest`
 GHCR images, provenance attestations, and the deployed Pages URLs. Close or
