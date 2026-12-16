@@ -6,19 +6,24 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+- `z-ai/glm-5.3:free` on Kilo and OpenRouter joins automatic routing. On
+  2026-12-15 both answered 429 "Provider returned error"; on 2026-12-16 each
+  returned three sequential non-empty completions (slowest 2.1 s on Kilo, 2.6 s
+  on OpenRouter).
+- `upstage/solar-mini-4-5-free` (Solar Mini 4.5, 34B MoE with 3B active, 524K
+  context) on keyless Kilo joins automatic routing. The weekly catalog sentinel
+  flagged it in #172; Kilo lists it at $0, and it returned three sequential
+  non-empty completions on 2026-12-16 (slowest 0.9 s). The paid
+  `upstage/solar-mini-4-5` twin is not cataloged. The catalog now has 120
+  enabled chat routes (135 capability routes).
+
 ### Changed
 - The release checklist now applies the documented GitHub About description,
   and a test keeps that description, its `gh repo edit --description` command,
   and the PyPI summary on one string. The live About text had stayed on 0.12-era
   counts (22 providers, 178 routes) while the docs said the refresh was applied;
   it now matches the docs again.
-
-### Added
-- `z-ai/glm-5.3:free` on Kilo and OpenRouter joins automatic routing. On
-  2026-12-15 both answered 429 "Provider returned error"; on 2026-12-16 each
-  returned three sequential non-empty completions (slowest 2.1 s on Kilo, 2.6 s
-  on OpenRouter). The catalog now has 119 enabled chat routes (134 capability
-  routes).
 
 ### Fixed
 - The strict type check passes again under mypy 2.5.0, released on 2026-12-16,

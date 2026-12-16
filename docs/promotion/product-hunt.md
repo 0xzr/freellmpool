@@ -32,7 +32,7 @@ freellmpool makes those tiers usable from one local interface:
 - provider failover and local quota tracking
 - keyless start when default keyless routes are available
 
-Current catalog: 24 cataloged providers, 119 enabled chat routes, and 469 cataloged chat
+Current catalog: 24 cataloged providers, 120 enabled chat routes, and 470 cataloged chat
 models.
 
 This is not meant to replace paid frontier models or bypass provider limits. It

@@ -676,6 +676,16 @@ def test_packaged_catalog_adds_glm_5_3_free_after_three_clean_canaries():
         assert row.enabled and row.auto, provider_id
 
 
+def test_packaged_catalog_adds_solar_mini_free_on_kilo():
+    """Kilo lists the free Solar Mini 4.5 at $0; three sequential keyless answers on 2026-12-16."""
+    kilo = {p.id: p for p in load_catalog()}["kilo"]
+    row = kilo.model("upstage/solar-mini-4-5-free")
+    assert row is not None
+    assert row.enabled and row.auto
+    assert row.context == 524288  # Kilo's listed context_length; oversized prompts skip it
+    assert kilo.model("upstage/solar-mini-4-5") is None  # the paid twin stays out
+
+
 def test_packaged_catalog_reflects_december_15_local_refresh():
     """Dispositions from docs/MODEL_ACTIVITY_AUDIT_2026-12-15.md."""
     providers = {provider.id: provider for provider in load_catalog()}
