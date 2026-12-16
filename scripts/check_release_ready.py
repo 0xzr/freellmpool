@@ -339,7 +339,9 @@ def _pip_install(
 ) -> subprocess.CompletedProcess[str]:
     env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
     try:
-        return subprocess.run(
+        # cmd is a fixed argument list run without a shell (venv python, pip,
+        # freellmpool==<the project's own version>).
+        return subprocess.run(  # nosemgrep
             cmd, cwd=cwd, env=env, timeout=timeout, capture_output=True, text=True
         )
     except subprocess.TimeoutExpired as exc:
