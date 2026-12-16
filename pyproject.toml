@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "freellmpool"
-version = "0.14.1"
+version = "0.14.2"
 description = "Free LLM gateway: 24 LLM providers, 119 enabled chat routes, 467 cataloged chat models; keyless start when available."
 readme = "README.md"
 license = "MIT"
