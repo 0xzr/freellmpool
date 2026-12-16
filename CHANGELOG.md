@@ -19,6 +19,9 @@ All notable changes to this project are documented here. The format is based on
   enabled chat routes (135 capability routes).
 
 ### Fixed
+- The strict type check passes again under mypy 2.5.0, released on 2026-12-16,
+  which asked for an explicit type on the Responses stream's `created` event
+  body. CI installs the newest mypy, so every pull request failed it.
 - GLM-5 family models (`glm-5`, `glm-5.2`, `glm-5.3` and their gateway
   spellings) now get the client's reasoning-token floor, like GLM-4.7. They
   reason before answering, so a small `max_tokens` (24 in the probe) came back

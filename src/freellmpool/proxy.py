@@ -3074,7 +3074,7 @@ def _responses_sse_events(reply: Any, *, parallel_tool_calls: bool = True) -> It
         sequence_number += 1
         return f"event: {name}\ndata: {json.dumps(payload)}\n\n"
 
-    created = {
+    created: dict[str, Any] = {
         **obj,
         "status": "in_progress",
         "completed_at": None,
