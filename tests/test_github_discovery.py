@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import struct
+import tomllib
 import xml.dom.minidom
 from pathlib import Path
 
@@ -66,6 +67,20 @@ def test_github_discovery_description_stays_within_about_limit():
     assert "24 LLM providers" in description
     assert "119 enabled chat routes" in description
     assert "469 cataloged chat models" in description
+
+
+def test_about_description_command_and_package_summary_agree():
+    """The release publish step applies the documented `gh repo edit --description`
+    line, so it must carry the same text as the quoted About description and the
+    PyPI summary; the live About text once sat on 0.12 counts for months."""
+    doc = (ROOT / "docs/GITHUB_DISCOVERY.md").read_text(encoding="utf-8")
+    quoted = re.search(r"Current About description \(\d+ chars\):\n\n> (.+)", doc)
+    commands = re.findall(r'^  --description "(.+)"$', doc, flags=re.MULTILINE)
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+
+    assert quoted is not None
+    assert commands == [quoted.group(1)]
+    assert pyproject["project"]["description"] == quoted.group(1)
 
 
 def test_github_discovery_includes_operator_only_actions():
