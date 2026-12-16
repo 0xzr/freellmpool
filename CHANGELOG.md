@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+- `z-ai/glm-5.3:free` on Kilo and OpenRouter joins automatic routing. On
+  2026-12-15 both answered 429 "Provider returned error"; on 2026-12-16 each
+  returned three sequential non-empty completions (slowest 2.1 s on Kilo, 2.6 s
+  on OpenRouter). The catalog now has 119 enabled chat routes (134 capability
+  routes).
+
+### Fixed
+- GLM-5 family models (`glm-5`, `glm-5.2`, `glm-5.3` and their gateway
+  spellings) now get the client's reasoning-token floor, like GLM-4.7. They
+  reason before answering, so a small `max_tokens` (24 in the probe) came back
+  with no content and the request failed over.
+
 ## [0.14.3] — 2026-12-16
 
 A request no longer waits out one provider's Retry-After while another can

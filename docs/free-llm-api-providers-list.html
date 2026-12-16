@@ -42,12 +42,12 @@ routes remain visible for explicit decisions but are not all automatic free capa
 <tr data-provider="pollinations"><td>Pollinations</td><td>No (keyless)</td><td class=num>0</td><td>Legacy anonymous endpoint returned 400 for every selector on 2026-12-15; routes disabled</td></tr>
 <tr data-provider="ovh"><td>OVHcloud AI Endpoints</td><td>No (keyless)</td><td class=num>14</td><td>Anonymous tier (chat + embeddings + Whisper)</td></tr>
 <tr data-provider="llm7"><td>LLM7</td><td>Optional</td><td class=num>3</td><td>~60/hour without a token</td></tr>
-<tr data-provider="kilo"><td>Kilo Gateway</td><td>No (keyless)</td><td class=num>7</td><td>Anonymous; ~200 req/hour per IP</td></tr>
+<tr data-provider="kilo"><td>Kilo Gateway</td><td>No (keyless)</td><td class=num>8</td><td>Anonymous; ~200 req/hour per IP</td></tr>
 <tr data-provider="opencode"><td>OpenCode Zen</td><td>No (keyless)</td><td class=num>0</td><td>Free chat models require OpenCode (429 elsewhere); routes disabled</td></tr>
 <tr data-provider="groq"><td>Groq</td><td>Yes (free)</td><td class=num>5</td><td>Model-specific free-plan limits</td></tr>
 <tr data-provider="cerebras"><td>Cerebras</td><td>Yes (trial)</td><td class=num>1</td><td>Finite $5 trial; documented routes are explicit pins, not automatic capacity</td></tr>
 <tr data-provider="gemini"><td>Google Gemini</td><td>Yes (free)</td><td class=num>0</td><td>Free-tier models listed in AI Studio docs; routes disabled until probed</td></tr>
-<tr data-provider="openrouter"><td>OpenRouter</td><td>Yes (free)</td><td class=num>9</td><td>20 requests/min; 50/day, or 1,000/day after $10 of credit</td></tr>
+<tr data-provider="openrouter"><td>OpenRouter</td><td>Yes (free)</td><td class=num>10</td><td>20 requests/min; 50/day, or 1,000/day after $10 of credit</td></tr>
 <tr data-provider="requesty"><td>Requesty</td><td>Yes (free)</td><td class=num>5</td><td>200 requests/day per account on zero-priced models; no card</td></tr>
 <tr data-provider="vaaya"><td>Vaaya</td><td>Yes (free)</td><td class=num>5</td><td>200K tokens/day and 30 requests/min per account on <code>:free</code> models, plus 30 min/day of Whisper; GitHub account 90+ days old; no card</td></tr>
 <tr data-provider="nvidia"><td>NVIDIA NIM</td><td>Yes (free)</td><td class=num>5</td><td>Account credits and model-specific rate limits</td></tr>
@@ -65,7 +65,7 @@ routes remain visible for explicit decisions but are not all automatic free capa
 <tr data-provider="siliconflow"><td>SiliconFlow</td><td>Yes (free)</td><td class=num>1</td><td>Fixed free-model limits; identity verification required</td></tr>
 </table>
 <p class="tag">* Enabled routes across chat, embeddings, and transcription in freellmpool's catalog
-(132 capability routes in total; 117 are chat routes); varies as tiers change.
+(134 capability routes in total; 119 are chat routes); varies as tiers change.
 ** Access signals are approximate and change without notice — always check the provider's current
 docs. freellmpool tracks your real per-day usage as you go.</p>
 

@@ -667,6 +667,15 @@ def test_packaged_catalog_disables_muse_ember_free_after_repeat_404s():
         assert not row.enabled, provider_id
 
 
+def test_packaged_catalog_adds_glm_5_3_free_after_three_clean_canaries():
+    """Kilo and OpenRouter returned three sequential non-empty GLM-5.3 free answers on 2026-12-16."""
+    providers = {p.id: p for p in load_catalog()}
+    for provider_id in ("kilo", "openrouter"):
+        row = providers[provider_id].model("z-ai/glm-5.3:free")
+        assert row is not None, provider_id
+        assert row.enabled and row.auto, provider_id
+
+
 def test_packaged_catalog_reflects_december_15_local_refresh():
     """Dispositions from docs/MODEL_ACTIVITY_AUDIT_2026-12-15.md."""
     providers = {provider.id: provider for provider in load_catalog()}
