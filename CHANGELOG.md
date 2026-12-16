@@ -17,6 +17,14 @@ All notable changes to this project are documented here. The format is based on
   the SVG description, so they now also check the visible metrics.
 
 ### Fixed
+- A request no longer sleeps on one provider's Retry-After while another
+  provider's model is ready. When every first-choice route failed, the router
+  waited out the earliest 429 (LLM7's free tier asks for 25 to 60 seconds)
+  before trying a second model on a provider that had not rate-limited the
+  request. A cold keyless `freellmpool ask` took 26 to 61 seconds and could
+  hit the 25-second quickstart limit in CI; it now answers in about 3 seconds.
+  A second model on the provider that sent the 429, or on one already cooling
+  down or backed off, still waits for the retry.
 - The release check `check_release_ready.py --check-pypi` no longer fails
   right after an upload when pip is served an older index page. Waiting for
   the simple index was not enough: on 0.14.1 and 0.14.2 the index already

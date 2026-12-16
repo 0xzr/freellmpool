@@ -434,6 +434,57 @@ def test_async_unpinned_chat_tries_distinct_provider_before_retry(
     assert RouteHealthStore(path=tmp_path / "health.json").state("alpha/shared").failures == 1
 
 
+def test_async_ready_second_model_runs_before_waiting_on_retry_after(quota, monkeypatch):
+    calls: list[str] = []
+
+    class Client:
+        def stream(self, method, url, **kwargs):
+            provider = "alpha" if "alpha.test" in url else "beta"
+            calls.append(provider)
+            if provider == "alpha":
+                return _AsyncCM(
+                    _AsyncResp([b'{"error":"slow"}'], status=429, headers={"Retry-After": "25"})
+                )
+            if calls.count("beta") == 1:
+                return _AsyncCM(_AsyncResp([b'{"error":"down"}'], status=503))
+            return _AsyncCM(_AsyncResp([b'{"choices":[{"message":{"content":"ok"}}]}']))
+
+    def retry_delay(remaining, attempt, deadline, clock):
+        calls.append("wait")
+        return 0.0
+
+    providers = [
+        Provider(
+            id="alpha",
+            label="ALPHA",
+            adapter="openai",
+            base_url="https://alpha.test/v1",
+            auth="none",
+            models=(Model("shared"),),
+        ),
+        Provider(
+            id="beta",
+            label="BETA",
+            adapter="openai",
+            base_url="https://beta.test/v1",
+            auth="none",
+            models=(Model("shared"), Model("spare")),
+        ),
+    ]
+    pool = AsyncPool(Pool(providers, quota=quota, env={}))
+
+    async def client_obj():
+        return Client()
+
+    pool._client_obj = client_obj
+    monkeypatch.setattr(sync_client, "_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(sync_client, "_retry_delay_seconds", retry_delay)
+
+    reply = asyncio.run(pool.achat([{"role": "user", "content": "hi"}]))
+    assert reply.provider_id == "beta"
+    assert calls == ["alpha", "beta", "beta"]
+
+
 def test_async_unpinned_chat_retries_original_after_alternatives(
     quota, tmp_path, monkeypatch
 ):
