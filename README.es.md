@@ -25,12 +25,13 @@ comparaciones.
 
 ## Estado de versión y distribución
 
-- **Última versión: 0.14.2.** La versión de GitHub y el paquete de PyPI son
-  0.14.2, que añade el proveedor Vaaya (cuatro modelos de chat gratis y
-  transcripción Whisper gratis) y evita que `conformance run` marque como
-  fallidos los modelos de razonamiento. 0.14.1 corrigió `NO_PROXY`, los
-  archivos de configuración con BOM UTF-8 y los ID repetidos del proxy. Se
-  instala con `pip install freellmpool` e incluye el plugin de Claude Code, los plugins de OpenCode v2, el
+- **Última versión: 0.14.3.** La versión de GitHub y el paquete de PyPI son
+  0.14.3, una versión de correcciones sobre 0.14.2: una petición ya no espera
+  el Retry-After de un proveedor mientras otro puede responder (la primera
+  `freellmpool ask` sin clave baja de hasta un minuto a unos 3 segundos) y se
+  desactivan las rutas gratis retiradas de Muse Ember. 0.14.2 añadió el
+  proveedor Vaaya (cuatro modelos de chat gratis y transcripción Whisper
+  gratis). Se instala con `pip install freellmpool` e incluye el plugin de Claude Code, los plugins de OpenCode v2, el
   proveedor Requesty, la protección del proxy sin clave frente a sitios web,
   el confinamiento de rutas de las recetas MCP y la actualización del catálogo
   del 2026-12-15.

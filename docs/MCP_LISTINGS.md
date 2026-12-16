@@ -1,6 +1,6 @@
 # MCP Registry Listing Status
 
-Updated on 2026-12-16 for the local `freellmpool 0.14.2` manifest. The official
+Updated on 2026-12-16 for the local `freellmpool 0.14.3` manifest. The official
 MCP Registry has an active published entry and the MCP.so submission is complete;
 the live active/latest endpoint below is authoritative for the version whose
 publication has finished. Smithery, Glama, and PulseMCP still need account/web
@@ -12,7 +12,7 @@ UI actions.
 
 - Schema: `https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json`
 - Name: `io.github.0xzr/freellmpool`
-- Version: `0.14.2`
+- Version: `0.14.3`
 - Repository: `https://github.com/0xzr/freellmpool`
 - Package: PyPI `freellmpool`, runtime hint `uvx`
 - Transport: stdio

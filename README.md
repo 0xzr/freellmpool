@@ -23,11 +23,13 @@ enabled keyless route is available.
 
 ## Release and distribution status
 
-- **Latest release: 0.14.2.** The GitHub release and PyPI package are both
-  0.14.2, which adds the Vaaya provider (four free chat models and free Whisper
-  transcription) and stops `conformance run` from failing reasoning models.
-  0.14.1 fixed `NO_PROXY` parsing, UTF-8 BOM config files and duplicate proxy
-  reply IDs. `pip install freellmpool` and
+- **Latest release: 0.14.3.** The GitHub release and PyPI package are both
+  0.14.3, a bug-fix release on 0.14.2: a request no longer waits out one
+  provider's Retry-After while another provider can answer (a first keyless
+  `freellmpool ask` drops from up to a minute to about 3 seconds), and the
+  retired free Muse Ember routes are disabled. 0.14.2 added the Vaaya provider
+  (four free chat models and free Whisper transcription) and fixed protocol
+  canaries for reasoning models. `pip install freellmpool` and
   `uvx freellmpool` install the Claude Code plugin, the OpenCode v2 plugins,
   the Vaaya and Requesty providers, the keyless proxy's browser guard, MCP recipe path
   confinement, and the 2026-12-15 catalog refresh.
@@ -247,7 +249,7 @@ docker volume create freellmpool-data
 docker run --rm -p 127.0.0.1:8080:8080 \
   --volume freellmpool-data:/home/freellmpool/.config/freellmpool \
   --env GROQ_API_KEY \
-  ghcr.io/0xzr/freellmpool:0.14.2
+  ghcr.io/0xzr/freellmpool:0.14.3
 ```
 
 Omit `--env GROQ_API_KEY` if you want a credential-free start; the proxy can

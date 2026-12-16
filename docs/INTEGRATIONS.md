@@ -17,9 +17,9 @@ model setting untouched — just set the base URL and any API key.
 
 ## Release status
 
-Latest release: 0.14.2, which adds the Vaaya provider and fixes canaries for
-reasoning models (0.14.1 fixed `NO_PROXY` parsing, UTF-8 BOM config files and
-unique proxy reply IDs). GitHub and PyPI both provide the
+Latest release: 0.14.3, a bug-fix release on 0.14.2 (no Retry-After wait while
+another provider can answer; retired free Muse Ember routes disabled). 0.14.2
+added the Vaaya provider. GitHub and PyPI both provide the
 Claude Code plugin,
 the OpenCode v2 plugins, the Hermes profile, the readiness/provider operations
 APIs, `spread` routing, and the 2026-12-15 provider refresh. Install it with

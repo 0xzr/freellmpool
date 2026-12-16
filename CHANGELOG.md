@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.14.3] — 2026-12-16
+
+A request no longer waits out one provider's Retry-After while another can
+answer, and the retired free Muse Ember routes are disabled.
+
 ### Changed
 - `meta/muse-ember-1.1:free` is disabled on Kilo and OpenRouter. Both answered
   404 in two passes on 2026-12-16 (Kilo: "does not exist"; OpenRouter:
