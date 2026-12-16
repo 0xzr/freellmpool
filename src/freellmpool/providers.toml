@@ -194,7 +194,10 @@ models = [
     { name = "CohereLabs/c4ai-command-a-03-2025", rpd = 0 },
     { name = "CohereLabs/aya-vision-32b", rpd = 0, enabled = false },
     { name = "CohereLabs/aya-expanse-32b", rpd = 0, enabled = false },
-    { name = "CohereLabs/c4ai-command-r-08-2024", rpd = 0 },
+    # 2026-12-16: 400 "not supported by any provider" in three passes (Command-A,
+    # the control, returned the account's 402), gone from the router listing, and
+    # no inference provider in the Hub mapping. Cohere's own route is unaffected.
+    { name = "CohereLabs/c4ai-command-r-08-2024", rpd = 0, enabled = false },
     { name = "CohereLabs/command-a-vision-07-2025", rpd = 0, enabled = false },
     { name = "CohereLabs/command-a-reasoning-08-2025", rpd = 0, enabled = false },
     { name = "MiniMaxAI/MiniMax-M2.7", rpd = 0 },
