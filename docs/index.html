@@ -67,11 +67,11 @@ freellmpool ask "Explain the CAP theorem in one sentence."   # keyless when rout
 MIT license
 </p>
 
-<div class="note"><strong>Release status.</strong> Latest release: 0.14.3, available from both
-GitHub and PyPI. A request no longer waits out one provider's Retry-After while another provider can
-answer (a first keyless ask drops from up to a minute to about 3 seconds), and the retired free Muse
-Ember routes are disabled. 0.14.2 added the Vaaya provider (four free chat models and free Whisper
-transcription). 0.14.0 added a Claude Code plugin, OpenCode v2 plugins, the Requesty provider, a browser
+<div class="note"><strong>Release status.</strong> Latest release: 0.14.4, available from both
+GitHub and PyPI. It adds three free routes to automatic routing (GLM-5.3 on Kilo and OpenRouter,
+Solar Mini 4.5 on keyless Kilo) and gives GLM-5 models the reasoning-token headroom they need to
+answer short requests. 0.14.3 stopped a request from waiting out one provider's Retry-After while
+another provider could answer. 0.14.0 added a Claude Code plugin, OpenCode v2 plugins, the Requesty provider, a browser
 guard for the keyless proxy, MCP recipe path confinement, and the 2026-12-15 provider catalog refresh.
 <strong>Registry publication status: pending.</strong> <code>opencode-freellmpool</code> and
 <code>opencode-freellmpool-tui</code> are CI-tested but were not published on npm as of 2026-08-29;
@@ -194,7 +194,7 @@ for provider routing, ToS, and privacy notes.</p>
 
 </div>
 
-<p class="meta">Free and open source (MIT). Latest release: 0.14.3. Page updated 2026-12-16.
+<p class="meta">Free and open source (MIT). Latest release: 0.14.4. Page updated 2026-12-16.
 Project: <a href="https://github.com/0xzr/freellmpool">github.com/0xzr/freellmpool</a></p>
 
 </div>
@@ -209,7 +209,7 @@ Project: <a href="https://github.com/0xzr/freellmpool">github.com/0xzr/freellmpo
   "description": "Free, open-source OpenAI-compatible gateway with cataloged free-tier routes across 24 LLM providers behind one endpoint, automatic failover, CLI, Python library, local proxy, and MCP server. Keyless start when routes are available.",
   "url": "https://0xzr.github.io/freellmpool/",
   "downloadUrl": "https://pypi.org/project/freellmpool/",
-  "softwareVersion": "0.14.3",
+  "softwareVersion": "0.14.4",
   "license": "https://opensource.org/licenses/MIT",
   "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
   "author": {"@type": "Person", "name": "0xzr"}

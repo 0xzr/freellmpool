@@ -13,9 +13,9 @@
 > buffered, and stream failover is allowed only before the downstream response is committed.
 
 ## Release status
-- Latest release: 0.14.3, a bug-fix release on 0.14.2 (no Retry-After wait
-  while another provider can answer; retired free Muse Ember routes disabled).
-  0.14.2 added the Vaaya provider. GitHub and PyPI include the Claude Code plugin, the
+- Latest release: 0.14.4, which adds GLM-5.3 and Solar Mini 4.5 free routes
+  and gives GLM-5 models reasoning-token headroom (0.14.3: no Retry-After wait
+  while another provider can answer). GitHub and PyPI include the Claude Code plugin, the
   OpenCode v2 plugins, the Vaaya and Requesty providers, the keyless proxy's browser guard,
   MCP recipe path confinement, `spread` routing, `/livez`, `/readyz`,
   `/v1/providers`, `/v1/models?ready=true`, and the 2026-12-15 catalog refresh.
