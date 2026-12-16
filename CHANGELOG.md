@@ -17,6 +17,17 @@ All notable changes to this project are documented here. The format is based on
   Vaaya ids. The catalog now has 24 providers, 119 enabled chat routes and 467
   cataloged chat models.
 
+### Fixed
+- `conformance run` no longer records false failures for reasoning models.
+  Every canary allowed 16 output tokens, and a reasoning model such as gpt-oss
+  or Nemotron spent them all on hidden reasoning. The reply came back empty,
+  and Groq answered the forced tool call with 400 `tool_use_failed`, which was
+  recorded as `unsupported`. That removed Groq's gpt-oss-120b from every tool
+  request on a machine that had run the canaries. Reasoning models now get a
+  512-token canary budget; other models keep 16. Results a reasoning model
+  got from the old 16-token canary are no longer read, so the route is eligible
+  again without a rerun; run `freellmpool conformance run` to record fresh ones.
+
 ## [0.14.1] — 2026-12-16
 
 A bug-fix release. Thank you to [@ujjwalD16](https://github.com/ujjwalD16) for

@@ -1071,9 +1071,59 @@ def test_evidence_is_bound_to_the_effective_endpoint(tmp_path):
     assert target_fingerprint(plain, "model-1", env={}) == target_fingerprint(plain, "model-1")
 
 
+def test_evidence_from_the_16_token_canary_no_longer_excludes_a_reasoning_model(tmp_path):
+    """An `unsupported` row a reasoning model got from the old 16-token canary
+    (stored under the plain target fingerprint) is not read, so the route is
+    eligible again without a rerun; other models keep their evidence."""
+    from freellmpool.conformance import target_fingerprint
+    from freellmpool.router import Target
+
+    provider = Provider(
+        id="groq",
+        label="groq",
+        adapter="openai",
+        base_url="https://groq.test/v1",
+        auth="none",
+        models=(Model("openai/gpt-oss-120b"), Model("llama-3.3-70b")),
+    )
+    path = tmp_path / "conformance.json"
+    row = {
+        "status": STATUS_UNSUPPORTED,
+        "classification": "unsupported",
+        "verified_at": "2026-12-15T00:00:00Z",
+        "verification_count": 1,
+    }
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "targets": {
+                    f"groq/{model}": {
+                        "fingerprint": target_fingerprint(provider, model),
+                        "features": {FEATURE_TOOLS: row},
+                    }
+                    for model in ("openai/gpt-oss-120b", "llama-3.3-70b")
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = ConformanceStore(path)
+    reasoning = Target(provider, "openai/gpt-oss-120b", 0)
+    plain = Target(provider, "llama-3.3-70b", 0)
+
+    assert store.evidence(provider, "openai/gpt-oss-120b") == {}
+    assert store.eligible_targets([reasoning, plain], {FEATURE_TOOLS}) == [reasoning]
+
+    store.record(
+        provider, "openai/gpt-oss-120b", FEATURE_TOOLS, status=STATUS_PASS, classification="verified"
+    )
+    assert store.evidence(provider, "openai/gpt-oss-120b")[FEATURE_TOOLS]["status"] == STATUS_PASS
+
+
 def test_streaming_canary_sends_its_exact_budget_to_a_reasoning_model(monkeypatch):
-    """The streamed canary keeps max_tokens at 16 like the buffered ones; the
-    reasoning floor is for routed requests, not for evidence probes."""
+    """The streamed canary sends the same bounded reasoning budget as the
+    buffered ones, not the 4,096-token floor routed requests get."""
     import httpx
 
     from freellmpool import client
@@ -1104,7 +1154,56 @@ def test_streaming_canary_sends_its_exact_budget_to_a_reasoning_model(monkeypatc
     )
 
     assert results[FEATURE_STREAMING]["status"] == STATUS_PASS
-    assert [body["max_tokens"] for body in sent] == [16]
+    assert [body["max_tokens"] for body in sent] == [512]
+    assert 512 < client._THINKING_FLOOR
+
+
+def test_reasoning_model_canaries_get_room_to_answer():
+    """16 output tokens is all reasoning for gpt-oss: the reply comes back empty
+    and Groq answers the forced tool call with 400 tool_use_failed, which was
+    recorded as unsupported. Every buffered canary now sends 512 to a reasoning
+    model and still never applies the routed-request floor."""
+    provider = _provider("alpha")
+    budgets: list[tuple[str, int, bool]] = []
+
+    def call_fn(provider, model, messages, **kwargs):
+        budgets.append((model, kwargs["max_tokens"], kwargs["enforce_thinking_floor"]))
+        if kwargs["max_tokens"] < 64:
+            # What a reasoning model does with a tiny budget.
+            raise ProviderHTTPError(400, "tool_use_failed", retryable=False)
+        if kwargs.get("tools"):
+            return Reply(
+                text="",
+                provider_id=provider.id,
+                model=model,
+                raw={},
+                message={
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {"name": "record_number", "arguments": '{"number":7}'},
+                        }
+                    ]
+                },
+            )
+        return Reply(text="OK", provider_id=provider.id, model=model, raw={})
+
+    results = run_target_canaries(
+        provider,
+        "openai/gpt-oss-120b",
+        env={},
+        features=("chat", "tools"),
+        call_fn=call_fn,
+        stream_fn=lambda *args, **kwargs: iter(()),
+    )
+
+    assert results["tools"] == {"status": STATUS_PASS, "classification": "verified"}
+    assert results["chat"]["status"] == STATUS_PASS
+    assert budgets == [
+        ("openai/gpt-oss-120b", 512, False),
+        ("openai/gpt-oss-120b", 512, False),
+    ]
 
 
 def test_an_injected_stream_callable_keeps_its_signature():
