@@ -7,6 +7,12 @@ All notable changes to this project are documented here. The format is based on
 ## [Unreleased]
 
 ### Changed
+- Hugging Face `CohereLabs/c4ai-command-r-08-2024` leaves automatic routing (it
+  can still be pinned). On 2026-12-16 the router answered 400 "not supported by
+  any provider" in three passes, while Command-A on the same key returned the
+  account's 402. The id is gone from the router listing, and the Hub shows no
+  inference provider for it. Cohere's own `command-r-08-2024` route is
+  unaffected. The catalog now has 119 enabled chat routes.
 - Workflow actions (setup-node 7.2.0, CodeQL 4.39.6, docker/login-action 4.8.0,
   anchore/sbom-action 0.24.4) and the zizmor workflow scanner (1.33.1) were
   updated (#178, #179).

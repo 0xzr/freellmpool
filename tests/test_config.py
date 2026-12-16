@@ -66,7 +66,6 @@ def test_packaged_catalog_reflects_july_live_model_audit():
         "cohere": {"command-a-translate-08-2025"},
         "huggingface": {
             "CohereLabs/c4ai-command-a-03-2025",
-            "CohereLabs/c4ai-command-r-08-2024",
             "MiniMaxAI/MiniMax-M2.7",
             "MiniMaxAI/MiniMax-M3",
             "Qwen/Qwen3.6-27B",
@@ -665,6 +664,14 @@ def test_packaged_catalog_disables_muse_ember_free_after_repeat_404s():
     for provider_id in ("kilo", "openrouter"):
         row = next(m for m in providers[provider_id].models if m.name == "meta/muse-ember-1.1:free")
         assert not row.enabled, provider_id
+
+
+def test_packaged_catalog_disables_unmapped_hugging_face_command_r():
+    """Hugging Face answered 400 "not supported by any provider" three times on 2026-12-16."""
+    providers = {p.id: p for p in load_catalog()}
+    row = providers["huggingface"].model("CohereLabs/c4ai-command-r-08-2024")
+    assert row is not None and not row.enabled
+    assert providers["cohere"].model("command-r-08-2024").enabled
 
 
 def test_packaged_catalog_adds_glm_5_3_free_after_three_clean_canaries():
