@@ -6,8 +6,13 @@ updates:
       interval: "weekly"
     versioning-strategy: "increase-if-necessary"
     groups:
+      # New mypy and ruff releases add checks; bump them apart from everything
+      # else so any new findings are fixed in their own pull request.
+      python-linters:
+        patterns: ["mypy", "ruff"]
       python-dependencies:
         patterns: ["*"]
+        exclude-patterns: ["mypy", "ruff"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
