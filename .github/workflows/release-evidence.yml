@@ -41,9 +41,10 @@ jobs:
         with:
           python-version: "3.14"
       - name: Install release verification tooling
-        run: >-
-          python -m pip install --disable-pip-version-check
-          -e ".[dev]" pip-audit==2.10.1
+        run: |
+          pip_audit="$(python scripts/security_tool_pin.py pip-audit)"
+          python -m pip install --disable-pip-version-check \
+            -e ".[dev]" "$pip_audit"
       - name: Re-run source, catalog, metadata, and coverage gates
         run: |
           ruff check .
