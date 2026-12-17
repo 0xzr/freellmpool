@@ -566,11 +566,42 @@ def test_workflows_install_scanners_from_the_security_extra(capsys):
         assert helper.main([pin.split("==")[0]]) == 0
         assert capsys.readouterr().out == f"{pin}\n"
 
+    def step_run(workflow: str, job: str, name: str) -> str:
+        jobs = yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))["jobs"]
+        return next(s["run"] for s in jobs[job]["steps"] if s.get("name") == name)
+
+    # The install command must consume the pin the helper printed, not just
+    # sit next to a helper call.
+    for job, tool in (("source", "bandit"), ("dependencies", "pip-audit"), ("workflows", "zizmor")):
+        assert step_run("security.yml", job, "Install pinned scanner") == (
+            f'pin="$(python scripts/security_tool_pin.py {tool})"\n'
+            'python -m pip install --disable-pip-version-check "$pin"\n'
+        )
+    assert step_run("release-evidence.yml", "gate", "Install release verification tooling") == (
+        'pip_audit="$(python scripts/security_tool_pin.py pip-audit)"\n'
+        "python -m pip install --disable-pip-version-check \\\n"
+        '  -e ".[dev]" "$pip_audit"\n'
+    )
+
     hard_coded = re.compile(r"\b(?:bandit|pip[-_]audit|zizmor)\s*[=<>~!]=", re.IGNORECASE)
     workflows = sorted(WORKFLOWS.glob("*.y*ml"))
     assert workflows
     for workflow in workflows:
         assert not hard_coded.search(workflow.read_text(encoding="utf-8")), workflow.name
+
+
+def test_security_tool_pin_keeps_pep440_suffixes(tmp_path, capsys):
+    helper = _load_security_tool_pin()
+    path = tmp_path / "pyproject.toml"
+    pins = ("bandit==1.9.5rc1", "pip-audit==2.10.1.post1", "zizmor==1!1.34.0.dev2")
+    path.write_text(
+        f"[project.optional-dependencies]\nsecurity = {list(pins)!r}\n".replace("'", '"'),
+        encoding="utf-8",
+    )
+
+    for pin in pins:
+        assert helper.main([pin.split("==")[0], "--pyproject", str(path)]) == 0
+        assert capsys.readouterr().out == f"{pin}\n"
 
 
 @pytest.mark.parametrize(
