@@ -26,7 +26,9 @@ jobs:
         with:
           python-version: "3.14"
       - name: Install pinned scanner
-        run: python -m pip install --disable-pip-version-check bandit==1.9.4
+        run: |
+          pin="$(python scripts/security_tool_pin.py bandit)"
+          python -m pip install --disable-pip-version-check "$pin"
       - name: Validate security exceptions
         run: |
           python scripts/security_exceptions.py validate
@@ -52,7 +54,9 @@ jobs:
         with:
           python-version: "3.14"
       - name: Install pinned scanner
-        run: python -m pip install --disable-pip-version-check pip-audit==2.10.1
+        run: |
+          pin="$(python scripts/security_tool_pin.py pip-audit)"
+          python -m pip install --disable-pip-version-check "$pin"
       - name: Validate security exceptions
         run: |
           python scripts/security_exceptions.py validate
@@ -81,7 +85,9 @@ jobs:
         with:
           python-version: "3.14"
       - name: Install pinned scanner
-        run: python -m pip install --disable-pip-version-check zizmor==1.33.1
+        run: |
+          pin="$(python scripts/security_tool_pin.py zizmor)"
+          python -m pip install --disable-pip-version-check "$pin"
       - name: Validate security exceptions
         run: python scripts/security_exceptions.py validate
       - name: Fail on high-confidence, high-severity workflow findings

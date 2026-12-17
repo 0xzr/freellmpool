@@ -201,9 +201,8 @@ def test_pull_requests_have_source_dependency_workflow_and_container_gates():
     extras = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
         "project"
     ]["optional-dependencies"]["security"]
-    pins = {pin.split("==")[0]: pin for pin in extras}
-    assert pins["pip-audit"] in security
-    assert pins["zizmor"] in security
+    for tool in (pin.split("==")[0] for pin in extras):
+        assert f'pin="$(python scripts/security_tool_pin.py {tool})"' in security
     assert "--no-ignores" in security
     assert "--no-config" in security
     assert "bandit\n          --recursive src" in security
@@ -246,7 +245,7 @@ def test_release_artifacts_and_images_have_sboms_and_provenance():
         assert "code-scanning/alerts?state=open&severity=critical" in workflow
 
     assert "anchore/sbom-action@" in packages
-    assert "pip-audit==2.10.1" in packages
+    assert 'pip_audit="$(python scripts/security_tool_pin.py pip-audit)"' in packages
     assert "scripts/security_exceptions.py validate" in packages
     assert package_jobs["gate"]["permissions"] == {
         "contents": "read",
@@ -542,6 +541,93 @@ def test_dev_linters_are_exactly_pinned_and_bumped_by_dependabot():
     assert groups["python-linters"]["patterns"] == ["mypy", "ruff"]
     assert groups["python-dependencies"]["patterns"] == ["*"]
     assert groups["python-dependencies"]["exclude-patterns"] == ["mypy", "ruff"]
+
+
+def _load_security_tool_pin():
+    spec = importlib.util.spec_from_file_location(
+        "security_tool_pin", ROOT / "scripts" / "security_tool_pin.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_workflows_install_scanners_from_the_security_extra(capsys):
+    # Dependabot bumps the security extra in pyproject.toml but cannot edit pip
+    # commands inside workflow run steps, so the zizmor 1.33.1 bump (#178)
+    # failed CI until the workflow pin was copied by hand. Workflows now read
+    # the extra, and no workflow may write a scanner version of its own.
+    helper = _load_security_tool_pin()
+    extras = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
+        "project"
+    ]["optional-dependencies"]["security"]
+    for pin in extras:
+        assert helper.main([pin.split("==")[0]]) == 0
+        assert capsys.readouterr().out == f"{pin}\n"
+
+    def step_run(workflow: str, job: str, name: str) -> str:
+        jobs = yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))["jobs"]
+        return next(s["run"] for s in jobs[job]["steps"] if s.get("name") == name)
+
+    # The install command must consume the pin the helper printed, not just
+    # sit next to a helper call.
+    for job, tool in (("source", "bandit"), ("dependencies", "pip-audit"), ("workflows", "zizmor")):
+        assert step_run("security.yml", job, "Install pinned scanner") == (
+            f'pin="$(python scripts/security_tool_pin.py {tool})"\n'
+            'python -m pip install --disable-pip-version-check "$pin"\n'
+        )
+    assert step_run("release-evidence.yml", "gate", "Install release verification tooling") == (
+        'pip_audit="$(python scripts/security_tool_pin.py pip-audit)"\n'
+        "python -m pip install --disable-pip-version-check \\\n"
+        '  -e ".[dev]" "$pip_audit"\n'
+    )
+
+    hard_coded = re.compile(r"\b(?:bandit|pip[-_]audit|zizmor)\s*[=<>~!]=", re.IGNORECASE)
+    workflows = sorted(WORKFLOWS.glob("*.y*ml"))
+    assert workflows
+    for workflow in workflows:
+        assert not hard_coded.search(workflow.read_text(encoding="utf-8")), workflow.name
+
+
+def test_security_tool_pin_keeps_pep440_suffixes(tmp_path, capsys):
+    helper = _load_security_tool_pin()
+    path = tmp_path / "pyproject.toml"
+    pins = ("bandit==1.9.5rc1", "pip-audit==2.10.1.post1", "zizmor==1!1.34.0.dev2")
+    path.write_text(
+        f"[project.optional-dependencies]\nsecurity = {list(pins)!r}\n".replace("'", '"'),
+        encoding="utf-8",
+    )
+
+    for pin in pins:
+        assert helper.main([pin.split("==")[0], "--pyproject", str(path)]) == 0
+        assert capsys.readouterr().out == f"{pin}\n"
+
+
+@pytest.mark.parametrize(
+    ("pyproject", "message"),
+    [
+        ('[project]\nname = "x"\n', "has no security extra"),
+        ('[project.optional-dependencies]\nsecurity = ["bandit>=1.9"]\n', "not an exact pin"),
+        (
+            '[project.optional-dependencies]\nsecurity = ["bandit==1.9.4", "Bandit==1.9.5"]\n',
+            "more than once",
+        ),
+        (
+            '[project.optional-dependencies]\nsecurity = ["zizmor==1.33.1"]\n',
+            "bandit is not in the security extra",
+        ),
+    ],
+)
+def test_security_tool_pin_fails_closed(tmp_path, capsys, pyproject, message):
+    helper = _load_security_tool_pin()
+    path = tmp_path / "pyproject.toml"
+    path.write_text(pyproject, encoding="utf-8")
+
+    assert helper.main(["bandit", "--pyproject", str(path)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert message in captured.err
 
 
 def test_native_source_and_workflow_suppressions_are_rejected(tmp_path):

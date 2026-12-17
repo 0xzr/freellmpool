@@ -28,8 +28,14 @@ Release tag workflows build wheel/source artifacts and the GHCR image, generate
 SPDX JSON SBOMs, and create GitHub artifact attestations. The image additionally
 publishes OCI SBOM/provenance attestations.
 
-Scanner and Action versions are pinned in the workflows. Dependabot proposes
-updates for Python, Actions, and Docker references.
+The Python scanners (bandit, pip-audit, zizmor) are pinned once, in the
+`security` extra of `pyproject.toml`; the workflows install exactly those pins
+through `scripts/security_tool_pin.py`, so a Dependabot bump of one changes the
+version CI runs in the same pull request. Trivy is not a Python package: its
+version is the `version:` input of the SHA-pinned `trivy-action` step in
+`.github/workflows/security.yml` and is updated by hand. Actions are pinned by
+commit SHA in the workflows. Dependabot proposes updates for Python, Actions,
+and Docker references.
 The required GitHub status contexts and CodeQL ruleset are recorded in
 [`docs/SECURITY_ENFORCEMENT.md`](docs/SECURITY_ENFORCEMENT.md).
 

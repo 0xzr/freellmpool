@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- Dependabot bumps of bandit, pip-audit, or zizmor no longer fail CI until
+  someone copies the new version into the workflows by hand, as the zizmor
+  1.33.1 bump (#178) did. The Security and Release evidence workflows now
+  install each scanner's exact pin from the `security` extra in
+  `pyproject.toml` (new `scripts/security_tool_pin.py`, which fails closed on a
+  missing, duplicate, or inexact pin), and a test rejects any scanner version
+  written into a workflow.
+
 ## [0.14.5] — 2026-12-16
 
 Two routes their providers withdrew leave automatic routing (Hugging Face
