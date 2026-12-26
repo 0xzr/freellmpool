@@ -18,6 +18,8 @@ enabled keyless route is available.
 [![CI](https://github.com/0xzr/freellmpool/actions/workflows/ci.yml/badge.svg)](https://github.com/0xzr/freellmpool/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Website](https://img.shields.io/badge/docs-0xzr.github.io%2Ffreellmpool-6ea8ff)](https://0xzr.github.io/freellmpool/)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-0xzr-freellmpool-6b77c6aa/badge.svg)](https://www.tensorblock.co/mcp/servers/github-0xzr-freellmpool-6b77c6aa)
+
 
 [FAQ](FAQ.md): where prompts go, ToS posture, failover, bans, and comparisons.
 
